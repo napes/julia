@@ -447,6 +447,11 @@
            ((symbolicblock)
             ;; recursively expand the body of a symbolic block
             `(symbolicblock ,(cadr e) ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg)))
+           ((break)
+            ;; the label isn't a variable, but the value may use some
+            (if (length> e 2)
+                `(break ,(cadr e) ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg))
+                e))
            ((struct)
             `(struct ,(cadr e) ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg)
                      ,(map (lambda (x)
