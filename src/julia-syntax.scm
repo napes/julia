@@ -4068,10 +4068,6 @@ f(x) = yt(x)
               args)
     (define (restore old)
       (table.foreach (lambda (k v)
-                       (if (and (has? old k) (not (has? unused k)))
-                         (del! old k)))
-                     outer-decl)
-      (table.foreach (lambda (k v)
                        (if (not (has? old k))
                            (put! unused k v)))
                      live)
@@ -4091,8 +4087,11 @@ f(x) = yt(x)
     (define (assign! var)
       (if (has? unused var)
           ;; When a variable is assigned, move it to the live set to protect
-          ;; it from being removed from `unused`.
-          (begin (put! live var #t)
+          ;; it from being removed from `unused`. Don't if it is captured and
+          ;; declared outside of a loop: the assignment may execute again after
+          ;; the capture, wherever that is in the loop (issue #37690).
+          (begin (if (not (and (has? outer-decl var) (vinfo:capt (assq var vi))))
+                     (put! live var #t))
                  (put! seen var #t)
                  (del! unused var))))
     (define (declare! var)
