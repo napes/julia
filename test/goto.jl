@@ -372,6 +372,46 @@ function labeled_break_value_test()
 end
 @test labeled_break_value_test() == (6, 9, 54)
 
+# The value of a break can hold closures, assignments and macro variables
+function break_value_closure_test()
+    local x
+    f = @label myblock begin
+        break myblock (() -> x)
+    end
+    x = 1
+    f()
+end
+@test break_value_closure_test() == 1
+
+function break_value_captured_test(x)
+    f = () -> @label myblock begin
+        break myblock x
+    end
+    f()
+end
+@test break_value_captured_test(1) == 1
+
+function break_value_assignment_test()
+    x = @label myblock begin
+        break myblock (y = 3)
+    end
+    (x, y)
+end
+@test break_value_assignment_test() == (3, 3)
+
+macro break_value_hygiene_test()
+    quote
+        let x = 3
+            @label myblock begin
+                break myblock x
+            end
+        end
+    end
+end
+let x = 1
+    @test @break_value_hygiene_test() == 3
+end
+
 # While loop with labeled continue
 function while_labeled_continue()
     result = Int[]

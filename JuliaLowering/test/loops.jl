@@ -277,6 +277,18 @@ end
 end
 """) == 42
 
+# A closure in the value of a labeled break captures variables like any other
+@test JuliaLowering.include_string(test_mod, """
+let
+    local x
+    f = @label myblock begin
+        break myblock (() -> x)
+    end
+    x = 1
+    f()
+end
+""") == 1
+
 @test JuliaLowering.include_string(test_mod, """
 let a = []
     @label outer for i = 1:10
