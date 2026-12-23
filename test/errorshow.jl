@@ -697,6 +697,23 @@ let
     end
 end
 
+# A type-valued argument is shown as `Type{T}`, not as the kind it is dispatched on
+@testset "show for MethodError with type-valued arguments" begin
+    typearg_f() = nothing
+    for (args, str) in (((Int, 1), "(::Type{$Int}, ::$Int)"),
+                        ((Vector,), "(::Type{Vector})"),
+                        ((Union{Int,String},), "(::Type{Union{$Int, String}})"))
+        err = try; typearg_f(args...); catch e; e; end::MethodError
+        @test occursin("$str\n", sprint(showerror, err))
+    end
+    # `convert` has a message of its own
+    for (T, x, str) in ((Int, Float64, "type Type{Float64} to an object of type $Int\n"),
+                        (Type{Int}, Float64, "type \n  Type{Float64} to an object of type \n  Type{$Int}\n"))
+        err = try; convert(T, x); catch e; e; end::MethodError
+        @test occursin(str, sprint(showerror, err))
+    end
+end
+
 @testset "show for MethodError with world age issue" begin
     global f21006
 

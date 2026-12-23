@@ -264,6 +264,17 @@ struct F49231{a,b,c,d,e,f,g} end
     @test contains(str, "[2] \e[0m\e[1m(::$F49231{Vector, Val{…}, Vector{…}, NTuple{…}, $Int, $Int, $Int})\e[22m\e[0m\e[1m(\e[22m\e[90ma\e[39m::\e[0m$Int, \e[90mb\e[39m::\e[0m$Int, \e[90mc\e[39m::\e[0m$Int\e[0m\e[1m)\e[22m\n")
 end
 
+# A type-valued argument is shown as `Type{T}`, not as the kind it is dispatched on
+let
+    @noinline Base.@constprop :none typearg_g(::Type{T}, x) where {T} = error()
+    st = try
+        typearg_g(Int, 1.5)
+    catch
+        stacktrace(catch_backtrace())
+    end
+    @test any(frame -> contains(string(frame), "(::Type{$Int}, x::Float64)"), st)
+end
+
 # 33457: generator/comprehension lambda should, at the very least, not surface a
 # nonsense frame
 let st = nothing
