@@ -1309,6 +1309,11 @@ end
     @test @inferred(h62564([1.0, -1.0])) == [exp(-1.0), 1.0]
 end
 
+@testset "eltype of broadcasts over an array of types" begin
+    @test identity.(Type{Int}[]) isa Vector{Type}
+    @test tuple.(Type{Int}[], Int[]) isa Vector{Tuple{Type, Int}}
+end
+
 @testset "issue #31890" begin
     struct Interval31890 <: Number
         lo::Float64
