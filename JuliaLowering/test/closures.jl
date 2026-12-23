@@ -471,7 +471,8 @@ let x = JuliaLowering.include_string(test_mod, """
     @test x.contents == 3
 end
 
-# Variable in while-true loop with post-dominated capture (not captured in a branch) - no Box
+# Variable in while-true loop captured right after its assignment - needs Box,
+# since the next iteration assigns to it again
 let x = JuliaLowering.include_string(test_mod, """
     begin
         function f_break_loop2()
@@ -489,9 +490,81 @@ let x = JuliaLowering.include_string(test_mod, """
         f_break_loop2()
     end
     """)
-    @test x isa Int
-    @test x === 3
+    @test x isa Core.Box
+    @test x.contents == 3
 end
+
+# Straight-line captures in a loop share a variable declared outside of it
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_captures()
+        local x
+        fs = []
+        for i in 1:3
+            x = i
+            push!(fs, () -> x)
+        end
+        [f() for f in fs]
+    end
+    f_loop_captures()
+end
+""") == [3, 3, 3]
+
+# Argument, captured by a named function in the inner of two loops
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_nested_loop_captures(x)
+        fs = []
+        for i in 1:2
+            for j in 1:2
+                x = (i, j)
+                g() = x
+                push!(fs, g)
+            end
+        end
+        [f() for f in fs]
+    end
+    f_nested_loop_captures(0)
+end
+""") == fill((2, 2), 4)
+
+# The capture is skipped when the last assignment is followed by a throw (issue #37690)
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_try_capture()
+        local f
+        local x
+        for i in 1:2
+            try
+                x = i
+                i == 2 && error()
+                f = () -> x
+            catch
+            end
+        end
+        f()
+    end
+    f_loop_try_capture()
+end
+""") == 2
+
+# Assigned before the loop, or declared inside of it - no Box
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_no_box()
+        x = 1
+        fs = []
+        for i in 1:2
+            y = i
+            if i > 0
+                push!(fs, () -> (x, y))
+            end
+        end
+        [(f.x, f.y) for f in fs]
+    end
+    f_loop_no_box()
+end
+""") == [(1, 1), (1, 2)]
 
 let keep = JuliaLowering.include_string(test_mod, """
     begin
