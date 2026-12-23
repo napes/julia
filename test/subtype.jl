@@ -3522,14 +3522,16 @@ let bound_by(e, T) = e isa Core.SimpleVector && e[1] isa TypeVar && e[2]::Bool &
     end
     # Where the keys are not widened (two occurrences, which the invariant one in
     # the signature keeps from being diagonal), a kind stands for the keys of all
-    # types of that kind: `(Int, Float64)` binds `S` to the union of two keys
+    # types of that kind: `(Int, Float64)` binds `S` to `DataType`
+    # (the union of the two keys was allowed too, but this is what 1.10 to 1.13 give)
     let rhs = Tuple{S,Union{Set{S},S}} where S
         @test intersection_env(Tuple{Core.TypeEgal{Int},Core.TypeEgal{Float64}}, rhs)[2] ===
-            Core.svec(Union{Core.TypeEgal{Int},Core.TypeEgal{Float64}})
+            Core.svec(DataType)
         @test bound_by(only(intersection_env(Tuple{DataType,Core.TypeEgal{Float64}}, rhs)[2]), DataType)
     end
     # ... and so does `Type{X}` for a var that it reaches through a declared bound
-    @test bound_by(intersection_env(Tuple{Type{Int}}, Tuple{Union{Vector{S2},S2,S1}} where {S1,S2<:Union{Nothing,S1}})[2][1], Type{Int})
+    # (`S2` is the tag of `Int`, so its bound `Union{Nothing,S1}` needs that tag in `S1`)
+    @test bound_by(intersection_env(Tuple{Type{Int}}, Tuple{Union{Vector{S2},S2,S1}} where {S1,S2<:Union{Nothing,S1}})[2][1], Union{Type{Int},DataType,UnionAll})
     # An instance that lacks one of the occurrences found for the left side widens
     # its key after all: `(1.0, Float64)` binds `S` to `DataType`
     @test bound_by(only(intersection_env(Tuple{Number,Core.TypeEgal{Float64}}, Tuple{Union{Float64,S},Union{AbstractVector{S},S}} where S)[2]),
@@ -3578,11 +3580,12 @@ let optional(e, T) = e isa Core.SimpleVector && e[1] isa TypeVar && !e[2]::Bool 
         @test optional(e[1], Int) && e[2] === Vararg
     end
     # tail elements make the var diagonal, which widens the keys of type arguments
-    # to their tag; the instance without tail elements keeps its key
+    # to their tag; so does the instance without tail elements, as `S1` has to
+    # admit `S2`, which is that tag
     let rhs = Tuple{S2,Vararg{S1}} where {S1,S2<:S1}
         e = intersection_env(Tuple{Core.TypeEgal{Float64},Vararg{Core.TypeEgal{Float64}}}, rhs)[2][1]
         @test e isa Core.SimpleVector && e[2] && e[1].lb === Union{} && e[1].ub === DataType
-        @test intersection_env(Tuple{Core.TypeEgal{Float64}}, rhs)[2][1] === Core.TypeEgal{Float64}
+        @test intersection_env(Tuple{Core.TypeEgal{Float64}}, rhs)[2][1] === DataType
     end
     # `(1,)` binds `S` to `Int`, so the value that a tail element pins `S` to does
     # not hold for every instance
