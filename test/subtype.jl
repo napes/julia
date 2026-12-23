@@ -76,6 +76,22 @@ function test_2()
         Tuple{Int, Int, Vararg{Int}}
     }
 
+    # a tuple of any length can be covered by several members of a union
+    @test issub_strict(Tuple{Vararg{Int}}, Union{Tuple{},Tuple{Int,Vararg{Integer}}})
+    @test issub_strict(Tuple{Int,Vararg{Int}}, Union{Tuple{Any},Tuple{Int,Int},Tuple{Int,Int,Integer,Vararg}})
+    @test issub_strict(Tuple{Vararg{Int}}, Union{Tuple{},Tuple{T,Vararg{T}} where T<:Integer})
+    @test issub_strict(Tuple{Tuple{Vararg{Int}}}, Tuple{Union{Tuple{},Tuple{Int,Vararg{Integer}}}})
+    @test issub_strict(Ref{Tuple{Vararg{Int}}}, Ref{<:Union{Tuple{},Tuple{Int,Vararg{Integer}}}})
+    @test issub_strict(Union{Int,Tuple{Vararg{Int}}}, Union{Int,Tuple{},Tuple{Int,Vararg{Integer}}})
+    let A = Tuple{Vararg{Int}}, B = Union{Tuple{},Tuple{Int,Vararg{Integer}}}
+        @test Union{A,Tuple{Int,Vararg{Integer}}} == B
+        @test issub_strict(Tuple{A}, Union{Tuple{B},Tuple{Nothing}})
+        @test issub_strict(Tuple{Vararg{A}}, Union{Tuple{Vararg{B}},Tuple{Nothing}})
+    end
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Integer}})
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{Integer},Tuple{Int,Int,Vararg{Integer}}})
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Int,Int,Vararg{Integer}}})
+
     @test issub_strict(Tuple{Tuple{Int,Int},Tuple{Int,Int}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
     @test !issub(Tuple{Tuple{Int,Int},Tuple{Int,}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
     @test NTuple{0} === Tuple{}
