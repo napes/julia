@@ -1309,6 +1309,27 @@ end
     @test @inferred(h62564([1.0, -1.0])) == [exp(-1.0), 1.0]
 end
 
+@testset "eltype of broadcasts over types" begin
+    # an empty result has the eltype of a non-empty one
+    for xs in (Int[], [1])
+        @test tuple.(Int, xs) isa Vector{Tuple{DataType, Int}}
+        @test tuple.(xs, xs, Vector) isa Vector{Tuple{Int, Int, UnionAll}}
+        @test (xs .=> Int) isa Vector{Pair{Int, DataType}}
+        @test broadcast((x, T) -> T, xs, Int) isa Vector{DataType}
+    end
+    struct TypeField{T}
+        t::T
+        x::Int
+    end
+    @test TypeField.(Int, [1]) == [TypeField(Int, 1)]
+    # another type that is `== Int`
+    let T = Union{T, S} where {T<:Int, S<:Int}
+        @test T == Int && T !== Int
+        @test tuple.(T, Int[]) isa Vector{Tuple{UnionAll, Int}}
+        @test tuple.(T, [1]) isa Vector{Tuple{UnionAll, Int}}
+    end
+end
+
 @testset "issue #31890" begin
     struct Interval31890 <: Number
         lo::Float64
