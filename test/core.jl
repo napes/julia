@@ -9545,8 +9545,9 @@ f_type_key_tag(x::S) where {S} = S
 @test (r -> f_type_key_tag(r[]))(Ref{Type{<:Real}}(Int)) === DataType
 @test (r -> f_type_key_tag(r[]))(Ref{Type{<:AbstractVector}}(Vector)) === f_type_key_tag(Vector) === UnionAll
 g_type_key_tag(x::S, y::Union{Set{S},S}) where {S} = S
+# (the union of the two keys was allowed too, but this is what 1.10 to 1.13 give)
 @test (r -> g_type_key_tag(r[], Float64))(Ref{DataType}(Int)) === g_type_key_tag(Int, Float64) ===
-    Union{Core.TypeEgal{Int},Core.TypeEgal{Float64}}
+    DataType
 
 # A call inferred for a variable number of arguments must leave a static parameter
 # that only those arguments bind undefined when there are none
@@ -9597,6 +9598,35 @@ end
 @test g2_sparam_value_62099(Type{Int}) === Type{Int}
 @test gtuple_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 @test gvararg_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
+
+# If a static parameter is the kind of a type argument, the parameters in its bounds admit that kind
+struct ParamsInBounds{T,S<:T} end
+let f(x::S) where {T,S<:T} = (S, T),
+    fchain(x::S) where {U,T<:U,S<:T} = (S, T, U),
+    funion(x::Union{S,Nothing}) where {T,S<:Union{T,Nothing}} = (S, T),
+    fslots(x::S, y::T) where {T,S<:T} = (S, T),
+    fvararg(x::S...) where {T,S<:T} = (S, T),
+    ftype(x::S, ::Type{R}) where {T,S<:T,R<:T} = (S, R, T),
+    fdiag(x::S, y::T, z::T, ::Type{R}) where {T,S<:T,R<:T} = T,
+    fbound(x::S) where {T<:Type{Int},S<:T} = T,
+    ftail(x::S, y::T...) where {T,S<:T} = ParamsInBounds{T,S}(),
+    funions(x::Union{Vector{S},S,T}) where {T,S<:Union{T,Nothing}} = (S, T)
+    @test f(Int) === (() -> f(Int))() === f(Any[Int][1]) === (DataType, DataType)
+    @test f(Vector) === (UnionAll, UnionAll)
+    @test f(1) === (Int, Int)
+    @test fchain(Int) === (DataType, DataType, DataType)
+    @test funion(Int) === (DataType, DataType)
+    @test fslots(Int, String) === (DataType, DataType)
+    @test fslots(Int, 1) == (DataType, Union{DataType, Int})
+    @test fslots(1, Int) == (Int, Union{DataType, Int})
+    @test fvararg(Int, String) === (DataType, DataType)
+    @test ftype(Int, Type{Int}) == (DataType, Type{Int}, Union{DataType, Type{Int}})
+    @test ftail(Int) === ParamsInBounds{DataType,DataType}()
+    @test funions(Int) === (DataType, DataType)
+    # ... unless another constraint excludes it
+    @test fdiag(Int, Int, Int, Type{Int}) === Type{Int}
+    @test fbound(Int) === Type{Int}
+end
 
 # An inferred / constant-folded type must not contain a `(tvar, constrains_bool)`
 # SimpleVector pair as a type parameter. The intersection-env svec format must
