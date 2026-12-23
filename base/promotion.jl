@@ -206,18 +206,21 @@ _promote_typesubtract(@nospecialize(a)) =
     a >: Missing ? typesplit(a, Missing) :
     a
 
+# Return an upper bound on the `promote_typejoin` of `typeof(x)` over any values `x::T`
 function promote_typejoin_union(::Type{T}) where T
     if T === Union{}
         return Union{}
     elseif T isa UnionAll
-        return Any # TODO: compute more precise bounds
+        return T <: Type ? Type : Any # TODO: compute more precise bounds
     elseif T isa Union
         return promote_typejoin(promote_typejoin_union(T.a), promote_typejoin_union(T.b))
     elseif T isa DataType
         T <: Tuple && return typejoin_union_tuple(T)
         return T
-    elseif isType(T)
-        return T
+    elseif isTypeEgal(T)
+        return typeof(type_parameter(T))
+    elseif isTypeEq(T)
+        return Type # a type `==` to the parameter can be of another kind
     else
         error("unreachable") # not a type??
     end
@@ -238,7 +241,7 @@ function typejoin_union_tuple(T::DataType)
             ci = Union{}
         elseif U isa Union
             ci = typejoin(U.a, U.b)
-        elseif U isa UnionAll
+        elseif U isa UnionAll && !(U <: Type)
             return Any # TODO: compute more precise bounds
         else
             ci = promote_typejoin_union(U)
