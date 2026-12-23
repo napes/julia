@@ -2008,6 +2008,20 @@ function f_break_loop()
 end
 @test f_break_loop() == 3
 
+# Closures made in each iteration share a variable declared outside the loop, also when
+# captured right after the assignment. Check flisp too, since it may not be the active lowerer
+let ex = :(let x, fs = []
+               for i in 1:3
+                   x = i
+                   push!(fs, () -> x)
+               end
+               [f() for f in fs]
+           end)
+    @test Core.eval(@__MODULE__, ex) == [3, 3, 3]
+    flisp_ex = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+    @test Core.eval(@__MODULE__, flisp_ex) == [3, 3, 3]
+end
+
 # `_` should not create a global (or local)
 f30656(T) = (t, _)::Pair -> t >= T
 f30656(10)(11=>1)

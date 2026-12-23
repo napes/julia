@@ -10,10 +10,10 @@
 # Within inner syntactic blocks, an outer assignment effectively "guards" the
 # variable so that uses / captures do not taint the "always-defined" status.
 #
-# This "guard" behavior is disabled when a variable was introduced outside of
-# an enclosing loop, since that would allow condition (2) to be violated. In
-# contrast, straight-line captures (i.e. an assignment followed by a capture
-# in the same block) is allowed even in loops, since it's unconditional.
+# A captured variable that is assigned inside a loop but was introduced outside
+# of it always violates condition (2), since the next iteration assigns to it
+# again. This is so even for straight-line captures (i.e. an assignment followed
+# by a capture in the same block), so such a variable is never a candidate.
 #
 # In the implementation, any variables in `unused` / `live` are considered
 # "always-defined- when-used-or-captured-and-only-modified-once-dynamically".
@@ -71,6 +71,7 @@ Fields:
 - `decl`: variables scoped in current scope (via `local` or an argument)
 - `decl_outside_loop`: variables scoped in scope outside loop (via `local` or an argument)
 - `args`: argument variables (never undefined, special handling in mark_used!)
+- `captured`: variables captured by any closure (special handling in assign!)
 """
 mutable struct DefUseState
     const lambda_id::ScopeId
@@ -80,6 +81,7 @@ mutable struct DefUseState
     decl::Set{IdTag}
     decl_outside_loop::Set{IdTag}
     const args::Set{IdTag}
+    const captured::Set{IdTag}
 
     function DefUseState(lambda_id, ctx, candidates)
         unused = copy(candidates)
@@ -88,6 +90,7 @@ mutable struct DefUseState
         decl = Set{IdTag}()
         decl_outside_loop = Set{IdTag}()
         args = Set{IdTag}()
+        captured = Set{IdTag}()
         # Initialize decl and args with arguments since they're implicitly declared outside any loop
         for id in candidates
             binfo = get_binding(ctx, id)
@@ -95,8 +98,9 @@ mutable struct DefUseState
                 push!(decl, id)
                 push!(args, id)
             end
+            binfo.is_captured && push!(captured, id)
         end
-        return new(lambda_id, unused, live, seen, decl, decl_outside_loop, args)
+        return new(lambda_id, unused, live, seen, decl, decl_outside_loop, args, captured)
     end
 end
 
@@ -112,14 +116,6 @@ end
 
 # Restore live to a previous state, moving new additions back to unused
 function du_restore!(state::DefUseState, prev)
-    for id in state.decl_outside_loop
-        if (id in prev) && !(id in state.unused)
-            # This variable was 'used' inside this branch, but it's declared
-            # outside of a loop so it may see the dominating assignment execute
-            # multiple times. Invalidate it here for soundness.
-            delete!(prev, id)
-        end
-    end
     for id in state.live
         if !(id in prev)
             push!(state.unused, id)
@@ -159,10 +155,14 @@ function du_mark_captured!(state::DefUseState, var_id)
     end
 end
 
-# When a variable is assigned, move from unused to live
+# When a variable is assigned, move from unused to live, unless it is captured
+# and declared outside of a loop. Then the assignment may execute again after the
+# capture, wherever that is in the loop.
 function du_assign!(state::DefUseState, var_id)
     if var_id in state.unused
-        push!(state.live, var_id)
+        if !(var_id in state.captured && var_id in state.decl_outside_loop)
+            push!(state.live, var_id)
+        end
         push!(state.seen, var_id)
         delete!(state.unused, var_id)
     end
