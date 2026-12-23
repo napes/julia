@@ -271,6 +271,18 @@ end
 @test block_break_test5(5) == 10
 @test block_break_test5(-1) == -1
 
+# Block break that skips the assignment of a captured variable
+function block_break_test6(skip)
+    local x
+    @label myblock begin
+        skip && break myblock
+        x = 1
+    end
+    return () -> x
+end
+@test block_break_test6(false)() == 1
+@test_throws UndefVarError(:x, :local) block_break_test6(true)()
+
 # Error: cannot use @goto to jump to @label block
 @test is_lowering_error("cannot use @goto to jump to @label block \"myblock\"",
     Meta.lower(@__MODULE__, quote
