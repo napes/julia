@@ -327,8 +327,11 @@ function tryparse_internal(::Type{BigInt}, s::AbstractString, startpos::Int, end
         return nothing
     end
     z = BigInt()
-    if Base.containsnul(bstr)
-        err = -1 # embedded NUL char (not handled correctly by GMP)
+    # GMP reads a `-` of its own, skips whitespace between digits and stops at a NUL, so
+    # reject those here. No digit is as low as ' ', and whitespace and NUL are.
+    digits = view(codeunits(bstr), i:Base.skipspace_back(bstr, i, ncodeunits(bstr)))
+    if codeunit(bstr, i) == UInt8('-') || count(<=(UInt8(' ')), digits) != 0
+        err = -1
     else
         err = GC.@preserve bstr MPZ.set_str!(z, pointer(bstr)+(i-firstindex(bstr)), base)
     end
