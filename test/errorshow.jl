@@ -677,9 +677,8 @@ let
     method_error = MethodError(EnclosingModule.AbstractTypeNoConstructors, (), Base.get_world_counter())
 
     # Test that it shows a special message when no constructors have been defined by the user.
-    @test startswith(sprint(showerror, method_error),
-        """MethodError: no constructors have been defined for $(EnclosingModule.AbstractTypeNoConstructors)
-           The type `$(EnclosingModule.AbstractTypeNoConstructors)` exists, but no method is defined for this combination of argument types when trying to construct it.""")
+    @test sprint(showerror, method_error) ==
+        "MethodError: no constructors have been defined for $(EnclosingModule.AbstractTypeNoConstructors)"
 
     # Does it go back to previous behaviour when there *is* at least
     # one constructor defined?
