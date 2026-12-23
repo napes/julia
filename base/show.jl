@@ -2656,6 +2656,10 @@ function print_within_stacktrace(io, s...; color=:normal, bold=false)
     end
 end
 
+# Dispatch keys a type-valued argument `T` as `Core.TypeEgal{T}`; signatures show it in the
+# spelling a method would use, `Type{T}`.
+signature_argtype(@nospecialize t) = t isa Core.TypeEgal ? Type{type_parameter(t)} : t
+
 function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
                             demangle=false, kwargs=nothing, argnames=nothing,
                             qualified=false, hasfirst=true)
@@ -2689,7 +2693,7 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
             print_within_stacktrace(io, argnames[i]; color=:light_black)
         end
         print(io, "::")
-        print_type_bicolor(env_io, sig[i]; use_color = get(io, :backtrace, false)::Bool)
+        print_type_bicolor(env_io, signature_argtype(sig[i]); use_color = get(io, :backtrace, false)::Bool)
     end
     if kwargs !== nothing
         print(io, "; ")
@@ -2703,7 +2707,7 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
                 print(io, "...")
             else
                 print(io, "::")
-                print_type_bicolor(io, t; use_color = get(io, :backtrace, false)::Bool)
+                print_type_bicolor(io, signature_argtype(t); use_color = get(io, :backtrace, false)::Bool)
             end
         end
     end
