@@ -266,7 +266,11 @@ function showerror(io::IO, ex::MethodError)
     try
         showerror_methoderror(ctx, ex)
     finally
-        print(io, takestring!(buf))
+        msg = takestring!(buf)
+        print(io, msg)
+        old = match(r"@world\((.*?), \d+:\d+\)", msg)
+        old === nothing ||
+            print(io, "\nHint: `", old.match, "` is an older definition of `", old[1], "`, which has since been redefined or deleted.")
     end
     nothing
 end
