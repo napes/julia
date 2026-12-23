@@ -2932,6 +2932,73 @@ static int union_has_kind_component(jl_value_t *y) JL_NOTSAFEPOINT
     return is_kind_or_anytype(y);
 }
 
+// quick scan: does some tuple in the union `y` have a kind component at element `i`?
+static int union_has_kind_element(jl_value_t *y, size_t i) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y))
+        return union_has_kind_element(((jl_uniontype_t*)y)->a, i) ||
+               union_has_kind_element(((jl_uniontype_t*)y)->b, i);
+    y = jl_unwrap_unionall(y);
+    if (!jl_is_tuple_type(y))
+        return 0;
+    size_t n = jl_nparams(y);
+    if (n == 0)
+        return 0;
+    jl_value_t *yi = jl_tparam(y, i < n ? i : n - 1);
+    if (jl_is_vararg(yi))
+        yi = jl_unwrap_vararg(yi);
+    else if (i >= n)
+        return 0;
+    return union_has_kind_component(yi);
+}
+
+static int subtype_union_branch(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(y))
+        return subtype_union_branch(x, ((jl_uniontype_t*)y)->a) ||
+               subtype_union_branch(x, ((jl_uniontype_t*)y)->b);
+    return jl_subtype(x, y);
+}
+
+// The kind cover for a `Type{T}` element of a tuple: `Tuple{Type{Int}}` lies in
+// `Union{Tuple{DataType},Tuple{UnionAll}}`, but in neither branch alone. If `x`
+// and the union `y` are closed, check `x` once for each kind in the cover of its
+// first such element; the nested queries split any later ones.
+static int typeeq_tuple_kind_cover(jl_datatype_t *x, jl_value_t *y) JL_CANSAFEPOINT
+{
+    size_t i, n = jl_nparams(x);
+    for (i = 0; i < n; i++) {
+        jl_value_t *xi = jl_tparam(x, i);
+        if (!jl_is_typeeq(xi) || !union_has_kind_element(y, i))
+            continue;
+        if (jl_has_free_typevars((jl_value_t*)x) || jl_has_free_typevars(y))
+            return 0;
+        jl_value_t *tp0 = typeeq_unpin_tvar(jl_typeeq_T(xi));
+        if (jl_is_typevar(tp0))
+            continue;
+        // splitting is exponential in the number of elements split, so stop as
+        // soon as a single branch will do
+        if (subtype_union_branch((jl_value_t*)x, y))
+            return 1;
+        int mask = typeeq_kind_mask(tp0);
+        jl_svec_t *params = NULL;
+        jl_value_t *xk = NULL;
+        JL_GC_PUSH2(&params, &xk);
+        int k, ans = 1;
+        for (k = 0; k < 6 && ans; k++) {
+            if (!(mask & typeeq_kind_bits[k]))
+                continue;
+            params = jl_svec_copy(x->parameters);
+            jl_svecset(params, i, typeeq_kind_datatype(typeeq_kind_bits[k]));
+            xk = jl_apply_tuple_type(params, 1);
+            ans = jl_subtype(xk, y);
+        }
+        JL_GC_POP();
+        return ans;
+    }
+    return 0;
+}
+
 // Does `t` contain a typevar with a binding in the environment `e` (i.e. one
 // introduced by a `where` enclosing this query)? A `Type{T}` parameter whose
 // free typevars are all dangling instead is an internal dispatch key for one
@@ -3025,6 +3092,11 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 typeeq_subtype_kind_cover(xp0, y))
                 return 1;
         }
+        // Likewise for the `Type{T}` elements of a tuple. Only done outside of any
+        // choice on the right, so that every pass over `x` answers it the same way.
+        if (e->Runions.depth == 0 && jl_is_tuple_type(x) &&
+            typeeq_tuple_kind_cover((jl_datatype_t*)x, y))
+            return 1;
         if (jl_is_unionall(x))
             return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
         int ui = 1;

@@ -3660,6 +3660,23 @@ end
     @test typeintersect(Type{Union{Int,String}}, Union) == Type{Union{Int,String}}
     @test typeintersect(Type{Union{Int,String}}, DataType) == Union{}
     @test typeintersect(Type{Int}, Core.AnyType) == Type{Int}
+    # the kind cover also applies to the elements of a tuple
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{UnionAll}}
+    @test Tuple{Type{Int},Int} <: Union{Tuple{DataType,Int},Tuple{UnionAll,Integer}}
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType,Vararg{Any}},Tuple{Vararg{UnionAll}}}
+    @test !(Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{Union}})
+    @test !(Tuple{Type{Int},Int} <: Union{Tuple{DataType,Int},Tuple{UnionAll,String}})
+    @test !(Ref{Type{Int}} <: Union{Ref{DataType},Ref{UnionAll}})
+    let D = DataType, U = UnionAll, x = Tuple{Type{Int},Type{String}}
+        @test x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D},Tuple{U,U}}
+        @test !(x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D}})
+        @test !(x <: Union{Tuple{D,D},Tuple{U,U}})
+        # a branch that covers every element needs no (exponential) splitting
+        y = Tuple{Vararg{Union{D,U}}}
+        @test NTuple{40,Type{Int}} <: Union{Tuple{Vararg{D}},y}
+        @test Tuple{Type{Int},NTuple{40,Type{Int}}.parameters...} <:
+            Union{Tuple{D,y.parameters...},Tuple{U,y.parameters...}}
+    end
     # union construction must not absorb `Type{T}` into a kind
     @test Union{Type{Int},DataType} isa Union
     @test (Union{Type{Vector{T}},DataType} where T) isa UnionAll
