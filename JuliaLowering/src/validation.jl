@@ -1328,8 +1328,9 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # later lowering pass if its value isn't used
     [:removable x] -> vst2(vcx, x)
     # `(relayered_global old::identifier)` is used to tell scope
-    # resolution that any declaration conflicting with `(global old)`
-    # should fail, even though `old` was never actually declared
+    # resolution that `old` names a global in this scope, and that any
+    # declaration conflicting with `(global old)` should fail, even though
+    # `old` itself was never declared
     [:relayered_global [:identifier]] -> pass()
 
     # Could be made stricter
