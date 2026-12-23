@@ -303,10 +303,11 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         kwargs = Any[(keys[i], fieldtype(kwt, i)) for i in eachindex(keys)]
         arg_types = rewrap_unionall(Tuple{arg_types_param...}, arg_types)
     end
+    no_constructors = isa(f, DataType) && isabstracttype(f) && isempty(methods(f))
     if f === Base.convert && length(arg_types_param) == 2 && !is_arg_types
         f_is_function = true
         show_convert_error(io, ex, arg_types_param)
-    elseif isempty(methods(f)) && isa(f, DataType) && isabstracttype(f)
+    elseif no_constructors
         print(io, "no constructors have been defined for ", f)
     elseif isempty(methods(f)) && !isa(f, Function) && !isa(f, Type)
         println(io, "objects of type ", ft, " are not callable.")
@@ -390,7 +391,8 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         isgensym(nameof(f)) && print(io, "anonymous ")
         print(io, "function `$f` exists, but no method is defined for this combination of argument types.")
     elseif f isa Type
-        print(io, "\nThe type `$f` exists, but no method is defined for this combination of argument types when trying to construct it.")
+        # without constructors, the first line has said that no arguments will do
+        no_constructors || print(io, "\nThe type `$f` exists, but no method is defined for this combination of argument types when trying to construct it.")
     else
         print(io, "\nThe object of type `$(typeof(f))` exists, but no method is defined for this combination of argument types when trying to treat it as a callable object.")
     end
