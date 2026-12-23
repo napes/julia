@@ -1380,6 +1380,57 @@ ftwoparams(::TwoParams{<:Real,<:Real}) = 3
 # tolerate non-types in Tuples
 @test typeintersect(Tuple{0}, Tuple{T} where T) === Tuple{0}
 
+@testset "unions on the left of a union of tuples" begin
+    A, B, C = Int8, Int16, Int32
+    AB, BC, AC, U = Union{A,B}, Union{B,C}, Union{A,C}, Union{A,B,C}
+    # a member of the right can accept a union without a choice between its members, and
+    # another one not, but a choice has to belong to the same union for both of them
+    @test !(Tuple{AB,AB} <: Union{Tuple{AB,A},Tuple{B,AB}})
+    @test Tuple{AB,AC} <: Union{Tuple{Integer,C},Tuple{AB,A}}
+    @test !(Tuple{Tuple{AB},Tuple{Union{C,Int64}}} <: Union{Tuple{Tuple{B},Any},Tuple{Any,Tuple{Int64}}})
+    @test !(Tuple{AC,A,AC} <: Union{Tuple{AC,A,C},Tuple{S,S,T} where {S,T}})
+    # a variable that repeats has a single choice, also inside its bound and under another `where`
+    let E = Tuple{T,T} where T<:AC
+        @test Tuple{E,BC} <: Union{Tuple{Tuple{Integer,Integer},C},Tuple{Tuple{C,C},B},Tuple{Tuple{A,A},B}}
+    end
+    @test (Tuple{T,T} where T<:Tuple{AC}) <: Union{Tuple{Tuple{C},Any},Tuple{Any,Tuple{A}}}
+    @test (Tuple{T,T,S} where {T<:AB,S<:C}) <: Union{Tuple{A,Any,Any},Tuple{Any,B,Any}}
+    @test (Tuple{T,T,S} where {S<:C,T<:AB}) <: Union{Tuple{A,Any,Any},Tuple{Any,B,Any}}
+    # intersection asks such queries too, about variables of its own
+    let x = Tuple{T,Vector{S},R,Vector{Q},P} where {T,S<:Union{T,Int},R<:Union{S,Int},Q<:Union{R,Int},P<:Union{Q,Int}},
+        y = Tuple{Union{Int,String},Vector{<:Real},Union{Int,String},Vector{<:Real},Union{Int,String}}
+        @test Tuple{Int,Vector{Int},Int,Vector{Int},Int} <: typeintersect(x, y)
+        @test Tuple{Int,Vector{Int},Int,Vector{Int},Int} <: typeintersect(y, x)
+    end
+    # but not if it need not be concrete
+    @test !((Tuple{T,T,Ref{T}} where T<:Tuple{AC}) <: Union{Tuple{Tuple{C},Any,Any},Tuple{Any,Tuple{A},Any}})
+    @test !((Tuple{S,T} where {T<:Tuple{AC},S<:T}) <: Union{Tuple{Tuple{C},Any},Tuple{Any,Tuple{A}}})
+    # it can take one of several equal elements to miss each member of the right
+    @test !(Tuple{U,U,U} <: Union{Tuple{AB,AB,AB},Tuple{BC,BC,BC},Tuple{AC,AC,AC}})
+    @test !(Tuple{Vararg{U}} <: Union{Tuple{Vararg{AB}},Tuple{Vararg{BC}},Tuple{Vararg{AC}}})
+    @test_broken !(Tuple{Vararg{U}} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test Tuple{U,U} <: Union{Tuple{AB,AB},Tuple{BC,BC},Tuple{AC,AC}}
+    # the order of the members doesn't matter
+    let x = Tuple{U,U,Vararg{U}}, W = Tuple{U,U,Vararg{BC}}
+        a, b, c = (Tuple{T,U,Vararg{U}} for T in (A,B,C))
+        @test x <: Union{a,b,c,W}
+        @test x <: Union{W,a,b,c}
+    end
+    # neither many choices nor deep nesting take long
+    let Ts = Any[Val{i} for i in 1:40]
+        y = Union{(NTuple{4,Union{Ts[1:end .!= i]...}} for i in 1:40)...}
+        @test NTuple{4,Union{Ts...}} <: y
+    end
+    @test NTuple{8,AB} <: Union{(Tuple{t...} for t in Iterators.product(ntuple(_ -> (A, B), 8)...))...}
+    @test NTuple{40000,AB} <: Union{Tuple{Vararg{AbstractString}},Tuple{Vararg{Signed}}}
+    let X = Tuple{AB}, Y = Tuple{A}
+        for _ in 1:8
+            X, Y = Tuple{X,Int}, Union{Tuple{Y,Int},Tuple{Y,Char}}
+        end
+        @test !(X <: Y)
+    end
+end
+
 # TypeVars deduced as non-type constants (#20869)
 @testintersect(Tuple{Val{0}, Val{Val{N}}} where N, Tuple{Val{N}, Val{Val{N}}} where N, Tuple{Val{0},Val{Val{0}}})
 @testintersect(Tuple{Val{N}, Val{Val{0}}} where N, Tuple{Val{N}, Val{Val{N}}} where N, Tuple{Val{0},Val{Val{0}}})
