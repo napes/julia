@@ -917,6 +917,12 @@ end
     end
     @test tryparse(BigInt, "0x") === nothing
     @test_throws ArgumentError("premature end of integer: \"0x\"") parse(BigInt, "0x")
+    # GMP by itself would read these as numbers (#44570)
+    for s in ("--5", "+-5", "- -5", "0x-5", "1 2", "1\n2", "0x 5", "5\0")
+        @test tryparse(BigInt, s) === nothing
+        @test_throws ArgumentError("invalid BigInt: $(repr(s))") parse(BigInt, s)
+    end
+    @test parse(BigInt, " - 5 ") == -5
 end
 
 @testset "misc BigInt methods" begin
