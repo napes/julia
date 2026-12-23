@@ -599,8 +599,17 @@ for T in (Nothing, Missing)
 end
 
 # PR #61915: `promote_typejoin_union` must handle `Type{X}` (a `TypeEq` kind), not error
-@test Base.promote_typejoin_union(Type{Int}) === Type{Int}
+# and return an upper bound on the `typeof` of its instances, which `Type{X}` is not
+@test Base.promote_typejoin_union(Type{Int}) === Type
+@test Base.promote_typejoin_union(Type) === Type
+@test Base.promote_typejoin_union(Type{<:Integer}) === Type
+@test Base.promote_typejoin_union(Core.TypeEgal{Int}) === DataType
+@test Base.promote_typejoin_union(Core.TypeEgal{Vector}) === UnionAll
 @test Base.promote_typejoin_union(Union{Type{Int}, Type{String}}) === Type
+@test Base.promote_typejoin_union(Union{Type{Int}, Nothing}) === Union{Type, Nothing}
+@test Base.promote_typejoin_union(Tuple{Type, Int}) === Tuple{Type, Int}
+@test Base.promote_typejoin_union(Tuple{Int, Vararg{Type}}) === Tuple{Int, Vararg{Type}}
+@test Base.promote_typejoin_union(Tuple{Vector, Int}) === Any
 @test fieldtype.(Tuple{Int,Float32,Int}, [1, 2, 3]) == [Int, Float32, Int]
 @test typeof.(Any[Int, "x", 1.0]) == [DataType, String, Float64]
 # PR #61915: dispatching `::Type{Type{T}}` on a `TypeEq`-typed value (e.g. iterating a

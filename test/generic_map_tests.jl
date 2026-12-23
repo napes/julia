@@ -77,6 +77,8 @@ function generic_map_tests(mapf, inplace_mapf=nothing)
     @test map(x -> x < 0 ? false : x, Int[]) isa Vector{Integer}
     @test map(i -> ((x=i, y=(i==1 ? 1 : "a")), 3), 1:4) isa
         Vector{Tuple{NamedTuple{(:x, :y)}, Int}}
+    @test map(identity, Type{Int}[]) isa Vector{Type}
+    @test map(x -> (x, 1), Type{Int}[]) isa Vector{Tuple{Type, Int}}
 end
 
 function testmap_equivalence(mapf, f, c...)
