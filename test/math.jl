@@ -1711,6 +1711,10 @@ end
     @test abs(E ^ (Z^62-1) * E ^ (-Z^62+1) - 1) <= eps(1.0)
     n, x = -1065564664, 0.9999997040311492
     @test abs(x^n - Float64(big(x)^n)) / eps(x^n) == 0 # ULPs
+    # power by squaring is compensated, so its result is rounded only once
+    @testset "$x^$n" for x in (0.7, 1.1, 1.9, 10.0), n in (-68, -7, 7, 30, 68, 200)
+        @test x^n == Float64(big(x)^n)
+    end
     @test E ^ (big(2)^100 + 1) == 0
     @test E ^ 6705320061009595392 == nextfloat(0.0)
     n = Int64(1024 / log2(E))

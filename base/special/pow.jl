@@ -148,5 +148,6 @@ end
     end
     err = muladd(y, xnlo, x*ynlo)
     # x*y when err is zero, to keep the sign of a zero result
-    return ifelse(isfinite(x) & isfinite(err) & !iszero(err), muladd(x, y, err), x*y)
+    # `fma` and not `muladd`, which may round twice, and so lose what `err` is kept for
+    return ifelse(isfinite(x) & isfinite(err) & !iszero(err), fma(x, y, err), x*y)
 end
