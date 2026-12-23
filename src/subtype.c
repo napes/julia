@@ -308,6 +308,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // all its lower bounds allow, which is the same for
                               // every instance only if all of those are (see
                               // `jl_varbinding_t.lb_varies`)
+    int declared_bounds;      // true while comparing a variable's declared bounds with each other
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
                               // UnionAll var can only alias one already in `vars`;
                               // -1 until computed from `inputs` (see `may_capture_free_var`)
@@ -663,6 +664,7 @@ static void alloc_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_CANSAFEPOIN
             ct->gcstack = &se->gcframe;
             jl_svec_t *sv = jl_alloc_svec(len * 3);
             se->roots[0] = (jl_value_t*)sv;
+            JL_GC_PROMISE_ROOTED(sv); // by the frame above
         }
     }
     else {
@@ -1304,7 +1306,7 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     int saved_channel = e->bound_channel;
     int saved_spell = e->spell_channel;
     int saved_descent = e->value_descent;
-    if (jl_has_free_typevars(x)) {
+    if (jl_has_free_typevars(x) || e->declared_bounds) {
         if (e->bound_channel > BOUND_PROXY)
             e->bound_channel = BOUND_PROXY;
         if (e->spell_channel > BOUND_PROXY)
@@ -1421,7 +1423,7 @@ static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved
     jl_varbinding_t *v = e->vars;
     int i = 0;
     while (v != NULL && i < nsaved) {
-        if (v->occurs_cov > v->cov_diag)
+        if (v->occurs_cov > v->cov_diag && !e->declared_bounds)
             v->cov_diag = v->occurs_cov;
         v->occurs_cov = saved[i++];
         v = v->prev;
@@ -1529,7 +1531,7 @@ static int var_occurs_in_inner_ub(jl_value_t *v, int pos, jl_typeenv_t *binders,
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
     if (bb == NULL) {
-        if (innervar && e->intersection)
+        if (innervar && (e->intersection || e->declared_bounds))
             return 1;
         if (innervar)
             return subtype_left_var(b->ub, a, e, param);
@@ -1541,6 +1543,8 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         a != jl_bottom_type && a != (jl_value_t *)jl_any_type)
         return 0;
     if (!bb->existential) {  // check ∀b . b<:a
+        if (e->declared_bounds)
+            return 1;
         // The expanded bound `bb->ub` lives in the forall-side context;
         // its covariant typevar occurrences must not combine with the
         // surrounding tuple body's occurrences.
@@ -1572,7 +1576,7 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
             bb->ub = ub;
         JL_GC_POP();
     }
-    else {
+    else if (!jl_has_free_typevars(a) || !reachable_var(a, b, e)) { // avoid a cycle, as above
         // `simple_meet` resolves the greatest-lower-bound of `bb->ub` and `a`
         // precisely when one operand subsumes the other (or they are disjoint);
         // otherwise it now returns an exact `Intersect{bb->ub, a}` meet node
@@ -1589,7 +1593,7 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
 static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
     if (bb == NULL) {
-        if (innervar && e->intersection)
+        if (innervar && (e->intersection || e->declared_bounds))
             return 1;
         if (innervar)
             return subtype_left_var(a, b->lb, e, param);
@@ -1601,6 +1605,8 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         a != jl_bottom_type && a != (jl_value_t *)jl_any_type)
         return 0;
     if (!bb->existential) {  // check ∀b . b>:a
+        if (e->declared_bounds)
+            return 1;
         // Symmetric to var_lt: scope forall-side occurrences from the expanded
         // lower bound away from the enclosing tuple body.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
@@ -1628,6 +1634,8 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         if (!ub_ok)
             return 0;
     }
+    if (e->declared_bounds && jl_has_free_typevars(bb->lb))
+        return 1; // a left-side variable in `lb` may include `a` already
     // when the var is pinned (`lb === ub`), `a <= ub` was just checked and a
     // join picking `a` proves `lb <= a`, i.e. `a` respells the same type: keep
     // the existing spelling unless `a`'s is more authoritative (see `lb_spell`)
@@ -2241,6 +2249,63 @@ static int may_capture_free_var(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_N
     return !e->closed_inputs && jl_has_typevar(t, v);
 }
 
+static int has_nested_typevar(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(t))
+        return has_nested_typevar(((jl_uniontype_t*)t)->a) || has_nested_typevar(((jl_uniontype_t*)t)->b);
+    return !jl_is_typevar(t) && jl_has_free_typevars(t);
+}
+
+// `var_lt` and `var_gt` compare each new bound of an existential variable with its other bound, but
+// nothing compares the two that it was declared with. If they contain outer variables, `lb <: ub`
+// is a constraint on those: `{S, S<:T<:Int}` implies `S<:Int`. This is checked after the body, when
+// more is known about them. A left-side variable passes, since it can be more restricted than its
+// own bounds say, by those of another variable. Variables on both sides are not checked if one is
+// inside a constructor, since a constraint such as `Ref{S}<:R` can lead back to itself without end.
+static int check_declared_bounds(jl_tvar_t *v, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    if (v->lb == jl_bottom_type || v->ub == (jl_value_t*)jl_any_type)
+        return 1;
+    if (jl_has_free_typevars(v->lb) && jl_has_free_typevars(v->ub) &&
+        (has_nested_typevar(v->lb) || has_nested_typevar(v->ub)))
+        return 1;
+    // Inside a parameter, more of the type can follow, and comparing its left-side variables with
+    // a constraint kept from here could fail for the same reason. So only test it.
+    jl_savedenv_t se;
+    if (param != PARAM_NONE)
+        save_env(e, &se, 1);
+    int saved = e->declared_bounds;
+    e->declared_bounds = 1;
+    int sub = subtype_ccheck(v->lb, v->ub, e);
+    e->declared_bounds = saved;
+    if (param != PARAM_NONE) {
+        // the choices made on the right and the values in `envout` stay
+        int rdepth = e->Runions.depth, oldidx = e->envidx;
+        e->envidx = e->envsz;
+        restore_env(e, &se, 1);
+        e->envidx = oldidx;
+        e->Runions.depth = rdepth;
+        free_env(&se);
+    }
+    return sub;
+}
+
+static void flip_vars(jl_stenv_t *e);
+
+// Whether no value satisfies the declared bounds of some left-side variable. Then the type on the
+// left has no instances, and is a subtype of anything that it matches, also of a copy of itself.
+static int left_var_is_empty(jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    int empty = 0;
+    jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
+    flip_vars(e); // look for a value as for a right-side variable
+    for (jl_varbinding_t *v = e->vars; v != NULL && !empty; v = v->prev)
+        empty = v->existential && !check_declared_bounds(v->var, e, PARAM_COVARIANT);
+    flip_vars(e);
+    pop_unionstate(&e->Runions, &oldRunions);
+    return empty;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
@@ -2264,7 +2329,8 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     int ans;
     if (R) {
         e->envidx++;
-        ans = subtype(t, u->body, e, param);
+        ans = subtype(t, u->body, e, param) &&
+              (check_declared_bounds(u->var, e, param) || left_var_is_empty(e));
         e->envidx--;
     }
     else {
@@ -4111,7 +4177,8 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
 
                     // Both variables are existential. We need to annotate the constraint
                     // on the inner-most variable, so check which one that is.
-                    if (var_outside(e, (jl_tvar_t*)x, (jl_tvar_t*)y)) {
+                    // For declared bounds, `y->lb = x` would make a diagonal `y` look abstract.
+                    if (!e->declared_bounds && var_outside(e, (jl_tvar_t*)x, (jl_tvar_t*)y)) {
                         record_var_occurrence(xx, e, param);
                         return var_gt((jl_tvar_t*)y, x, e, param, yy, yinner);
                     }
@@ -4794,6 +4861,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->diverged = 0;
     e->inv_open = 0;
     e->inv_union = 0;
+    e->declared_bounds = 0;
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;

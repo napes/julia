@@ -1805,6 +1805,44 @@ f26405(::Type{T}) where {T<:Union{Integer, Missing}} = T
 abstract type Foo24748{T1,T2,T3} end
 @test !(Foo24748{Int,Float64,Ref{Integer}} <: Foo24748{<:T,<:T,Ref{T}} where T)
 
+# the declared bounds of a variable constrain the outer variables in them
+let F = Float64
+    @test !(Tuple{String,Ref{F}} <: Tuple{S,Ref{T}} where {S,S<:T<:F})
+    @test !(Tuple{String,F} <: Tuple{S,T} where {S,S<:T<:F})
+    @test Tuple{Int,Ref{Real}} <: Tuple{S,Ref{T}} where {S,S<:T<:Real}
+    @test !(Tuple{Char,Int,Int} <: Tuple{S,T,T} where {T<:Int,F<:S<:Union{Char,T}})
+    @test Tuple{Char,F,F} <: Tuple{S,T,T} where {T<:F,F<:S<:Union{Char,T}}
+    @test !(Tuple{Int,Ref{String}} <: Tuple{T,Ref{S}} where {S,Int<:T<:S})
+    @test !(Tuple{Ref{String},Union{Char,F}} <: Tuple{Ref{S},Union{Char,R}} where {T<:F,R<:T,String<:S<:T})
+    # ... also through another variable
+    @test !(Tuple{String,Int,Ref{Int}} <: Tuple{S,T,Ref{R}} where {S,R,S<:T<:R})
+    # ... without making a diagonal variable abstract
+    @test Tuple{Int,Int,Int} <: Tuple{R,R,T} where {S,R,S<:T<:R}
+    # ... or following bounds in a circle
+    @test !(Tuple{F,Ref{Union{F,Int}}} <: Tuple{S,Ref{T}} where {T<:Int,T<:R<:T,T<:S<:Union{Char,R}})
+    # ... or if they are closed, and nothing is between them
+    @test !(Tuple{Int} <: Tuple{T} where F<:T<:Union{Char,Int})
+    @test !(Tuple{Ref{W} where W>:Real,Int} <: Tuple{Ref{W} where W>:S,S} where F<:S<:Union{Char,Int})
+    # ... but a type without instances is still a subtype of the same type
+    @test (Ref{T} where Int<:T<:String) <: Union{Int,Ref{T} where Int<:T<:String}
+    @test (Tuple{T,Int} where Int<:T<:String) <: (Tuple{T,Any} where Int<:T<:String)
+    @test (Tuple{S,T} where {S<:Int,String<:T<:S}) <: Union{Int,Tuple{S,T} where {S<:Int,String<:T<:S}}
+    # a variable on the left can be more restricted than its own bounds say
+    @test (Tuple{S,Ref{T}} where {S,S<:T<:F}) <: (Tuple{S,Ref{T}} where {S,S<:T<:Real})
+    @test (Tuple{S,T} where {S,S<:T<:F}) <: (Tuple{S,T} where {S,S<:T<:Real})
+    @test (Pair{S,T} where {S,Int<:T<:S}) <: (Pair{S,T} where {S,Int<:T<:Union{S,String}})
+    @test (Tuple{S,T,T,Ref{S}} where {T<:Real,Int<:S<:T}) <: (Tuple{S,T,T,Ref{S}} where {T,Int<:S<:T})
+    @test (Tuple{Pair{T,R} where S<:R<:T,Ref{<:S}} where {S<:Int,T}) <: (Tuple{Pair{T,R} where S<:R<:T,Ref{<:S}} where {S,T})
+end
+let f(x::S, y::Ref{T}) where {S,S<:T<:Real} = (S, T),
+    g(x::S, y::Ref{T}) where {S,S<:T<:Type} = (S, T),
+    h(x::T...) where {S,Int<:T<:S} = @isdefined(S)
+    @test f(1, Ref{Real}(1)) == (Int, Real)
+    @test_throws MethodError f("a", Ref{Real}(1))
+    @test g(Int, Ref{Type}(Int)) == (DataType, Type)
+    @test !h()
+end
+
 # issue #26129
 @test !(Tuple{Type{Union{Missing, Float64}}, Type{Vector{Missing}}} <: Tuple{Type{T}, Type{Vector{T}}} where T)
 @test !(Tuple{Type{Union{Missing, Float64}}, Type{Vector{Float64}}} <: Tuple{Type{T}, Type{Vector{T}}} where T)
