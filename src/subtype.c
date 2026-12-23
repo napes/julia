@@ -2932,6 +2932,128 @@ static int union_has_kind_component(jl_value_t *y) JL_NOTSAFEPOINT
     return is_kind_or_anytype(y);
 }
 
+static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *subtype);
+
+static int contains_union_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    return jl_is_uniontype(t);
+}
+
+JL_TYPE_WALKER(contains_union, contains_union_visit)
+
+// Which kinds in `mask` does the tuple element `yi` take, for an element `xi` on
+// the left? All or none, unless `mask` is the kind cover of a `Type{T}`.
+// Only uses checks that do not search through unions, so it may miss some.
+static int typeeq_element_kinds(jl_value_t *xi, int mask, jl_value_t *yi) JL_CANSAFEPOINT
+{
+    int i, sub, kinds = 0;
+    if (obviously_egal(xi, yi) || (yi == (jl_value_t*)jl_type_type && jl_is_some_Type(xi)))
+        return mask;
+    if (obvious_subtype(xi, yi, yi, &sub)) {
+        if (sub)
+            return mask;
+    }
+    else if (!contains_union(xi, 0, NULL, NULL) && !contains_union(yi, 0, NULL, NULL) &&
+             jl_subtype(xi, yi)) {
+        return mask;
+    }
+    if (jl_is_uniontype(yi))
+        return typeeq_element_kinds(xi, mask, ((jl_uniontype_t*)yi)->a) |
+               typeeq_element_kinds(xi, mask, ((jl_uniontype_t*)yi)->b);
+    for (i = 0; i < 6; i++) {
+        if ((mask & typeeq_kind_bits[i]) &&
+            typeeq_kind_le(typeeq_kind_datatype(typeeq_kind_bits[i]), yi))
+            kinds |= typeeq_kind_bits[i];
+    }
+    return kinds;
+}
+
+#define MAX_KIND_COVER 32 // elements of the tuple, and components of the union
+
+// Is every choice of one kind from each `left[i]` in some row of `rows`? What the
+// first row leaves over at each element has to be covered by the later rows. That
+// can take exponential time, so give up (answering no) after `*fuel` rows.
+static int typeeq_rows_cover(const uint8_t *left, uint8_t (*rows)[MAX_KIND_COVER],
+                             size_t nrows, size_t n, int *fuel) JL_NOTSAFEPOINT
+{
+    size_t i;
+    for (; ; rows++, nrows--) {
+        if (nrows == 0 || (*fuel)-- <= 0)
+            return 0;
+        for (i = 0; i < n && (left[i] & rows[0][i]); i++);
+        if (i == n)
+            break;
+    }
+    uint8_t rest[MAX_KIND_COVER];
+    memcpy(rest, left, n);
+    for (i = 0; i < n; i++) {
+        rest[i] = left[i] & ~rows[0][i];
+        if (rest[i] && !typeeq_rows_cover(rest, rows + 1, nrows - 1, n, fuel))
+            return 0;
+        rest[i] = left[i] & rows[0][i];
+    }
+    return 1;
+}
+
+// Does some tuple in `y` have a kind where `x` has a `Type{T}`? If not, each tuple takes all or
+// none of an element, so together they cover no more than each alone.
+static int union_has_kind_element(jl_datatype_t *x, jl_value_t *y) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y))
+        return union_has_kind_element(x, ((jl_uniontype_t*)y)->a) ||
+               union_has_kind_element(x, ((jl_uniontype_t*)y)->b);
+    size_t i, ny = jl_is_tuple_type(y) ? jl_nparams(y) : 0;
+    for (i = 0; ny > 0 && i < jl_nparams(x); i++) {
+        jl_value_t *yi = jl_tparam(y, i < ny ? i : ny - 1);
+        if (jl_is_typeeq(jl_tparam(x, i)) &&
+            union_has_kind_component(jl_is_vararg(yi) ? jl_unwrap_vararg(yi) : yi))
+            return 1;
+    }
+    return 0;
+}
+
+// The kind cover for the `Type{T}` elements of a tuple: `Tuple{Type{Int}}` lies in
+// `Union{Tuple{DataType},Tuple{UnionAll}}`, but in neither component alone. This
+// is a closed side query like the above, over the tuples in `y` that have no `where`.
+static int typeeq_tuple_kind_cover(jl_datatype_t *x, jl_value_t *y) JL_CANSAFEPOINT
+{
+    size_t i, j, n = jl_nparams(x), nc = 0, nrows = 0;
+    for (i = 0; i < n && !jl_is_typeeq(jl_tparam(x, i)); i++);
+    if (i == n || n > MAX_KIND_COVER || !union_has_kind_element(x, y) ||
+        jl_has_free_typevars((jl_value_t*)x) || jl_has_free_typevars(y))
+        return 0;
+    int vx = jl_is_va_tuple(x);
+    uint8_t masks[MAX_KIND_COVER], rows[MAX_KIND_COVER][MAX_KIND_COVER];
+    for (i = 0; i < n; i++) {
+        jl_value_t *xi = jl_tparam(x, i);
+        // an element that is not split gets a bit that is no kind's
+        masks[i] = jl_is_typeeq(xi) ? typeeq_kind_mask(jl_typeeq_T(xi)) : TYPEEQ_KIND_ALL + 1;
+    }
+    jl_value_t *closed[MAX_KIND_COVER];
+    typeeq_collect_closed_components(y, closed, &nc, MAX_KIND_COVER);
+    if (nc < 2)
+        return 0;
+    for (j = 0; j < nc; j++) {
+        if (!jl_is_tuple_type(closed[j]))
+            continue;
+        size_t ny = jl_nparams(closed[j]);
+        jl_vararg_kind_t vy = jl_va_tuple_kind((jl_datatype_t*)closed[j]);
+        if (vy == JL_VARARG_UNBOUND ? n + !vx < ny : vy != JL_VARARG_NONE || vx || n != ny)
+            continue;
+        for (i = 0; i < n; i++) {
+            jl_value_t *xi = jl_tparam(x, i), *yi = jl_tparam(closed[j], i < ny ? i : ny - 1);
+            xi = jl_is_vararg(xi) ? jl_unwrap_vararg(xi) : xi;
+            yi = jl_is_vararg(yi) ? jl_unwrap_vararg(yi) : yi;
+            rows[nrows][i] = typeeq_element_kinds(xi, masks[i], yi);
+            if (!rows[nrows][i])
+                break;
+        }
+        nrows += i == n;
+    }
+    int fuel = 1000;
+    return nrows > 1 && typeeq_rows_cover(masks, rows, nrows, n, &fuel);
+}
+
 // Does `t` contain a typevar with a binding in the environment `e` (i.e. one
 // introduced by a `where` enclosing this query)? A `Type{T}` parameter whose
 // free typevars are all dangling instead is an internal dispatch key for one
@@ -3025,6 +3147,12 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 typeeq_subtype_kind_cover(xp0, y))
                 return 1;
         }
+        // Likewise for the `Type{T}` elements of a tuple. The answer does not depend on
+        // any choice in the union search, so at the top it is only needed before the first
+        // one. Inside a choice, `x` and `y` can be elements that were not compared before.
+        if (jl_is_tuple_type(x) && (e->Runions.depth > 0 || e->Runions.used == 0) &&
+            typeeq_tuple_kind_cover((jl_datatype_t*)x, y))
+            return 1;
         if (jl_is_unionall(x))
             return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
         int ui = 1;
