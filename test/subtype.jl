@@ -4041,6 +4041,34 @@ end
     @test typeintersect(Type{Union{Int,String}}, Union) == Type{Union{Int,String}}
     @test typeintersect(Type{Union{Int,String}}, DataType) == Union{}
     @test typeintersect(Type{Int}, Core.AnyType) == Type{Int}
+    # the kind cover also applies to the elements of a tuple
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{UnionAll}}
+    @test Tuple{Type{Int},Vector{Int}} <: Union{Tuple{DataType,AbstractVector},Tuple{UnionAll,Vector}}
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType,Vararg{Any}},Tuple{Vararg{UnionAll}}}
+    @test !(Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{Union}})
+    @test !(Tuple{Type{Int},Int} <: Union{Tuple{DataType,Int},Tuple{UnionAll,String}})
+    @test !(Ref{Type{Int}} <: Union{Ref{DataType},Ref{UnionAll}})
+    # the kind can be in a tuple's `Vararg`, or beside other types
+    @test Tuple{Int,Type{Int}} <: Union{Tuple{Any,Union{Int,DataType}},Tuple{Int,Vararg{UnionAll}}}
+    @test !(Tuple{Type{Int},Int} <: Union{Tuple{Type{Int},DataType},Tuple{Type{String},Int}})
+    let D = DataType, U = UnionAll, B = Core.TypeofBottom, x = Tuple{Type{Int},Type{String}}
+        @test x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D},Tuple{U,U}}
+        @test !(x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D}})
+        @test !(x <: Union{Tuple{D,D},Tuple{U,U}})
+        x = Tuple{Type{Int},Vararg{Type{Int}}}
+        @test x <: Union{Tuple{D,Vararg{Type}},Tuple{U,Vararg{Any}}}
+        @test !(x <: Union{Tuple{D,Vararg{B}},Tuple{U,Vararg{B}}})
+        # neither of these may take time exponential in the length
+        x, y = NTuple{30,Type{Int8}}, NTuple{29,Union{D,U}}.parameters
+        @test !(x <: Union{NTuple{30,Union{D,Int}},NTuple{30,Union{U,Int}}})
+        @test x <: Union{Tuple{D,y...},Tuple{U,y...}}
+    end
+    # nor does it matter whether the tuple is inside another one, or what else is in the union
+    let x = Tuple{Int8,Tuple{Type{Int}}}, y = Tuple{Integer,Union{Tuple{DataType},Tuple{UnionAll}}}
+        @test x <: y
+        @test x <: Union{Tuple{Int64,Any},y}
+        @test x <: Union{Tuple{Int64,Any},y,x}
+    end
     # union construction must not absorb `Type{T}` into a kind
     @test Union{Type{Int},DataType} isa Union
     @test (Union{Type{Vector{T}},DataType} where T) isa UnionAll
