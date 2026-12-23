@@ -1754,7 +1754,7 @@ static jl_value_t *widen_pinned_Type(jl_value_t *t JL_PROPAGATES_ROOT, jl_stenv_
 // existential (intersection) direction the tag instead selects the (nonempty)
 // tag-homogeneous slice of the members as the witness for the diagonal
 // variable, so the unconditional tag is a valid choice there.
-static jl_value_t *widen_Type_if_concrete(jl_value_t *t JL_PROPAGATES_ROOT, jl_stenv_t *e, typeeq_varctx_t *wenv, int existential) JL_NOTSAFEPOINT
+static jl_value_t *widen_Type_if_concrete(jl_value_t *t JL_PROPAGATES_ROOT, jl_stenv_t *e, typeeq_varctx_t *wenv, int existential) JL_CANSAFEPOINT
 {
     jl_value_t *w = widen_pinned_Type(t, e, wenv);
     if (w == NULL && jl_is_typeeq(t) && !jl_is_typevar(jl_typeeq_T(t))) {
@@ -1765,10 +1765,14 @@ static jl_value_t *widen_Type_if_concrete(jl_value_t *t JL_PROPAGATES_ROOT, jl_s
     if (w != NULL)
         return w;
     if (jl_is_uniontype(t)) {
-        jl_value_t *a = widen_Type_if_concrete(((jl_uniontype_t*)t)->a, e, wenv, existential);
-        jl_value_t *b = widen_Type_if_concrete(((jl_uniontype_t*)t)->b, e, wenv, existential);
-        if (a == b)
-            return a;
+        jl_value_t *a = NULL, *b = NULL;
+        JL_GC_PUSH2(&a, &b);
+        a = widen_Type_if_concrete(((jl_uniontype_t*)t)->a, e, wenv, existential);
+        b = widen_Type_if_concrete(((jl_uniontype_t*)t)->b, e, wenv, existential);
+        if (a != ((jl_uniontype_t*)t)->a || b != ((jl_uniontype_t*)t)->b)
+            t = simple_join(a, b);
+        JL_GC_POP();
+        return t;
     }
     if (jl_is_unionall(t)) {
         // vars bound by binders we walk past are not dangling
@@ -2306,16 +2310,38 @@ static int left_var_is_empty(jl_stenv_t *e) JL_CANSAFEPOINT
     return empty;
 }
 
+// The outer variables in the upper bound of `vb` were bound using `vb->lb`. If `lb` is reported
+// for `vb` instead, they have to admit that too: `{T, S<:T}` with `S = DataType` needs
+// `T >: DataType`. Returns 0, and leaves them as they are, if another constraint rules it out.
+static int widen_outer_bounds(jl_value_t *lb, jl_varbinding_t *vb, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    int oldidx = e->envidx;
+    e->envidx = e->envsz; // keep the `envout` values of inner variables
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int ans = subtype_ccheck(lb, vb->ub, e);
+    // a diagonal variable has to stay concrete
+    for (jl_varbinding_t *v = vb->prev; ans && v != NULL; v = v->prev) {
+        if (cov_count(v) > 1 && is_leaf_typevar(v->var) && !vb_body_occurs_inv(v) && !jl_is_typevar(v->lb))
+            ans = is_leaf_bound(widen_Type_if_concrete(v->lb, e, NULL, e->intersection));
+    }
+    if (!ans)
+        restore_env(e, &se, 1);
+    free_env(&se);
+    e->envidx = oldidx;
+    return ans;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
-    jl_value_t *new_tvar = NULL, *tags = NULL;
+    jl_value_t *new_tvar = NULL, *tags = NULL, *widened_lb = NULL;
     jl_varbinding_t vb;
     memset(&vb, 0, sizeof(vb));
     vb.existential = R;
     vb.depth0 = e->invdepth;
     vb.prev = e->vars;
-    JL_GC_PUSH6(&u, &vb.lb, &vb.ub, &vb.innervars, &new_tvar, &tags);
+    JL_GC_PUSH7(&u, &vb.lb, &vb.ub, &vb.innervars, &new_tvar, &tags, &widened_lb);
     // a free input typevar sharing `u->var`'s identity is not in `e->vars`, so
     // `unalias_unionall` cannot see it; closed inputs have no such occurrences
     if (may_capture_free_var(t, u->var, e))
@@ -2362,7 +2388,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     // diagonal constraints, but not invariant matches. This is only a local
     // view for checks and envout; keep `vb.lb` structurally precise.
     int widen_lb = !vb.occurs_inv && (diagonal || (vb.occurs_cov == 1 && vb.cov_diag == 0));
-    jl_value_t *widened_lb = widen_lb ? widen_Type_if_concrete(vb.lb, e, NULL, e->intersection) : vb.lb;
+    widened_lb = widen_lb ? widen_Type_if_concrete(vb.lb, e, NULL, e->intersection) : vb.lb;
     if (ans && (vb.concrete || (diagonal && is_leaf_typevar(u->var)))) {
         jl_value_t *concrete_lb = diagonal ? widened_lb : vb.lb;
         if (vb.concrete && !diagonal && !is_leaf_bound(vb.ub)) {
@@ -2379,6 +2405,16 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         else if (!is_leaf_bound(concrete_lb)) {
             ans = 0;
         }
+    }
+    if (ans && R && e->envidx < e->envsz && !vb.occurs_inv) {
+        if (widen_lb || vb.occurs_cov) {
+            // a variable that also occurs in the bounds of others is only widened if they allow it
+            jl_value_t *lb = widen_lb ? widened_lb : widen_Type_if_concrete(vb.lb, e, NULL, e->intersection);
+            if (lb != vb.lb && widen_outer_bounds(lb, &vb, e))
+                widened_lb = lb;
+        }
+        if (jl_is_typeegal(widened_lb))
+            widened_lb = (jl_value_t*)jl_wrap_Type(jl_typeegal_T(widened_lb)); // don't report a dispatch key
     }
     e->vars = vb.prev;
 
@@ -2484,7 +2520,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         // than the left side. In that case, and whenever the left side does not
         // widen, the reported bound covers both the keys and their tags.
         int keep_keys = !widen_lb || vb.arm_occurs;
-        if (e->instance_envout && !vb.occurs_inv && vb.occurs_cov) {
+        if (e->instance_envout && !vb.occurs_inv && cov_count(&vb)) {
             jl_value_t *keys = keep_keys ? vb.lb : lb;
             tags = widen_Type_tags(keys, e, NULL);
             if (keep_keys && tags != keys)
@@ -2791,7 +2827,7 @@ static jl_value_t *pick_member(jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
 }
 
 // Whether some variable on the right already has a lower bound that the diagonal rule forbids
-static int breaks_diagonal_rule(jl_stenv_t *e) JL_NOTSAFEPOINT
+static int breaks_diagonal_rule(jl_stenv_t *e) JL_CANSAFEPOINT
 {
     for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
         if (v->existential && cov_count(v) > 1 && is_leaf_typevar(v->var) &&
