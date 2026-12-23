@@ -345,11 +345,14 @@ function du_visit!(ctx, state::DefUseState, e)
 
     elseif k == :symbolicblock
         # Skip the first child (break target label) - it's not a @goto target
-        # No save/restore needed: the body always executes (break just exits early)
+        prev = copy(state.live)
         has_label = false
         for child in children(e)[2:end]
             has_label |= du_visit!(ctx, state, child)
         end
+        # A `break` could have skipped any assignment in the body
+        du_kill!(state)
+        has_label || du_restore!(state, prev)
         return has_label
 
     elseif is_leaf(e) || is_quoted(e) ||
