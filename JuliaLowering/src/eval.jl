@@ -229,8 +229,9 @@ struct SourceByteTable
         @assert allunique(line_starts)
         @assert length(line_starts) > 0
         for s in spans
-            @assert 0 < s[2] "linenode provenance; expected SourceCode"
-            @assert 0 < s[1] <= s[2]+1
+            # An empty span at the first byte is `(1, 0)`, so only `s[1]` tells
+            @assert 0 < s[1] "linenode provenance; expected SourceCode"
+            @assert s[1] <= s[2]+1
         end
         if !isempty(spans)
             @assert !isempty(line_starts)
@@ -258,7 +259,7 @@ function SourceByteTable(sf::SourceCode, spans::Vector{Tuple{Int32, Int32}})
         first_line += 1
     end
     max_byte = maximum(maximum, spans)
-    while !isempty(line_starts) && max_byte < line_starts[end]
+    while length(line_starts) >= 2 && max_byte < line_starts[end]
         pop!(line_starts)
     end
     SourceByteTable(Symbol(sf.filename), first_line, spans, line_starts)

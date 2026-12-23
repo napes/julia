@@ -33,6 +33,13 @@ end
     test_byte_precise(csbt, numchildren(st[2]))
 end
 
+# An unexpected closing bracket is an error node with an empty span before it
+@testset "Empty span at the first byte" begin
+    for str in [")", "]", "}", ")\n", ")\n\n1"]
+        @test_throws Meta.ParseError JuliaLowering.include_string(test_mod, str)
+    end
+end
+
 @testset "Attaching DebugInfo to methods" begin
     local f = JuliaLowering.include_string(test_mod, """
     function f_with_debuginfo(x)
