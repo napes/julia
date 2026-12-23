@@ -2180,6 +2180,89 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     return ans;
 }
 
+static int has_unbound_vararg(jl_value_t *x) JL_NOTSAFEPOINT
+{
+    size_t n = jl_is_tuple_type(x) ? jl_nparams(x) : 0;
+    return n > 0 && jl_vararg_kind(jl_tparam(x, n - 1)) == JL_VARARG_UNBOUND;
+}
+
+// The longest run of elements before any `Vararg`, over the tuples in the union `y`
+static size_t union_max_fixed_length(jl_value_t *y) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y)) {
+        size_t a = union_max_fixed_length(((jl_uniontype_t*)y)->a);
+        size_t b = union_max_fixed_length(((jl_uniontype_t*)y)->b);
+        return a > b ? a : b;
+    }
+    y = jl_unwrap_unionall(y);
+    if (!jl_is_tuple_type(y))
+        return 0;
+    size_t n = jl_nparams(y);
+    // `Tuple{T}` ends at one element, so the longer tuples have to be split from it
+    return n > 0 && jl_is_vararg(jl_tparam(y, n - 1)) ? n - 1 : n + 1;
+}
+
+static int contains_unbound_vararg(jl_value_t *x) JL_NOTSAFEPOINT
+{
+    x = jl_unwrap_unionall(x);
+    if (jl_is_uniontype(x))
+        return contains_unbound_vararg(((jl_uniontype_t*)x)->a) ||
+               contains_unbound_vararg(((jl_uniontype_t*)x)->b);
+    if (has_unbound_vararg(x))
+        return 1;
+    if (jl_is_tuple_type(x) && !jl_is_concrete_type(x)) {
+        for (size_t i = 0; i < jl_nparams(x); i++) {
+            jl_value_t *xi = jl_tparam(x, i);
+            if (contains_unbound_vararg(jl_is_vararg(xi) ? jl_unwrap_vararg(xi) : xi))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+// whether some member of `x` is a tuple of any length, with less than `n` elements before its `Vararg`
+static int has_shorter_vararg(jl_value_t *x, size_t n) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(x))
+        return has_shorter_vararg(((jl_uniontype_t*)x)->a, n) ||
+               has_shorter_vararg(((jl_uniontype_t*)x)->b, n);
+    return has_unbound_vararg(x) && jl_nparams(x) - 1 < n;
+}
+
+#define MAX_VARARG_SPLITS 32
+
+// A tuple of any length may lie in a union of tuples but in no one of them:
+// `Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Int,Vararg{Integer}}}`. If `x` was not found to be a
+// subtype of the union `y`, check the shortest tuple in `x` and all the longer ones apart. This is
+// not tried if it would take many steps, since each of them goes over the whole union, or if the
+// elements that are repeated would be split as well, since each step would do that again.
+static int subtype_split_vararg(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
+{
+    if (!jl_is_uniontype(y) || !has_shorter_vararg(x, union_max_fixed_length(y)) ||
+        jl_has_free_typevars(x) || jl_has_free_typevars(y))
+        return 0;
+    if (jl_is_uniontype(x))
+        return jl_subtype(((jl_uniontype_t*)x)->a, y) && jl_subtype(((jl_uniontype_t*)x)->b, y);
+    size_t n = jl_nparams(x);
+    if (union_max_fixed_length(y) - (n - 1) > MAX_VARARG_SPLITS ||
+        contains_unbound_vararg(jl_unwrap_vararg(jl_tparam(x, n - 1))))
+        return 0;
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, n + 1);
+    for (size_t i = 0; i < n - 1; i++)
+        params[i] = jl_tparam(x, i);
+    params[n] = jl_apply_tuple_type_v(params, n - 1);
+    int ans = jl_subtype(params[n], y);
+    if (ans) {
+        params[n - 1] = jl_unwrap_vararg(jl_tparam(x, n - 1));
+        params[n] = jl_tparam(x, n - 1);
+        params[n] = jl_apply_tuple_type_v(params, n + 1);
+        ans = jl_subtype(params[n], y);
+    }
+    JL_GC_POP();
+    return ans;
+}
+
 // check n <: (length of vararg type v)
 static int check_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e) JL_CANSAFEPOINT
 {
@@ -2267,8 +2350,10 @@ static int subtype_tuple_varargs(
             // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
             // simulate the possibility of multiple arguments, which is needed
             // to implement the diagonal rule correctly.
-            if (!subtype(xp0, yp0, e, param)) return 0;
-            if (x_reps < 2 && !subtype(xp0, yp0, e, PARAM_COVARIANT)) return 0;
+            if (!subtype_split_vararg(xp0, yp0)) {
+                if (!subtype(xp0, yp0, e, param)) return 0;
+                if (x_reps < 2 && !subtype(xp0, yp0, e, PARAM_COVARIANT)) return 0;
+            }
         }
     }
 constrain_length:
@@ -2431,7 +2516,7 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
                 return 0;
         }
         else {
-            int sub = subtype(xi, yi, e, param);
+            int sub = subtype_split_vararg(xi, yi) || subtype(xi, yi, e, param);
             if (!sub)
                 return 0;
         }
@@ -3863,7 +3948,8 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
         if (obvious_subtype(x, ya, y0, subtype)) {
             if (*subtype)
                 return 1;
-            if (obvious_subtype(x, yb, y0, subtype))
+            // a tuple of any length may be in the union, but in neither branch
+            if (obvious_subtype(x, yb, y0, subtype) && (*subtype || !has_unbound_vararg(x)))
                 return 1;
         }
         else if (obvious_subtype(x, yb, y0, subtype)) {
@@ -4142,6 +4228,8 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
     e.inputs[1] = y;
     int subtype = forall_exists_subtype(x, y, &e, PARAM_NONE);
     free_stenv(&e);
+    if (!subtype)
+        subtype = subtype_split_vararg(x, y);
     assert(obvious_subtype == 3 || obvious_subtype == subtype || jl_has_free_typevars(x) || jl_has_free_typevars(y));
 #ifndef NDEBUG
     if (obvious_subtype == 0 || (obvious_subtype == 1 && envsz == 0))
@@ -4228,6 +4316,8 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
         init_stenv(&e, NULL, 0);
         int subtype = forall_exists_subtype(a, b, &e, PARAM_NONE);
         free_stenv(&e);
+        if (!subtype)
+            subtype = subtype_split_vararg(a, b);
         assert(subtype_ab == 3 || subtype_ab == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
 #ifndef NDEBUG
         if (subtype_ab != 0 && subtype_ab != 1) // ensures that running in a debugger doesn't change the result
@@ -4245,6 +4335,8 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
         init_stenv(&e, NULL, 0);
         int subtype = forall_exists_subtype(b, a, &e, PARAM_NONE);
         free_stenv(&e);
+        if (!subtype)
+            subtype = subtype_split_vararg(b, a);
         assert(subtype_ba == 3 || subtype_ba == subtype || jl_has_free_typevars(a) || jl_has_free_typevars(b));
 #ifndef NDEBUG
         if (subtype_ba != 0 && subtype_ba != 1) // ensures that running in a debugger doesn't change the result
