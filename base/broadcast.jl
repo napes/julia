@@ -746,6 +746,8 @@ _bc_eltype(bc::Broadcasted, i) = bc.f(_bc_eltypes(bc.args, i)...)
 # Tuples may have heterogenous eltypes across indices
 _bc_eltype(x::Number, i) = _broadcast_getindex(x, i)
 _bc_eltype(x::Tuple, i) = _broadcast_getindex(x, i)
+# This is exactly `T`, where `eltype(x)` allows any type that is `== T`
+_bc_eltype(x::Ref{Type{T}}, i) where {T} = _broadcast_getindex(x, i)
 # since this method only exists to be inferred, indexing x is never actually executed. the
 # inference barrier prevents recursion limiting, and ::eltype gives the desired result
 _bc_eltype(x, i) = _broadcast_getindex(Base.inferencebarrier(x), i)::eltype(x)
