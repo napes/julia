@@ -422,7 +422,8 @@ function emit_operator(l::Lexer, kind::Kind, precedence::PrecedenceLevel, take_s
     end
     tok = RawToken(kind, startpos(l), _position(l) - 1, precedence)
 
-    l.last_token = kind
+    # A suffixed adjoint like `'ᵀ` ends a value just as `'` does (see `lex_prime`)
+    l.last_token = precedence == PREC_QUOTE ? K"'" : kind
     return tok
 end
 
