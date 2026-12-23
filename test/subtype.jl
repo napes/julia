@@ -3706,6 +3706,16 @@ let
     @test C <: B
     @test X <: Y
 end
+# The meet node must be substituted into when a variable in it leaves scope: here `S` is
+# bounded by both the union and `W`, which is renamed once `Ref{W}` has been compared.
+let A = Tuple{Ref{W} where W>:Real, Int}
+    @test A <: Tuple{Ref{W} where W>:Int, Int}
+    @test A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,String}
+    @test A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,Float64}
+    @test !(A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Float64,String})
+    # `String` is in the union, but not in every `W`
+    @test !(Tuple{Ref{W} where W>:Real, String} <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,String})
+end
 
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in

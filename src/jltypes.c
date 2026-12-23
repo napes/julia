@@ -3158,6 +3158,22 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
         JL_GC_POP();
         return t;
     }
+    if (jl_is_intersecttype(t)) {
+        jl_intersecttype_t *it = (jl_intersecttype_t*)t;
+        jl_value_t *a = inst_type_w_(it->a, env, stack, check, nothrow, dcache);
+        jl_value_t *b = NULL;
+        JL_GC_PUSH2(&a, &b);
+        b = inst_type_w_(it->b, env, stack, check, nothrow, dcache);
+        if (a == NULL || b == NULL) {
+            assert(nothrow);
+            t = NULL;
+        }
+        else if (a != it->a || b != it->b) {
+            t = jl_new_struct(jl_intersect_type, a, b);
+        }
+        JL_GC_POP();
+        return t;
+    }
     if (jl_is_typeeq(t)) {
         jl_typeeq_t *te = (jl_typeeq_t*)t;
         jl_value_t *T = inst_type_w_(te->T, env, stack, check, nothrow ? 1 : 0, dcache);
