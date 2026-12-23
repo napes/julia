@@ -20,6 +20,8 @@ struct ScopeInfo
     # locals, args, sparams, and explicit globals belonging to this scope.
     # Variables captured from an outer scope are not included.
     vars::Dict{NameKey,IdTag}
+    # The `x` in each `:relayered_global` in this scope
+    relayered_globals::Vector{SyntaxTree}
     # See `LambdaBindings`. Nothing if not a lambda scope.  This is the final
     # collecting place for locals going in to closure conversion.
     locals_capt::Union{Nothing, Dict{IdTag,Bool}}
@@ -47,7 +49,8 @@ function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
     end
     s = ScopeInfo(
         id, parent_id, lambda_id, ex, is_permeable, is_lifted,
-        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings)
+        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), SyntaxList(),
+        lambda_bindings)
     push!(ctx.scopes, s)
     return s
 end
@@ -260,6 +263,8 @@ function _find_scope_decls!(ctx, scope, ex)
         explicit_declare_in_scope!(ctx, scope, ex[1], var_k)
     elseif k === :global && head(ex[1]) === :identifier
         explicit_declare_in_scope!(ctx, scope, ex[1], :global)
+    elseif k === :relayered_global
+        push!(scope.relayered_globals, ex[1])
     elseif k === :function_decl
         k1 = head(ex[1])
         if k1 === :identifier
@@ -326,6 +331,12 @@ function enter_scope!(ctx, ex)
         for c in children(ex)
             _find_scope_decls!(ctx, scope, c)
         end
+    end
+    # `global x` in an old macro declares `x` in the calling module, but other uses
+    # of `x` in this scope are hygienic, and name the global in the macro's module.
+    # If `x` is also declared here as something else, `:relayered_global` throws.
+    for x in scope.relayered_globals
+        haskey(scope.vars, NameKey(x)) || declare_in_scope!(ctx, scope, x, :global)
     end
     push!(ctx.scope_stack, scope.id) # influences resolution below
 
