@@ -1306,6 +1306,12 @@ end
     s = sprint(Base.showerror, ex)
     @test occursin("appears to have been redefined", s)
     @test !occursin("rather than", s)
+
+    # `@world(Y, ages)` is explained when no argument is a `Y` too, and only if it is printed
+    ex = try TestShadowRedefB.g(1) catch e; e end
+    @test occursin(r"Hint: `(@world\(.*Y, \d+:\d+\))` is an older definition of `.*Y`", sprint(Base.showerror, ex))
+    ex = try TestShadowedTypeHintA.f(1) catch e; e end
+    @test !occursin("older definition", sprint(Base.showerror, ex))
 end
 
 # Test that implementation detail of include() is hidden from the user by default
