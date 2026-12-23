@@ -432,6 +432,32 @@ let
 end
 """) isa Core.Box
 
+# Labeled break can skip the assignment - needs Box
+@test jl_eval(test_mod, """
+let skip = true
+    local y
+    @label L begin
+        skip && break L
+        y = 1
+    end
+    f = ()->y
+    f.y
+end
+""") isa Core.Box
+
+# Assignment dominates the block and the captures in and after it - no Box
+@test jl_eval(test_mod, """
+let
+    y = 1
+    @label L begin
+        f = ()->y
+        break L
+    end
+    g = ()->y
+    g.y
+end
+""") === 1
+
 # Argument reassigned inside loop - needs Box (argument is implicitly declared outside loop) (issue #37690)
 @test JuliaLowering.include_string(test_mod, """
 begin
