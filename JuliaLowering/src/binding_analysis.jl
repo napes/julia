@@ -213,8 +213,9 @@ function du_visit!(ctx, state::DefUseState, e)
     elseif k === :break || k === :symbolicgoto
         # this kill!() is not required for soundness since these are branch points
         # not merge points, but it's here for parity with flisp
+        has_label = k === :break && numchildren(e) >= 2 ? du_visit!(ctx, state, e[2]) : false
         du_kill!(state)
-        return false
+        return has_label
 
     elseif k == :(=)
         # Visit RHS first, then record assignment
