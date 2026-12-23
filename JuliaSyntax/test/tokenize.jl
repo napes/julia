@@ -309,6 +309,11 @@ end
     @test tok("()'", 3).kind == K"'"
     @test tok("{}'", 3).kind == K"'"
     @test tok("[]'", 3).kind == K"'"
+    # A closing quote ends a value as well
+    for str in ["\"a\"", "\"\"\"a\"\"\"", "`a`", "```a```"]
+        @test kind.(collect(tokenize(str * "'b'")))[4:end] ==
+            [K"'", K"Identifier", K"'", K"EndMarker"]
+    end
     @test tok("outer'", 2).kind == K"'"
     @test tok("mutable'", 2).kind == K"'"
     @test tok("as'", 2).kind == K"'"

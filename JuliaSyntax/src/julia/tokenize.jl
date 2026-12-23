@@ -1113,6 +1113,10 @@ function lex_prime(l)
          l.last_token ==  K"}"               ||
          l.last_token == K"'"                ||
          l.last_token == K"end"              ||
+         l.last_token == K"\""               ||
+         l.last_token == K"\"\"\""           ||
+         l.last_token == K"`"                ||
+         l.last_token == K"```"              ||
          is_literal(l.last_token)
         # FIXME ^ This doesn't cover all cases - probably needs involvement
         # from the parser state.
