@@ -39,6 +39,9 @@ extern "C" {
 // Union type decision points are discovered while the algorithm works.
 // If a new Union decision is encountered, the `more` flag is set to tell
 // the forall/exists loop to grow the stack.
+// On the right, which decisions are met depends only on the ones before, so they are numbered
+// in that order. On the left it also depends on the right side, so there each decision is kept
+// with its position in the left type, and means the same in every pass.
 
 typedef struct jl_bits_stack_t {
     uint32_t data[16];
@@ -58,6 +61,20 @@ typedef struct {
     int16_t used;
     uint8_t *stack;
 } jl_saved_unionstate_t;
+
+typedef struct {
+    uintptr_t pos; // hash of the position in the left type
+    size_t depth;  // number of decisions met in this pass
+    size_t base;   // where the decisions of this forall loop start in `Lstack`
+    int nested;    // whether this is part of another forall loop
+    int split;     // whether the last tuple element compared met a decision
+    jl_value_t *right; // the right side of this forall loop
+} jl_leftunionstate_t;
+
+// The number of combinations is exponential. After this many decisions, start again with those
+// on the left numbered in the order they are met too. That skips some combinations, so it is
+// faster, but can be true if `x` is not a subtype.
+#define MAX_LEFT_DECISIONS (1 << 12)
 
 // How certain a lower-bound contribution to an existential variable is, for
 // the purposes of the `envout` it computes (#61323). Context transitions only
@@ -184,6 +201,7 @@ typedef struct jl_varbinding_t {
     // moved outside ours.
     jl_array_t *innervars;
     jl_unionall_t *ua;      // the UnionAll, for computing `body_occurs_inv` on demand
+    uintptr_t Lpos;         // the position of `ua`, if it is on the left
     struct jl_varbinding_t *prev;
 } jl_varbinding_t;
 
@@ -210,7 +228,13 @@ static void set_ivar_slot(jl_ivarbinding_t *b, void *slot, jl_value_t *val) JL_N
 typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // N.B.: varbindings are created on the stack and rooted there
     jl_varbinding_t *vars;    // type variable environment
-    jl_unionstate_t Lunions;  // union state for unions on the left of A <: B
+    jl_leftunionstate_t Lunions; // union state for unions on the left of A <: B
+    arraylist_t Lstack;       // decisions on the left: a hash of the position, and the choice in
+                              // the lowest bit
+    int Lcount;               // number of decisions met on the left so far, also by closed
+                              // queries inside, or -1 if they aren't limited
+    int Linorder;             // true iff the limit was reached
+    int Levery;               // whether `subtype_every_member` was used, or -1 if it may not be
     jl_unionstate_t Runions;  // union state for unions on the right
     // N.B.: envout is gc-rooted
     jl_value_t **envout;      // for passing caller the computed bounds of right-side variables
@@ -390,11 +414,71 @@ static void statestack_set(jl_unionstate_t *st, int i, int val) JL_NOTSAFEPOINT
         stack->data[i>>5] &= ~(1u<<(i&31));
 }
 
-#define has_next_union_state(e, R) ((((R) ? &(e)->Runions : &(e)->Lunions)->more) != 0)
+#define has_next_union_state(e, R) ((e)->Runions.more != 0)
+
+static void start_left_pass(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    e->Lunions.pos = 0;
+    e->Lunions.depth = 0;
+}
+
+static int out_of_left_decisions(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    return e->Lcount > MAX_LEFT_DECISIONS && !e->Linorder;
+}
+
+static int next_left_union_state(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (out_of_left_decisions(e))
+        return 0; // the result isn't used
+    if (e->Linorder && e->Lstack.len > e->Lunions.base + e->Lunions.depth)
+        e->Lstack.len = e->Lunions.base + e->Lunions.depth;
+    // Each decision was met by a pass that succeeded with the ones below as they are now. One
+    // that no such pass has met doesn't change the answer.
+    while (e->Lstack.len > e->Lunions.base) {
+        uintptr_t *last = (uintptr_t*)&e->Lstack.items[e->Lstack.len - 1];
+        if ((*last & 1) == 0) {
+            *last |= 1;
+            return 1;
+        }
+        e->Lstack.len--;
+    }
+    return 0;
+}
+
+static void pop_left_unions(jl_stenv_t *e, jl_leftunionstate_t oldLunions) JL_NOTSAFEPOINT
+{
+    e->Lstack.len = e->Lunions.base;
+    e->Lunions = oldLunions;
+}
+
+static int pick_left_union_decision(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    uintptr_t key = (e->Linorder ? e->Lunions.depth : e->Lunions.pos) << 1;
+    e->Lunions.pos = bitmix(e->Lunions.pos, 0);
+    uintptr_t *decisions = (uintptr_t*)&e->Lstack.items[e->Lunions.base];
+    size_t n = e->Lstack.len - e->Lunions.base;
+    if (e->Lcount >= 0 && e->Lcount <= MAX_LEFT_DECISIONS)
+        e->Lcount++;
+    // most passes meet them in the same order
+    size_t j = e->Lunions.depth++;
+    if (e->Linorder && j >= n)
+        n = 0; // it can only be new
+    for (size_t i = 0; i < n; i++, j++) {
+        if (j >= n)
+            j = 0;
+        if ((decisions[j] & ~(uintptr_t)1) == key)
+            return decisions[j] & 1;
+    }
+    arraylist_push(&e->Lstack, (void*)key);
+    return 0;
+}
 
 static int next_union_state(jl_stenv_t *e, int8_t R) JL_NOTSAFEPOINT
 {
-    jl_unionstate_t *state = R ? &e->Runions : &e->Lunions;
+    if (!R)
+        return next_left_union_state(e);
+    jl_unionstate_t *state = &e->Runions;
     if (state->more == 0)
         return 0;
     // reset `used` and let `pick_union_decision` clean the stack.
@@ -405,7 +489,9 @@ static int next_union_state(jl_stenv_t *e, int8_t R) JL_NOTSAFEPOINT
 
 static int pick_union_decision(jl_stenv_t *e, int8_t R) JL_NOTSAFEPOINT
 {
-    jl_unionstate_t *state = R ? &e->Runions : &e->Lunions;
+    if (!R)
+        return pick_left_union_decision(e);
+    jl_unionstate_t *state = &e->Runions;
     if (state->depth >= state->used) {
         statestack_set(state, state->used, 0);
         state->used++;
@@ -619,14 +705,13 @@ static void free_env(jl_savedenv_t *se) JL_NOTSAFEPOINT
 
 static void free_stenv(jl_stenv_t *e) JL_NOTSAFEPOINT
 {
-    for (int R = 0; R < 2; R++) {
-        jl_bits_stack_t *temp = R ? e->Runions.stack.next : e->Lunions.stack.next;
-        while (temp != NULL) {
-            jl_bits_stack_t *next = temp->next;
-            free(temp);
-            temp = next;
-        }
+    jl_bits_stack_t *temp = e->Runions.stack.next;
+    while (temp != NULL) {
+        jl_bits_stack_t *next = temp->next;
+        free(temp);
+        temp = next;
     }
+    arraylist_free(&e->Lstack);
 }
 
 static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPOINT
@@ -1201,7 +1286,6 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
         note_union_match(x, y, e);
         return 1;
     }
-    jl_saved_unionstate_t oldLunions; push_unionstate(&oldLunions, &e->Lunions);
     // Consistency check for a typevar bound: covariant occurrences inside this
     // call should not accumulate into the surrounding scope's diagonality
     // counter. Save & reset the counters, then fold the local max into
@@ -1234,7 +1318,6 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e->spell_channel = saved_spell;
     e->value_descent = saved_descent;
     pop_consistency_scope(e, saved_cov, nsaved_cov);
-    pop_unionstate(&e->Lunions, &oldLunions);
     return sub;
 }
 
@@ -1440,6 +1523,8 @@ static int subtype_singleton_typevar(jl_value_t *a, jl_tvar_t *v) JL_NOTSAFEPOIN
     return 0;
 }
 
+static int var_occurs_in_inner_ub(jl_value_t *v, int pos, jl_typeenv_t *binders, void *var) JL_NOTSAFEPOINT;
+
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
@@ -1461,7 +1546,15 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         // surrounding tuple body's occurrences.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
+        // If the variable repeats, it is concrete unless it is invariant or bounds another one,
+        // and then the choices in its bound are the same for each occurrence. This isn't known
+        // for a variable that was bound by `intersect_unionall`, which has no `ua`.
+        uintptr_t pos = e->Lunions.pos;
+        if (bb->ua != NULL && (jl_is_uniontype(bb->ub) || jl_is_tuple_type(bb->ub)) && bb->lb == jl_bottom_type &&
+            !vb_body_occurs_inv(bb) && !var_occurs_in_inner_ub(bb->ua->body, 0, NULL, bb->ua->var))
+            e->Lunions.pos = bitmix(bb->Lpos, -2);
         int sub = subtype_left_var(bb->ub, a, e, param);
+        e->Lunions.pos = pos;
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
@@ -2188,6 +2281,8 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         if (!e->intersection && vb.lb == jl_bottom_type && jl_is_uniontype(vb.ub) &&
             !vb_body_occurs_inv(&vb) && var_occurs_covariant_only(u->body, u->var))
             vb.ub = pick_union_element(vb.ub, e, 0);
+        vb.Lpos = e->Lunions.pos;
+        e->Lunions.pos = bitmix(vb.Lpos, -1);
         ans = subtype(u->body, t, e, param);
     }
 
@@ -2462,10 +2557,169 @@ static int check_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e) JL_CANSA
 
 static int forall_exists_equal(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
 
+static int subtype_closed(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
+
+// compare the `i`th element of the left tuple
+static int subtype_element(jl_value_t *xi, jl_value_t *yi, size_t i, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    uintptr_t pos = e->Lunions.pos;
+    size_t depth = e->Lunions.depth;
+    e->Lunions.pos = bitmix(pos, i + 1);
+    int sub = subtype(xi, yi, e, param);
+    e->Lunions.pos = pos;
+    e->Lunions.split = e->Lunions.depth != depth;
+    return sub;
+}
+
+// Whether to compare the `x_reps`th of a run of identical elements to an identical type on the
+// right. Two are enough for the diagonal rule. If they are split, it can take one element to miss
+// each member of a union on the right, so up to four are tried, as long as that is cheap.
+static int compare_repeated(size_t x_reps, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    return x_reps <= 2 ||
+        (x_reps <= 4 && e->Lunions.split && e->Lcount >= 0 && e->Lcount <= MAX_LEFT_DECISIONS / 4 &&
+         x_reps <= jl_count_union_components(jl_unwrap_unionall(e->Lunions.right)));
+}
+
+// The number of ways to match `y` by choosing members of its unions, or if not `open`, of those
+// that use no free type variable. Stops at MAX_LEFT_DECISIONS.
+static size_t count_ways(jl_value_t *y, int open) JL_NOTSAFEPOINT
+{
+    size_t n = 1;
+    if (jl_is_uniontype(y))
+        n = count_ways(((jl_uniontype_t*)y)->a, open) + count_ways(((jl_uniontype_t*)y)->b, open);
+    else if (jl_is_vararg(y))
+        n = count_ways(jl_unwrap_vararg(y), open);
+    else if (!jl_has_free_typevars(y))
+        return 1;
+    else if (!jl_is_tuple_type(y))
+        return open;
+    else
+        for (size_t i = 0; i < jl_nparams(y) && n < MAX_LEFT_DECISIONS; i++)
+            n *= count_ways(jl_tparam(y, i), open);
+    return n < MAX_LEFT_DECISIONS ? n : MAX_LEFT_DECISIONS;
+}
+
+// Choose a member of each union in `x`, also of those that are elements of a tuple
+static jl_value_t *pick_member(jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(x))
+        x = pick_union_element(x, e, 0);
+    if (jl_is_unionall(x)) {
+        // as in `subtype_unionall`, but a variable below a concrete type is that type
+        jl_tvar_t *v = ((jl_unionall_t*)x)->var;
+        int n = jl_count_union_components(v->ub);
+        for (int i = 0; i < n; i++)
+            if (!jl_is_concrete_type(jl_nth_union_component(v->ub, i)))
+                return x;
+        if (v->lb != jl_bottom_type || !var_occurs_covariant_only(((jl_unionall_t*)x)->body, v))
+            return x;
+        jl_value_t *ub = jl_is_uniontype(v->ub) ? pick_union_element(v->ub, e, 0) : v->ub;
+        x = jl_instantiate_unionall((jl_unionall_t*)x, ub);
+        JL_GC_PUSH1(&x);
+        x = pick_member(x, e);
+        JL_GC_POP();
+        return x;
+    }
+    if (!jl_is_tuple_type(x) || jl_is_concrete_type(x))
+        return x;
+    size_t n = jl_nparams(x);
+    uintptr_t pos = e->Lunions.pos;
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, n);
+    for (size_t i = 0; i < n; i++) {
+        e->Lunions.pos = bitmix(pos, i + 1);
+        params[i] = pick_member(jl_tparam(x, i), e);
+    }
+    e->Lunions.pos = pos;
+    x = jl_apply_tuple_type_v(params, n);
+    JL_GC_POP();
+    return x;
+}
+
+// Whether some variable on the right already has a lower bound that the diagonal rule forbids
+static int breaks_diagonal_rule(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+        if (v->existential && cov_count(v) > 1 && is_leaf_typevar(v->var) &&
+            !vb_body_occurs_inv(v) && !jl_is_typevar(v->lb) && !has_env_typevar(v->lb, e) &&
+            !is_leaf_bound(widen_Type_if_concrete(v->lb, e, NULL, e->intersection)))
+            return 1;
+    }
+    return 0;
+}
+
+// Whether to compare every member of the closed elements of `vtx` with `y` in one search, which
+// needs that there can be any number of them
+static int has_every_member(jl_value_t *vtx, jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_value_t *t = jl_unwrap_vararg(vtx), *n = jl_unwrap_vararg_num(vtx);
+    if (n && jl_is_typevar(n)) {
+        jl_varbinding_t *b = lookup(e, (jl_tvar_t*)n);
+        if (b && (b->existential || jl_is_long(b->lb)))
+            return 0;
+    }
+    if ((n && jl_is_long(n)) || jl_has_free_typevars(t) || jl_is_concrete_type(t))
+        return 0;
+    if (!jl_has_free_typevars(y))
+        return 1;
+    // With one way to match an element, two of them are enough, unless there are several tuples on
+    // the right. That is as fast without a union, or if the variables' values are asked for.
+    if (!jl_is_uniontype(y) && !jl_is_tuple_type(y) &&
+        (!jl_is_uniontype(t) || (e->envout && e->Runions.depth == 0)))
+        return 0;
+    return e->Levery >= 0 && e->Lcount >= 0 && e->Lcount <= MAX_LEFT_DECISIONS;
+}
+
+// Check `Tuple{Vararg{x}} <: Tuple{Vararg{y}}`, for a closed `x`. The hardest tuple on the left has
+// every member of `x`, so compare them all in one search, with no choice between them. If there
+// are `k` ways to match `y` with a variable, then of `k + 1` elements two are matched in the same
+// way, and then so can any number be. A concrete member has only one type, so once is enough.
+static int subtype_every_member(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    size_t k = count_ways(y, 1);
+    if (k < MAX_LEFT_DECISIONS)
+        k -= count_ways(y, 0);
+    int sub;
+    jl_value_t *xi = NULL;
+    JL_GC_PUSH1(&xi);
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    jl_leftunionstate_t oldLunions = e->Lunions;
+    e->Lunions.base = e->Lstack.len;
+    e->Lunions.right = y;
+    e->Lunions.nested = 1;
+    e->Levery = 1;
+    do {
+        start_left_pass(e);
+        xi = k > 1 ? pick_member(x, e) : jl_is_uniontype(x) ? pick_union_element(x, e, 0) : x;
+        uintptr_t pos = e->Lunions.pos;
+        size_t copies = jl_is_concrete_type(xi) ? 1 : k > 1 ? k + 1 : 2;
+        do {
+            int16_t more = e->Runions.more;
+            re_save_env(e, &se, 1);
+            e->Lunions.pos = pos;
+            sub = subtype(xi, y, e, param) && !breaks_diagonal_rule(e);
+            param = PARAM_COVARIANT;
+            // the search on the right can be exponential too, and has to fit on its stack
+            e->Lcount = e->Runions.depth < MAX_LEFT_DECISIONS ? e->Lcount + 1 : MAX_LEFT_DECISIONS + 1;
+            if (sub && env_unchanged(e, &se)) {
+                // no other match is better, and any number of these elements can be matched so
+                e->Runions.more = more;
+                break;
+            }
+        } while (sub && --copies > 0);
+    } while (sub && next_left_union_state(e));
+    pop_left_unions(e, oldLunions);
+    free_env(&se);
+    JL_GC_POP();
+    return sub && !out_of_left_decisions(e);
+}
+
 static int subtype_tuple_varargs(
     jl_vararg_t *vtx, jl_vararg_t *vty,
     jl_value_t *lastx, jl_value_t *lasty,
-    size_t vx, size_t vy, size_t x_reps,
+    size_t vx, size_t vy, size_t x_reps, size_t n,
     jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     jl_value_t *xp0 = jl_unwrap_vararg(vtx); jl_value_t *xp1 = jl_unwrap_vararg_num(vtx);
@@ -2512,9 +2766,15 @@ static int subtype_tuple_varargs(
         int y_same = vy > 1 || (lasty && obviously_egal(yp0, lasty));
         // keep track of number of consecutive identical subtyping
         x_reps = y_same && x_same ? x_reps + 1 : 1;
-        if (x_reps > 2) {
+        if (has_every_member((jl_value_t*)vtx, yp0, e)) {
+            // for a closed `yp0`, each member can be compared alone
+            if (jl_has_free_typevars(yp0) ? !subtype_every_member(xp0, yp0, e, param) :
+                                            !subtype_closed(xp0, yp0, e))
+                return 0;
+        }
+        else if (!compare_repeated(x_reps, e)) {
             // an identical type on the left doesn't need to be compared to the same
-            // element type on the right more than twice.
+            // element type on the right again.
         }
         else if (x_same && e->Runions.depth == 0 && y_same &&
             !jl_has_free_typevars(xp0) && !jl_has_free_typevars(yp0)) {
@@ -2522,7 +2782,7 @@ static int subtype_tuple_varargs(
         }
         else if ((e->Runions.depth == 0 ? !jl_has_free_typevars(xp0) : jl_is_concrete_type(xp0)) && !jl_has_free_typevars(yp0)) {
             // fast path for separable sub-formulas
-            if (!jl_subtype(xp0, yp0))
+            if (!subtype_closed(xp0, yp0, e))
                 return 0;
         }
         else {
@@ -2546,8 +2806,11 @@ static int subtype_tuple_varargs(
             // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
             // simulate the possibility of multiple arguments, which is needed
             // to implement the diagonal rule correctly.
-            int sub = subtype(xp0, yp0, e, param) &&
-                      (x_reps >= 2 || subtype(xp0, yp0, e, PARAM_COVARIANT));
+            int sub;
+            do {
+                sub = subtype_element(xp0, yp0, n++, e, param);
+                param = PARAM_COVARIANT;
+            } while (sub && compare_repeated(++x_reps, e));
             if (optional)
                 leave_alternative(e, saved);
             if (!sub)
@@ -2644,7 +2907,7 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
     jl_value_t *lastx = NULL, *lasty = NULL;
     jl_value_t *xi = NULL, *yi = NULL;
 
-    for (;;) {
+    for (size_t n = 0; ; n++) { // `n` counts elements, also those of a Vararg
         if (i < lx) {
             xi = jl_tparam(xd, i);
             if (i == lx-1 && (vx || jl_is_vararg(xi))) {
@@ -2685,7 +2948,7 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
                 (jl_vararg_t*)xi,
                 (jl_vararg_t*)yi,
                 lastx, lasty,
-                vx, vy, x_reps, e, param);
+                vx, vy, x_reps, n, e, param);
         }
 
         if (j >= ly)
@@ -2694,13 +2957,23 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
         xi = vx ? jl_unwrap_vararg(xi) : xi;
         yi = vy ? jl_unwrap_vararg(yi) : yi;
         int required_lhs_element = !vx && param == PARAM_COVARIANT;
+        if (vy && !vx && jl_is_vararg(jl_tparam(xd, lx-1)) &&
+            obviously_egal(xi, jl_unwrap_vararg(jl_tparam(xd, lx-1))) &&
+            has_every_member(jl_tparam(xd, lx-1), yi, e)) {
+            // compared with all the others like it, at the end
+            if (required_lhs_element)
+                mark_required_tuple_element(e, yi);
+            lastx = lasty = NULL;
+            i++;
+            continue;
+        }
         int x_same = vx > 1 || (lastx && obviously_egal(xi, lastx));
         int y_same = vy > 1 || (lasty && obviously_egal(yi, lasty));
         // keep track of number of consecutive identical subtyping
         x_reps = y_same && x_same ? x_reps + 1 : 1;
-        if (x_reps > 2) {
+        if (!compare_repeated(x_reps, e)) {
             // an identical type on the left doesn't need to be compared to the same
-            // element type on the right more than twice.
+            // element type on the right again.
         }
         else if (x_same && e->Runions.depth == 0 &&
             ((y_same && !jl_has_free_typevars(xi) && !jl_has_free_typevars(yi)) ||
@@ -2709,12 +2982,12 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
         }
         else if ((e->Runions.depth == 0 ? !jl_has_free_typevars(xi) : jl_is_concrete_type(xi)) && !jl_has_free_typevars(yi)) {
             // fast path for separable sub-formulas
-            int sub = jl_subtype(xi, yi);
+            int sub = subtype_closed(xi, yi, e);
             if (!sub)
                 return 0;
         }
         else {
-            int sub = subtype(xi, yi, e, param);
+            int sub = subtype_element(xi, yi, n, e, param);
             if (!sub)
                 return 0;
         }
@@ -3938,18 +4211,23 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     int kindx = !jl_has_free_typevars(x);
     int kindy = !jl_has_free_typevars(y);
     if (kindx && kindy)
-        return jl_subtype(x, y);
+        return subtype_closed(x, y, e);
     int has_exists = (!kindx && has_existential_typevar(x, e)) ||
                      (!kindy && has_existential_typevar(y, e));
+    jl_leftunionstate_t oldLunions = e->Lunions;
+    e->Lunions.base = e->Lstack.len;
+    e->Lunions.right = y;
+    e->Lunions.nested = 1;
     if (!has_exists) {
         // We can use ∀_∃_subtype safely for ∃ free inputs.
         // This helps to save some bits in union stack.
         jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
-        e->Lunions.used = e->Runions.used = 0;
-        e->Lunions.depth = e->Runions.depth = 0;
-        e->Lunions.more = e->Runions.more = 0;
+        e->Runions.used = 0;
+        e->Runions.depth = 0;
+        e->Runions.more = 0;
         sub = forall_exists_subtype(x, y, e, param);
         pop_unionstate(&e->Runions, &oldRunions);
+        pop_left_unions(e, oldLunions);
         return sub;
     }
     if (is_existential_typevar(x, e) != is_existential_typevar(y, e)) {
@@ -3958,10 +4236,8 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         int8_t *cov_max = cov_entry + nvars;
         get_occurs_cov(e, cov_entry);
         memcpy(cov_max, cov_entry, nvars);
-        e->Lunions.used = 0;
         while (1) {
-            e->Lunions.more = 0;
-            e->Lunions.depth = 0;
+            start_left_pass(e);
             set_occurs_cov(e, cov_entry);
             sub = subtype(x, y, e, param);
             max_occurs_cov(e, cov_max);
@@ -3970,6 +4246,7 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         }
         if (sub)
             set_occurs_cov(e, cov_max);
+        pop_left_unions(e, oldLunions);
         return sub;
     }
     if (limit_slow == -1)
@@ -3981,17 +4258,16 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     int8_t *cov_max = cov_entry + nvars;
     get_occurs_cov(e, cov_entry);
     int count, limited = 0, ini_count = 0;
-    jl_saved_unionstate_t latestLunions = {0, 0, 0, NULL};
+    void **latest = NULL; // the decisions on the left at that point
+    size_t nlatest = 0, maxlatest = 0;
     while (1) {
         count = ini_count;
         get_occurs_cov(e, cov_max);
-        if (ini_count == 0)
-            e->Lunions.used = 0;
-        else
-            pop_unionstate(&e->Lunions, &latestLunions);
+        e->Lstack.len = e->Lunions.base + nlatest;
+        if (nlatest > 0)
+            memcpy(&e->Lstack.items[e->Lunions.base], latest, nlatest * sizeof(void*));
         while (1) {
-            e->Lunions.more = 0;
-            e->Lunions.depth = 0;
+            start_left_pass(e);
             if (count < 4) count++;
             set_occurs_cov(e, cov_entry);
             sub = subtype(x, y, e, param);
@@ -4003,7 +4279,13 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
             if (limited || e->Runions.more == oldRmore) {
                 // re-save env and freeze the ∃decision for previous ∀Union
                 ini_count = count;
-                push_unionstate(&latestLunions, &e->Lunions);
+                nlatest = e->Lstack.len - e->Lunions.base;
+                if (nlatest > maxlatest) {
+                    maxlatest = 2 * nlatest;
+                    latest = (void**)alloca(maxlatest * sizeof(void*));
+                }
+                if (nlatest > 0)
+                    memcpy(latest, &e->Lstack.items[e->Lunions.base], nlatest * sizeof(void*));
                 set_occurs_cov(e, cov_max);
                 re_save_env(e, &se, 1);
                 e->Runions.more = oldRmore;
@@ -4025,6 +4307,7 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         // As otherwise it might cause combinatorial explosion without making any difference to the result.
         e->Runions.more = oldRmore;
     free_env(&se);
+    pop_left_unions(e, oldLunions);
     return sub;
 }
 
@@ -4188,15 +4471,12 @@ static int forall_exists_equal_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
         }
     }
 
-    jl_saved_unionstate_t oldLunions; push_unionstate(&oldLunions, &e->Lunions);
-
     int sub = local_forall_exists_subtype(x, y, e, PARAM_INVARIANT, -1);
     if (sub) {
         flip_offset(e);
         sub = local_forall_exists_subtype(y, x, e, PARAM_NONE, 0);
         flip_offset(e);
     }
-    pop_unionstate(&e->Lunions, &oldLunions);
     return sub;
 }
 
@@ -4213,14 +4493,15 @@ static int exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_savede
     JL_GC_PUSHARGS(envout0, nenv);
     if (nenv)
         memcpy(envout0, &e->envout[e->envidx], nenv * sizeof(void*));
+    size_t Lused = e->Lstack.len;
     e->Runions.used = 0;
     while (1) {
         e->Runions.depth = 0;
         e->Runions.more = 0;
-        e->Lunions.depth = 0;
-        e->Lunions.more = 0;
+        e->Lstack.len = Lused; // drop what only a failed pass has met
+        start_left_pass(e);
         int sub = subtype(x, y, e, param);
-        int more = !sub && next_union_state(e, 1);
+        int more = !sub && !out_of_left_decisions(e) && next_union_state(e, 1);
         if (!sub)
             restore_env(e, se, 1); // this also clears `envout` from `envidx` on
         if (!more) {
@@ -4238,17 +4519,34 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
     // ∀₁
     //   ∃₁
     assert(e->Runions.depth == 0);
-    assert(e->Lunions.depth == 0);
     jl_savedenv_t se;
     save_env(e, &se, 1);
 
-    e->Lunions.used = 0;
+    e->Lstack.len = e->Lunions.base;
+    e->Lunions.right = y;
+    int limited = !e->Lunions.nested && e->vars == NULL;
+    if (limited) {
+        e->Lcount = e->Lcount < 0 ? 0 : e->Lcount;
+        e->Linorder = e->Lcount > MAX_LEFT_DECISIONS;
+    }
     int sub;
     while (1) {
         sub = exists_subtype(x, y, e, &se, param);
-        if (!sub || !next_union_state(e, 0))
+        if (sub && next_union_state(e, 0)) {
+            re_save_env(e, &se, 1);
+            continue;
+        }
+        if (limited && out_of_left_decisions(e))
+            e->Linorder = 1;
+        else if (limited && sub && e->envout && e->Levery > 0)
+            // `x` is a subtype, but a variable need not have the same value for other tuples than
+            // the hardest one, or any. So search again for those, in the way that tries them.
+            e->Levery = -1;
+        else
             break;
-        re_save_env(e, &se, 1);
+        e->Lstack.len = e->Lunions.base;
+        restore_env(e, &se, 1);
+        e->diverged = 0; // what the first search chose says nothing about the second
     }
 
     free_env(&se);
@@ -4283,10 +4581,17 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->intersecting = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
-    e->Lunions.depth = 0;      e->Runions.depth = 0;
-    e->Lunions.more = 0;       e->Runions.more = 0;
-    e->Lunions.used = 0;       e->Runions.used = 0;
-    e->Lunions.stack.next = NULL;
+    start_left_pass(e);
+    e->Lunions.base = 0;
+    e->Lunions.right = NULL;
+    e->Lunions.nested = 0;
+    e->Lcount = -1;
+    e->Linorder = 0;
+    e->Levery = 0;
+    arraylist_new(&e->Lstack, 0);
+    e->Runions.depth = 0;
+    e->Runions.more = 0;
+    e->Runions.used = 0;
     e->Runions.stack.next = NULL;
 }
 
@@ -4739,7 +5044,8 @@ JL_DLLEXPORT int jl_obvious_subtype(jl_value_t *x, jl_value_t *y, int *subtype)
 // points to a rooted array of length `jl_subtype_env_size(y)`.
 // This will be populated with the values of variables from unionall
 // types at the outer level of `y`.
-JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz)
+// `outer` is the query that this one is a part of, or NULL.
+static int subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz, jl_stenv_t *outer) JL_CANSAFEPOINT
 {
     jl_stenv_t e;
     if (y == (jl_value_t*)jl_any_type || x == jl_bottom_type)
@@ -4779,7 +5085,11 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
     e.closed_inputs = -1;
     e.inputs[0] = x;
     e.inputs[1] = y;
+    if (outer)
+        e.Lcount = outer->Lcount;
     int subtype = forall_exists_subtype(x, y, &e, PARAM_NONE);
+    if (outer && outer->Lcount >= 0)
+        outer->Lcount = e.Lcount;
     free_stenv(&e);
     assert(obvious_subtype == 3 || obvious_subtype == subtype || jl_has_free_typevars(x) || jl_has_free_typevars(y));
 #ifndef NDEBUG
@@ -4787,6 +5097,16 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
         subtype = obvious_subtype; // this ensures that running in a debugger doesn't change the result
 #endif
     return subtype;
+}
+
+JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz)
+{
+    return subtype_env(x, y, env, envsz, NULL);
+}
+
+static int subtype_closed(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+{
+    return subtype_env(x, y, NULL, 0, e);
 }
 
 static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
@@ -4804,7 +5124,9 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.inputs[0] = e->inputs[0];
     e2.inputs[1] = e->inputs[1];
     e2.Loffset = e->Loffset;
-    return forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    int sub = forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    free_stenv(&e2);
+    return sub;
 }
 
 JL_DLLEXPORT int jl_subtype(jl_value_t *x, jl_value_t *y)
