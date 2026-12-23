@@ -319,6 +319,10 @@ end
     @test tok("as'", 2).kind == K"'"
     @test tok("isa'", 2).kind == K"'"
     @test untokenize.(collect(tokenize("a'ᵀ")), "a'ᵀ") == ["a", "'ᵀ", ""]
+    # A suffixed adjoint ends a value, so the next ' is not the start of a character
+    @test untokenize.(collect(tokenize("a'ᵀ'b'")), "a'ᵀ'b'") == ["a", "'ᵀ", "'", "b", "'", ""]
+    @test kind.(collect(tokenize("a'ᵀ'b'"))) ==
+        [K"Identifier", K"Operator", K"'", K"Identifier", K"'", K"EndMarker"]
 end
 
 @testset "keywords" begin
