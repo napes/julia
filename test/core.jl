@@ -2898,10 +2898,8 @@ macro m20524(ex)
         end
     end
 end
-# JuliaLowering rejects the unescaped `global`: "unhygienic global name `f20524`
-# conflicts with an existing local variable"
-@test_broken (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
-@test_broken f20524() === (8,1,5)
+@test (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
+@test f20524() === (8,1,5)
 @test !@isdefined b20524 # should not assign to a global
 
 # issue #6387
@@ -4817,10 +4815,9 @@ macro makefn(f,g)
     end
 end
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
-@test_broken TestMacroGlobalFunction.ff(1) == 2
-@test_broken TestMacroGlobalFunction.gg(1) == 3
+@test (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
+@test TestMacroGlobalFunction.ff(1) == 2
+@test TestMacroGlobalFunction.gg(1) == 3
 
 # issue #18672
 macro x18672()
@@ -5251,9 +5248,8 @@ macro m()
     end
 end
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(Macro_Yielding_Global_Assignment, @m()); true)
-@test_broken Macro_Yielding_Global_Assignment.x == 2
+@test (@eval(Macro_Yielding_Global_Assignment, @m()); true)
+@test Macro_Yielding_Global_Assignment.x == 2
 
 # issue #15718
 function compare_test(x, y)
@@ -6539,11 +6535,10 @@ macro foo2()
 end
 
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(M22026, @foo(Foo)); true)
-@test_broken (@eval(M22026, @foo2()); true)
-@test_broken M22026.foofunction(Int16) === Int16
-@test_broken M22026.foofunction2(3) === 6.0f0
+@test (@eval(M22026, @foo(Foo)); true)
+@test (@eval(M22026, @foo2()); true)
+@test M22026.foofunction(Int16) === Int16
+@test M22026.foofunction2(3) === 6.0f0
 
 # tests for isdefined behavior and code generation
 global undefined_variable

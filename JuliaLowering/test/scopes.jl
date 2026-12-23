@@ -1123,6 +1123,93 @@ end
         Base.delete_binding(test_mod, :old_hyg_g_dup_G)
     end
 
+    # `global x` alone followed by an assignment: as with references, the
+    # assignment is hygienic, so it sets the global in the macro's module.
+    @testset "assignments in the declaring scope" for (ctx, mod, run) in [
+        ("flisp reference (delete if fail)", fl_mod, x->fl_eval(fl_mod, x)),
+        ("jl edition=JL_OLD_EDITION", jl_mod, x->jl_eval(jl_mod, x; edition=JL_OLD_EDITION)),
+        ("jl edition=JL_NEW_EDITION", jl_mod, x->jl_eval(jl_mod, x; edition=JL_NEW_EDITION))]
+
+        # result, then the global in the macro's module, and in the caller's
+        function assign_G(body)
+            fl_eval(test_mod, :(macro old_hyg_g_assign(); $(QuoteNode(body)); end))
+            Core.eval(test_mod, :(global old_hyg_g_assign_G = 0))
+            Core.eval(mod, :(global old_hyg_g_assign_G = 0))
+            result = Base.invokelatest(run, :((()->$test_mod.@old_hyg_g_assign)()))
+            return (result, Base.invokelatest(getglobal, test_mod, :old_hyg_g_assign_G),
+                    Base.invokelatest(getglobal, mod, :old_hyg_g_assign_G))
+        end
+
+        @test assign_G(quote
+            global old_hyg_g_assign_G
+            old_hyg_g_assign_G = 1
+        end) == (1, 1, 0) context=ctx
+        @test assign_G(quote
+            global old_hyg_g_assign_G
+            old_hyg_g_assign_G += 1
+            old_hyg_g_assign_G + 10
+        end) == (11, 1, 0) context=ctx
+        @test assign_G(quote
+            global old_hyg_g_assign_G
+            (old_hyg_g_assign_G, x) = (1, 2)
+            x
+        end) == (2, 1, 0) context=ctx
+        # only the scope with the declaration is affected
+        @test assign_G(quote
+            let
+                global old_hyg_g_assign_G
+                old_hyg_g_assign_G = 1
+            end
+            let
+                old_hyg_g_assign_G = 2
+            end
+        end) == (2, 1, 0) context=ctx
+
+        if mod !== fl_mod
+            # flisp returns 1: its declaration also reaches the outer local
+            @test assign_G(quote
+                local old_hyg_g_assign_G = 5
+                let
+                    global old_hyg_g_assign_G
+                    old_hyg_g_assign_G = 1
+                end
+                old_hyg_g_assign_G
+            end) == (5, 1, 0) context=ctx
+            # nested scopes: flisp segfaults on the closure
+            @test assign_G(quote
+                global old_hyg_g_assign_G
+                for i in 1:3
+                    old_hyg_g_assign_G = i
+                end
+            end) == (nothing, 3, 0) context=ctx
+            @test assign_G(quote
+                global old_hyg_g_assign_G
+                (()->(old_hyg_g_assign_G = 1))()
+            end) == (1, 1, 0) context=ctx
+            # still a conflict with a local from the same scope
+            @test_throws "unhygienic global" assign_G(quote
+                global old_hyg_g_assign_G
+                local old_hyg_g_assign_G
+                old_hyg_g_assign_G = 1
+            end) context=ctx
+        end
+        Base.delete_binding(mod, :old_hyg_g_assign_G)
+        Base.delete_binding(test_mod, :old_hyg_g_assign_G)
+
+        fl_eval(test_mod, :(macro old_hyg_g_method();
+                                quote
+                                    global old_hyg_g_method_f
+                                    old_hyg_g_method_f(x) = x + 1
+                                end
+                            end))
+        Core.@latestworld
+        @test run(:($test_mod.@old_hyg_g_method)) isa Function context=ctx
+        Core.@latestworld
+        @test test_mod.old_hyg_g_method_f(1) == 2 context=ctx
+        Base.delete_binding(mod, :old_hyg_g_method_f)
+        Base.delete_binding(test_mod, :old_hyg_g_method_f)
+    end
+
     # The soft scope exemption (assignment to an existing global from a
     # top-level loop) is for globals visible to the user at the macrocall site;
     # a hygienic assignment in an expansion must not hit an existing global of
