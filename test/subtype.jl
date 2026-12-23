@@ -1380,6 +1380,42 @@ ftwoparams(::TwoParams{<:Real,<:Real}) = 3
 # tolerate non-types in Tuples
 @test typeintersect(Tuple{0}, Tuple{T} where T) === Tuple{0}
 
+@testset "unions on the left of a union of tuples" begin
+    A, B, C = Int8, Int16, Int32
+    AB, BC, AC, U = Union{A,B}, Union{B,C}, Union{A,C}, Union{A,B,C}
+    # a member of the right can accept a union without a choice between its members, and
+    # another one not, but a choice has to belong to the same union for both of them
+    @test !(Tuple{AB,AB} <: Union{Tuple{AB,A},Tuple{B,AB}})
+    @test !(Tuple{Tuple{AB},Tuple{Union{C,Int64}}} <: Union{Tuple{Tuple{B},Any},Tuple{Any,Tuple{Int64}}})
+    @test Tuple{AB,AC} <: Union{Tuple{Integer,C},Tuple{AB,A}}
+    @test !((Tuple{U,S,T} where {T<:BC,S<:AB}) <: Union{Tuple{AB,BC,BC},Tuple{BC,Any,BC},Tuple{U,A,C}})
+    @test !(Tuple{Union{A,C},A,Union{A,C}} <: Union{Tuple{AC,A,C},Tuple{S,S,T} where {S,T}})
+    # a variable that repeats has a single choice
+    let E = Tuple{T,T} where T<:AC
+        @test Tuple{E,BC} <: Union{Tuple{Tuple{Integer,Integer},C},Tuple{Tuple{C,C},B},Tuple{Tuple{A,A},B}}
+        @test Tuple{E,BC} <: Union{Tuple{Any,C},Tuple{Tuple{C,C},B},Tuple{Tuple{A,A},Any}}
+    end
+    # it can take one of several equal elements to miss each member of the right
+    @test !(Tuple{U,U,U} <: Union{Tuple{AB,AB,AB},Tuple{BC,BC,BC},Tuple{AC,AC,AC}})
+    @test !(Tuple{Vararg{U}} <: Union{Tuple{Vararg{AB}},Tuple{Vararg{BC}},Tuple{Vararg{AC}}})
+    @test Tuple{U,U} <: Union{Tuple{AB,AB},Tuple{BC,BC},Tuple{AC,AC}}
+    # a union that fits as a whole needs no choice, which would take 2^40 passes here
+    @test NTuple{40,AB} <: Union{Tuple{Vararg{A}},Tuple{Vararg{AB}}}
+    @test (NTuple{40,T} where T<:AB) <: Union{Tuple{Vararg{A}},Tuple{Vararg{AB}}}
+    # nor is there an answer for every choice in a reasonable time
+    let Ts = (Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128)
+        y = Union{(Tuple{Vararg{Union{filter(!=(T), Ts)...}}} for T in Ts)...}
+        @test !(Tuple{Vararg{Union{Ts...}}} <: y)
+    end
+    let W = Union{Tuple{A,Any},Tuple{Any,A}}
+        y = Union{(Tuple{Vararg{Val{i}}} for i in 1:40)..., Tuple{Vararg{W}}}
+        @test !(Tuple{Vararg{Union{Tuple{A,A},String}}} <: y)
+    end
+    @test NTuple{8,AB} <: Union{(Tuple{t...} for t in Iterators.product(ntuple(_ -> (A, B), 8)...))...}
+    # many choices that needn't be made
+    @test NTuple{40000,AB} <: Union{Tuple{Vararg{AbstractString}},Tuple{Vararg{Signed}}}
+end
+
 # TypeVars deduced as non-type constants (#20869)
 @testintersect(Tuple{Val{0}, Val{Val{N}}} where N, Tuple{Val{N}, Val{Val{N}}} where N, Tuple{Val{0},Val{Val{0}}})
 @testintersect(Tuple{Val{N}, Val{Val{0}}} where N, Tuple{Val{N}, Val{Val{N}}} where N, Tuple{Val{0},Val{Val{0}}})
