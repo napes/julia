@@ -1145,7 +1145,7 @@ end
         return getfield_nothrow(𝕃, rewrap_unionall(s.a, s00), name, boundscheck) &&
                getfield_nothrow(𝕃, rewrap_unionall(s.b, s00), name, boundscheck)
     elseif isa(s, Core.TypeEgal) && isTypeDataType(type_parameter(s))
-        s = s0 = DataType
+        s = DataType
     end
     if isa(s, DataType)
         # Can't say anything about abstract types
@@ -1163,7 +1163,8 @@ end
         isfieldatomic(s, field) && return false # TODO: currently we're only testing for ordering === :not_atomic
         field <= datatype_min_ninitialized(s) && return true
         # `try_compute_fieldidx` already check for field index bound.
-        !isvatuple(s) && isbitstype(fieldtype(s0, field)) && return true
+        # fieldtype(s0, field) can be an upper bound when the actual field type is Union{}.
+        !isvatuple(s) && isbitstype(fieldtype(s, field)) && return true
     end
 
     return false
@@ -1447,7 +1448,8 @@ end
         # `try_compute_fieldidx` already check for field index bound.
         isconst(s, field) && return false
         isfieldatomic(s, field) && return false # TODO: currently we're only testing for ordering === :not_atomic
-        v_expected = fieldtype(s0, field)
+        v_expected = fieldtype(s, field)
+        has_free_typevars(v_expected) && return false # only bounds of the type are known
         ⊑ = partialorder(𝕃)
         return v ⊑ v_expected
     end
