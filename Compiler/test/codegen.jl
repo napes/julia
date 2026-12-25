@@ -1261,6 +1261,19 @@ const x57872 = "Hello"
 f57872() = (Core.isdefinedglobal(@__MODULE__, Base.compilerbarrier(:const, :x57872)), x57872) # Extra globalref here to force world age bounds
 @test f57872() == (true, "Hello")
 
+# `invoke` of a builtin waited forever for a flag that its `CodeInstance` never got
+let script = """
+        f() = invoke(tuple, Tuple{Int}, 1)
+        g(x) = invoke(isa, Tuple{Any,Any}, x, Int)
+        exit(f() === (1,) && g(1) && !g("a") ? 0 : 1)
+        """
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`; stderr); wait=false)
+    if timedwait(() -> process_exited(p), 120) === :timed_out
+        kill(p, Base.SIGKILL)
+    end
+    @test success(p)
+end
+
 @noinline f_mutateany(@nospecialize x) = x[] = 1
 g_mutateany() = (y = Ref(0); f_mutateany(y); y[])
 @test g_mutateany() === 1
