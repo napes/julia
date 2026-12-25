@@ -144,6 +144,9 @@ typedef struct jl_varbinding_t {
                             // UnionAll body and does not change during traversal.
                             // -1 until computed from `ua` (see `vb_body_occurs_inv`).
     int16_t depth0;         // # of invariant constructors nested around the UnionAll type for this var
+    int16_t count_offset;   // if this var was equated with another typevar as a `Vararg` count, in tuples with
+                            // different numbers of elements before the tail: it is that typevar (its bounds)
+                            // plus this
     // array of typevars that our bounds depend on, whose UnionAlls need to be
     // moved outside ours.
     jl_array_t *innervars;
@@ -219,6 +222,9 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Used to represent the length difference between 2 vararg.
     // intersect(X, Y) ==> X = Y + Loffset
     int Loffset;
+    // NULL, or where to note that a `count_offset` that disagrees was let pass. An intersection may be too
+    // wide and must not lose a value, so it takes such an answer.
+    int *offset_ignored;
     // Nesting depth of Vararg element intersections, where disjoint types admit empty tuples.
     // Each intersect_all starts a new scope.
     int vararg_elements;
@@ -402,8 +408,9 @@ static int current_env_length(jl_stenv_t *e)
 }
 
 // Per-var saved env layout:
-// [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned].
-#define JL_SAVEDENV_BYTES_PER_VAR 9
+// [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned,
+//  count_offset (2 bytes)].
+#define JL_SAVEDENV_BYTES_PER_VAR 11
 
 // Combined covariance count used for diagonal-rule decisions: the max of the
 // counter for the current consistency-check scope and the largest count
@@ -417,7 +424,7 @@ static inline int8_t cov_count(const jl_varbinding_t *vb) JL_NOTSAFEPOINT
 typedef struct {
     int8_t *buf;
     int rdepth;
-    int8_t _space[72]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
+    int8_t _space[88]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
     jl_gcframe_t gcframe;
     jl_value_t *roots[24]; // == 8 * 3 (lb, ub, innervars)
 } jl_savedenv_t;
@@ -476,6 +483,8 @@ static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
         se->buf[j++] = v->lb_required;
         se->buf[j++] = v->lb_spell;
         se->buf[j++] = v->pinned;
+        se->buf[j++] = v->count_offset & 0xff;
+        se->buf[j++] = v->count_offset >> 8;
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -581,6 +590,8 @@ static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPO
         v->lb_required = se->buf[j++];
         v->lb_spell = se->buf[j++];
         v->pinned = se->buf[j++];
+        v->count_offset = (uint8_t)se->buf[j++];
+        v->count_offset |= se->buf[j++] * 256;
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -1328,6 +1339,27 @@ static int subtype_singleton_typevar(jl_value_t *a, jl_tvar_t *v) JL_NOTSAFEPOIN
     return 0;
 }
 
+static int ignore_offset(jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (e->offset_ignored == NULL)
+        return 0;
+    *e->offset_ignored = 1;
+    return 1;
+}
+
+// Whether the existential variable `bb` can be the typevar `a` plus `offset`, which is not 0 only for
+// `Vararg` counts. The bounds of `bb` can't say that, so the offset is kept beside them.
+static int count_offset_agrees(jl_varbinding_t *bb, jl_value_t *a, int offset, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (!jl_is_typevar(a) || offset == bb->count_offset)
+        return 1;
+    if (bb->lb == jl_bottom_type && bb->ub == (jl_value_t*)jl_any_type && offset == (int16_t)offset) {
+        bb->count_offset = offset;
+        return 1;
+    }
+    return ignore_offset(e);
+}
+
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
@@ -1353,6 +1385,8 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
+    if (!count_offset_agrees(bb, a, e->Loffset, e))
+        return 0;
     record_var_pin(bb, a, e, param);
     if (bb->ub == a)
         return 1;
@@ -1404,6 +1438,8 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
+    if (!count_offset_agrees(bb, a, -e->Loffset, e))
+        return 0;
     record_var_pin(bb, a, e, param);
     if (a != jl_bottom_type && bb->lb_certainty < e->bound_channel)
         bb->lb_certainty = e->bound_channel;
@@ -3480,6 +3516,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
     if (!vb->existential)
         return local_forall_exists_subtype(x, vb->lb, e, PARAM_INVARIANT, !jl_has_free_typevars(x)) &&
                local_forall_exists_subtype(vb->ub, x, e, PARAM_NONE, 0);
+    if (vb->count_offset != 0 && !ignore_offset(e))
+        return 0; // equal to another count plus an offset, and so to no type or typevar itself
     record_var_pin(vb, x, e, PARAM_INVARIANT);
     if (x != jl_bottom_type && vb->lb_certainty < e->bound_channel)
         vb->lb_certainty = e->bound_channel;
@@ -3644,6 +3682,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;
     e->Loffset = 0;
+    e->offset_ignored = NULL;
     e->vararg_elements = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
@@ -4097,11 +4136,19 @@ JL_DLLEXPORT int jl_obvious_subtype(jl_value_t *x, jl_value_t *y, int *subtype)
     return obvious_subtype(x, y, y, subtype);
 }
 
+static int subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz, int *offset_ignored) JL_CANSAFEPOINT;
+
 // `env` is NULL if no typevar information is requested, or otherwise
 // points to a rooted array of length `jl_subtype_env_size(y)`.
 // This will be populated with the values of variables from unionall
 // types at the outer level of `y`.
 JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz)
+{
+    return subtype_env(x, y, env, envsz, NULL);
+}
+
+// `offset_ignored` is NULL, or as in `jl_stenv_t`
+static int subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, int envsz, int *offset_ignored)
 {
     jl_stenv_t e;
     if (y == (jl_value_t*)jl_any_type || x == jl_bottom_type)
@@ -4137,6 +4184,7 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
         obvious_subtype = 3;
     }
     init_stenv(&e, env, envsz);
+    e.offset_ignored = offset_ignored;
     e.closed_inputs = -1;
     e.inputs[0] = x;
     e.inputs[1] = y;
@@ -4165,6 +4213,7 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.inputs[0] = e->inputs[0];
     e2.inputs[1] = e->inputs[1];
     e2.Loffset = e->Loffset;
+    e2.offset_ignored = e->offset_ignored;
     return forall_exists_subtype(x, y, &e2, PARAM_NONE);
 }
 
@@ -6604,8 +6653,10 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
         else
             return jl_bottom_type;
     }
+    int offset_ignored = 0;
     init_stenv(&e, NULL, 0);
     e.intersection = 1;
+    e.offset_ignored = &offset_ignored;
     e.emptiness_only = emptiness_only;
     e.closed_inputs = -1;
     e.inputs[0] = x;
@@ -6767,14 +6818,18 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
     *ans = jl_bottom_type;
     int lta = jl_is_concrete_type(a);
     int ltb = jl_is_concrete_type(b);
-    if (jl_subtype_env(a, b, env, szb)) {
-        *ans = a; sz = szb;
-        if (issubty) *issubty = 1;
+    int offset_ignored = 0;
+    if (subtype_env(a, b, env, szb, &offset_ignored)) {
+        *ans = a;
+        if (!offset_ignored || jl_subtype_env(a, b, env, szb)) {
+            sz = szb;
+            if (issubty) *issubty = 1;
+        }
     }
     // else if (lta && ltb) { // !jl_type_equality_is_identity known in this case because obviously_disjoint returned false
     //     goto bot;
     // }
-    else if (jl_subtype(b, a)) {
+    else if (subtype_env(b, a, NULL, 0, &offset_ignored)) {
         *ans = b;
     }
     else {
@@ -6791,6 +6846,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         jl_stenv_t e;
         init_stenv(&e, NULL, 0);
         e.intersection = 1;
+        e.offset_ignored = &offset_ignored;
         e.closed_inputs = -1;
         e.inputs[0] = a;
         e.inputs[1] = b;
