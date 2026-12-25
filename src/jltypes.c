@@ -2340,9 +2340,26 @@ static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEP
     return NULL;
 }
 
+// stops at a covariant occurrence of a variable that `t` doesn't bind
+static int covariant_free_var_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if ((pos & JL_WALK_INVARIANT) || jl_is_known_closed(v))
+        return -1;
+    if (!jl_is_typevar(v))
+        return 0;
+    for (; binders != NULL; binders = binders->prev) {
+        if (binders->var == (jl_tvar_t*)v)
+            return 0;
+    }
+    return 1;
+}
+
+JL_TYPE_WALKER(has_covariant_free_var, covariant_free_var_visit)
+
 typedef struct {
     jl_tvar_t *var;
     int cov_count;
+    int in_ub; // whether the upper bound of another variable names `var`
 } may_substitute_ub_ctx_t;
 
 // stops at an occurrence of `var` that forbids the substitution
@@ -2351,9 +2368,10 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
     may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
     if (v == (jl_value_t*)ctx->var) {
         // treat as invariant inside vararg, for the sake of this algorithm
-        if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
+        if ((pos & (JL_WALK_INVARIANT | JL_WALK_LB)) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
             return 1;
         ctx->cov_count++;
+        ctx->in_ub |= (pos & JL_WALK_UB) != 0;
         return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->var->ub));
     }
     if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
@@ -2363,15 +2381,24 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 
 // Check whether `var` may be replaced with its upper bound `ub` in `v where var<:ub`
 // Conditions:
-//  * `var` does not appear in invariant position
+//  * `var` does not appear in invariant position, nor in the lower bound of another variable
 //  * `var` appears at most once (in covariant position) and not in a `Vararg`
 //    unless the upper bound is concrete (diagonal rule)
+//  * `ub` names no outer variable in covariant position: that variable would then occur
+//    in the place of `var` too, which can change whether the diagonal rule applies to it
 JL_TYPE_WALKER(may_not_substitute_ub_walk, may_substitute_ub_visit)
 
-static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
+static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var, int *in_ub) JL_NOTSAFEPOINT
 {
-    may_substitute_ub_ctx_t ctx = { var, 0 };
-    return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
+    if (has_covariant_free_var(var->ub, 0, NULL, NULL))
+        return 0;
+    if (var->lb == var->ub)
+        return 1;
+    may_substitute_ub_ctx_t ctx = { var, 0, 0 };
+    if (may_not_substitute_ub_walk(v, 0, NULL, &ctx))
+        return 0;
+    *in_ub = ctx.in_ub;
+    return 1;
 }
 
 static jl_value_t *normalize_unionalls(jl_value_t *t) JL_CANSAFEPOINT
@@ -2410,10 +2437,14 @@ static jl_value_t *normalize_unionalls(jl_value_t *t) JL_CANSAFEPOINT
             u = (jl_unionall_t*)t;
         }
 
-        if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var)) {
+        int in_ub = 0;
+        if (may_substitute_ub(body, u->var, &in_ub)) {
             body = (jl_value_t*)u;
             JL_TRY {
                 t = jl_instantiate_unionall(u, u->var->ub);
+                // an inner variable may be replaced now that its bound doesn't name this one
+                if (in_ub)
+                    t = normalize_unionalls(t);
             }
             JL_CATCH {
                 // just skip normalization
