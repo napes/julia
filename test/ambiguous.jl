@@ -1662,4 +1662,54 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# a method replaced by one whose signature is equal but written differently: the order against a
+# third method is that of the new signature, and a method replaced earlier has no say
+module ReplacedOrder
+r(x::Tuple{Bool,Any}) = 1
+r(x::Tuple{Union{Bool,Int},Bool}) = 3
+r(x::Union{Tuple{Bool,Bool},Tuple{Int,Bool}}) = 2
+f(::T, ::T) where {T} = 1
+f(::AbstractString, ::S) where {S} = 2
+f(::AbstractString, ::Any) = 3
+h(::Real, ::Vararg) = 1
+h(::T, ::T) where {T>:Union{Int,String}} = 2
+h(::T, ::Any) where {T>:Union{Int,String}} = 3
+three(::Real, ::T) where {T} = 1
+three(::S, ::Any) where {S<:Real} = 2
+three(::Real, ::Any) = 3
+end
+@test length(methods(ReplacedOrder.r)) == 2
+@test ReplacedOrder.r((true, true)) == 2
+@test_throws MethodError ReplacedOrder.f("a", "b")
+@test ReplacedOrder.f("a", 1) == 3
+@test ReplacedOrder.h(true, "b") == 1
+@test length(methods(ReplacedOrder.three)) == 1
+@test ReplacedOrder.three(1, 2) == 3
+# neither does it keep code for a call that another method makes ambiguous
+module ReplacedStale
+g(::Union{Int,String}, ::Any) = 1
+g(::Union{Int,String}, ::Any) = 2
+before = g(1, "b")
+g(::Any, ::String) = 3
+end
+@test ReplacedStale.before == 2
+@test_throws MethodError ReplacedStale.g(1, "b")
+# a call that was ambiguous between the replaced method and a third one can now have a winner, even
+# one more specific than the new method, so a caller compiled to always throw must be compiled again
+module ReplacedAmbiguous
+f(::T, ::T) where {T} = 1
+f(::T, ::Any) where {T<:Union{Int,String}} = 2
+g(a, b) = f(a, b)
+before = try; g(1, 1); catch err; err; end
+f(::Vararg{T,2}) where {T} = 3
+end
+@test ReplacedAmbiguous.before isa MethodError
+@test ReplacedAmbiguous.f(1, 1) == 2
+@test ReplacedAmbiguous.g(1, 1) == 2
+# and deleting the new method makes the call ambiguous again, also for what was compiled or looked up since
+Base.delete_method(only(m for m in methods(ReplacedAmbiguous.f) if m.isva))
+@test_throws MethodError ReplacedAmbiguous.f(1, 1)
+@test_throws MethodError ReplacedAmbiguous.g(1, 1)
+@test ReplacedAmbiguous.f(1.0, 1.0) == 1
+
 nothing
