@@ -8415,6 +8415,25 @@ module ReformGlobalsImportConst
 end
 @test ReformGlobalsImportConst.getcu() === 42
 
+# an implicitly imported constant is a leaf partition, but it is still an import
+module IsDefinedImportConst
+    module Inner
+        export cv
+        const cv = 42
+    end
+    using .Inner
+    const own = 1
+    noimport() = isdefinedglobal(IsDefinedImportConst, :cv, false)
+    import_() = isdefinedglobal(IsDefinedImportConst, :cv, true)
+    either(allow_import) = isdefinedglobal(IsDefinedImportConst, :cv, allow_import)
+    ownconst() = isdefinedglobal(IsDefinedImportConst, :own, false)
+end
+@test !IsDefinedImportConst.noimport()
+@test IsDefinedImportConst.import_()
+@test !IsDefinedImportConst.either(false)
+@test IsDefinedImportConst.either(true)
+@test IsDefinedImportConst.ownconst()
+
 # An atomic order inference cannot prove constant does not keep an access on the runtime
 # path: it rides along on the reformulated node as an ordinary operand, which the
 # `Core.*_partition` builtin validates exactly as the access it replaces would. Only the
