@@ -6086,9 +6086,14 @@ isdefined_unknown_idx:
     }
 
     else if (f == BUILTIN(compilerbarrier) && (nargs == 2)) {
-        emit_typecheck(ctx, argv[1], (jl_value_t*)jl_symbol_type, "compilerbarrier");
         const jl_cgval_t &setting = argv[1];
-        if (setting.constant && setting.constant == (jl_value_t*)jl_symbol("blackbox")) {
+        // Leave a setting that isn't known to be valid to the builtin, which checks it
+        if (!setting.constant || !(setting.constant == (jl_value_t*)jl_symbol("type") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("const") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("conditional") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("blackbox")))
+            return false;
+        if (setting.constant == (jl_value_t*)jl_symbol("blackbox")) {
             const jl_cgval_t &obj = argv[2];
             if (obj.V) {
                 Value *V = obj.V;
