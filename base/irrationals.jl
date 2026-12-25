@@ -185,16 +185,6 @@ end
 <=(x::AbstractIrrational, y::Rational) = x < y
 <=(x::Rational, y::AbstractIrrational) = x < y
 
-cmp(::Irrational{s}, ::Irrational{s}) where {s} = 0
-cmp(x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(x::Real, y::AbstractIrrational) = x < y ? -1 : 1
-
-cmp(<, ::Irrational{s}, ::Irrational{s}) where {s} = 0
-cmp(<, x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(<, x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(<, x::Real, y::AbstractIrrational) = x < y ? -1 : 1
-
 isfinite(::AbstractIrrational) = true
 isinteger(::AbstractIrrational) = false
 iszero(::AbstractIrrational) = false
