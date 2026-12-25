@@ -1226,6 +1226,24 @@ end
 
     @test sqrt(2) == 1.4142135623730951
 end
+
+# an irrational type as packages define them, with two equal values
+struct TwoPi <: AbstractIrrational end
+Base.:(==)(::TwoPi, ::TwoPi) = true
+Base.:(<)(::TwoPi, ::TwoPi) = false
+
+@testset "cmp with irrationals" begin
+    for x in (π, ℯ), y in (NaN, NaN32, NaN16, big(NaN))
+        # NaN is neither less nor greater by `<`, and is the greatest by `isless`
+        @test cmp(x, y) == -1
+        @test cmp(y, x) == 1
+        @test cmp(<, x, y) == 0
+        @test cmp(<, y, x) == 0
+    end
+    @test cmp(TwoPi(), TwoPi()) == 0
+    @test cmp(<, TwoPi(), TwoPi()) == 0
+end
+
 Base.@irrational i46051 4863.185427757 1548big(pi)
 @testset "Irrational printing" begin
     @test sprint(show, "text/plain", π) == "π = 3.1415926535897..."
