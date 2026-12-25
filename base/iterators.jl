@@ -16,7 +16,7 @@ using .Base:
     :, |, +, -, *, !==, !, ==, !=, <=, <, >, >=, =>, missing,
     any, eachindex, ntuple, zero, identity, reduce, in, firstindex, lastindex,
     tail, fieldtypes, min, max, zero, oneunit, promote, promote_shape, LazyString,
-    afoldl, mod1, @default_eltype
+    afoldl, mod1, @default_eltype, isempty
 using .Core
 using Core: @doc
 
@@ -1378,7 +1378,17 @@ end
 end
 
 reverse(f::Flatten) = Flatten(reverse(itr) for itr in reverse(f.it))
-last(f::Flatten) = first(reverse(f))
+function last(f::Flatten)
+    if !isempty(f.it)
+        itr = last(f.it)
+        isempty(itr) || return last(itr)
+        # get past empty collections at the end, which needs `f.it` in reverse
+        for itr in reverse(f.it)
+            isempty(itr) || return last(itr)
+        end
+    end
+    throw(ArgumentError("collection must be non-empty"))
+end
 
 """
     Iterators.flatmap(f, iterators...)

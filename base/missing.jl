@@ -249,6 +249,8 @@ function iterate(itr::SkipMissing, state...)
     item, state
 end
 
+last(itr::SkipMissing) = first(Iterators.reverse(itr))
+
 IndexStyle(::Type{<:SkipMissing{T}}) where {T} = IndexStyle(T)
 eachindex(itr::SkipMissing) =
     Iterators.filter(i -> !ismissing(@inbounds(itr.x[i])), eachindex(itr.x))
