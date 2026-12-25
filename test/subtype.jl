@@ -4345,3 +4345,24 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
     @test @elapsed(typeintersect(A, B)) < 10
 end
+
+# `S` occurs once, but its bound `T` can't take its place: `T` would then occur twice in
+# covariant position, and be diagonal, which it isn't here
+let P = Tuple{T, S} where {T<:Real, S<:T},
+    Q = Tuple{T, S} where {T<:Real, S<:Union{T,Nothing}},
+    R = Tuple{T, S, U} where {T<:Real, S<:T, U<:S}
+    for (X, x) in ((P, (1, 2.0)), (Q, (1, nothing)), (R, (1, 2.0, 0x3)))
+        @test Vector{X}.parameters[1] == X
+        @test (x isa X) == (x isa Vector{X}.parameters[1])
+        @test (x isa X) == ((x,) isa Tuple{X})
+    end
+    @test (1, 2.0) isa Vector{P}.parameters[1]
+end
+# neither can the bound take the place of `T` in the lower bound of another variable
+let X = Tuple{Ref{S}} where {T<:Real, S>:T}, x = (Ref{Integer}(1),)
+    @test x isa X
+    @test x isa Vector{X}.parameters[1]
+    @test Vector{X}.parameters[1] == X
+end
+# where it is right, the bound is still substituted
+@test (Vector{Tuple{S} where {T<:Real, S<:T}}).parameters[1] === Tuple{Real}
