@@ -2702,7 +2702,27 @@ abstract type P47654{A} end
     #issue 39099
     A = Tuple{Tuple{Int, Int, Vararg{Int, N}}, Tuple{Int, Vararg{Int, N}}, Tuple{Vararg{Int, N}}} where N
     B = Tuple{NTuple{N, Int}, NTuple{N, Int}, NTuple{N, Int}} where N
-    @test_broken !(A <: B)
+    @test !(A <: B)
+    # a count that is one more or one less than a variable is not that variable
+    let C = Tuple{Val{N}, Int, Vararg{Int,N}} where N,
+        D = Tuple{Val{N}, Vararg{Int,N}} where N,
+        x = (Val(0), 1)
+        @test x isa C && !(x isa D)
+        @test !(C <: D)
+        @test !(D <: C)
+        @test C <: Tuple{Val, Int, Vararg{Int}}
+        @test D <: D
+    end
+    @test !((Tuple{Array{Int,N}, Int, Vararg{Int,N}} where N) <: (Tuple{Array{Int,N}, Vararg{Int,N}} where N))
+    @test (Tuple{Tuple{Int, Vararg{Int,N}}, Tuple{Int, Vararg{Int,N}}} where N) <: (Tuple{Tuple{Vararg{Int,N}}, Tuple{Vararg{Int,N}}} where N)
+    @test !((Tuple{Tuple{Int, Vararg{Int,N}}, Tuple{Int, Int, Vararg{Int,N}}} where N) <: (Tuple{Tuple{Vararg{Int,N}}, Tuple{Vararg{Int,N}}} where N))
+    # an intersection may be too wide, but it can't lose a value
+    let A = Tuple{Vararg{Tuple{Vararg{Int,N}}}} where N,
+        B = Tuple{Tuple{Int, Vararg{Int,N}}, Vararg{Tuple{Vararg{Int,N}}}} where N
+        @test ((1,),) isa A && ((1,),) isa B
+        @test ((1,),) isa typeintersect(A, B)
+        @test ((1,),) isa typeintersect(B, A)
+    end
 
     #issue 35698
     @test typeintersect(Type{Tuple{Vector{T} where T}}, UnionAll) != Union{}
