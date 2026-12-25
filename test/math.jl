@@ -1470,6 +1470,12 @@ end
             @test fourthroot(T(x)) ≈ by rtol=eps(T)
         end
     end
+    # Float16 and ComplexF16 are computed in Float32 and rounded only once
+    xs = reinterpret.(Float16, 0x0000:0x7bff) # the finite Float16 that aren't negative
+    @test all(x -> fourthroot(x) === Float16(fourthroot(Float64(x))), xs)
+    z = ComplexF16(1, 3)
+    @test fourthroot(z) === ComplexF16(fourthroot(ComplexF64(z)))
+    @test sqrt(z) === ComplexF16(sqrt(ComplexF64(z)))
 end
 
 @testset "hypot" begin
