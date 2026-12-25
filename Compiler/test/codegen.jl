@@ -1720,3 +1720,15 @@ end
     @test_throws UndefRefError undef_ref_fields_getfield(1)
     @test_throws UndefRefError undef_ref_fields_loop(1)
 end
+
+# an invalid setting is the runtime's error; compiled code ran into an `unreachable` instead,
+# so ask another process
+let script = """
+        invalid() = Core.compilerbarrier(:nonsense, 1)
+        setting(s) = Core.compilerbarrier(s, 1)
+        err(f, args...) = try f(args...) catch e; typeof(e) end
+        exit(err(invalid) === ErrorException && err(setting, :nonsense) === ErrorException &&
+             err(setting, "type") === TypeError && setting(:type) === 1 ? 0 : 1)
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $script`)
+end
