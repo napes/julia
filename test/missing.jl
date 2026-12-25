@@ -449,6 +449,14 @@ end
     @test collect(x) == [1, 2, 4]
     @test collect(x) isa Vector{Int}
 
+    @testset "last" begin
+        @test last(skipmissing([1, missing, 2, missing])) === 2
+        @test last(skipmissing([1 missing; 2 missing])) === 2
+        @test last(skipmissing((1, missing))) === 1
+        @test_throws ArgumentError last(skipmissing([missing, missing]))
+        @test_throws ArgumentError last(skipmissing(Int[]))
+    end
+
     @testset "indexing" begin
         x = skipmissing([1, missing, 2, missing, missing])
         @test collect(eachindex(x)) == collect(keys(x)) == [1, 3]

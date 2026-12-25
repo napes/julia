@@ -1397,6 +1397,8 @@ isdone(r::Iterators.Reverse{<:EachLine}) = isdone(r.itr)
 
 # use reverse iteration to get end of EachLines (if possible)
 last(itr::EachLine) = first(Iterators.reverse(itr))
+# `last` of the lines reads them all, so an empty last line leaves none to go back to
+last(f::Iterators.Flatten{<:EachLine}) = first(Iterators.reverse(f))
 
 struct ReadEachIterator{T, IOT <: IO}
     stream::IOT
