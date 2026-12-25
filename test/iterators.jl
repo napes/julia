@@ -552,6 +552,21 @@ end
 @test last(flatten([1:3, 5:4])) == 3
 @test_throws ArgumentError last(flatten([1:0, 5:4]))
 @test_throws ArgumentError last(flatten(UnitRange{Int}[]))
+# `BitSet` has `last`, but no reverse iteration
+@test (@inferred last(flatten([BitSet([1, 5])]))) == 5
+@test last(flatten(BitSet([1, 2]))) == 2
+@test last(y for x in BitSet(1:3) for y in 1:x) == 3
+@test last(flatten([BitSet(1:3), BitSet()])) == 3
+@test_throws ArgumentError last(flatten([BitSet()]))
+@test_throws ArgumentError last(flatten(BitSet()))
+# `skipmissing` and `eachline` have reverse iteration
+@test last(flatten([skipmissing([1, missing]), skipmissing([2, 3, missing])])) == 3
+@test last(flatten([skipmissing([1, missing]), skipmissing([missing])])) == 1
+@test last(flatten(skipmissing([[1, 2], missing]))) == 2
+@test_throws ArgumentError last(flatten([skipmissing([missing])]))
+@test last(flatten(eachline(IOBuffer("ab\ncd")))) == 'd'
+@test last(flatten(eachline(IOBuffer("ab\ncd\n\n")))) == 'd'
+@test_throws ArgumentError last(flatten(eachline(IOBuffer("\n\n"))))
 @test_throws ArgumentError length(flatten(NTuple[(1,), ()])) # #16680
 @test_throws ArgumentError length(flatten([[1], [1]]))
 
