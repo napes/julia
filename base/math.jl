@@ -1324,14 +1324,14 @@ include("special/pow.jl")
 # Float16 definitions
 
 for func in (:sin,:cos,:tan,:asin,:acos,:atan,:cosh,:tanh,:asinh,:acosh,
-             :atanh,:log,:log2,:log10,:log1p)
+             :atanh,:log,:log2,:log10,:fourthroot,:log1p)
     @eval begin
         $func(a::Float16) = Float16($func(Float32(a)))
         $func(a::ComplexF16) = ComplexF16($func(ComplexF32(a)))
     end
 end
 
-for func in (:exp,:exp2,:exp10,:sinh)
+for func in (:exp,:exp2,:exp10,:sinh,:sqrt)
      @eval $func(a::ComplexF16) = ComplexF16($func(ComplexF32(a)))
 end
 
