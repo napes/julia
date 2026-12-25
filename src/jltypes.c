@@ -1687,7 +1687,7 @@ typedef struct _jl_typestack_t jl_typestack_t;
 static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value_t **iparams, size_t ntp,
                                        jl_typestack_t *stack, jl_typeenv_t *env, int check, int nothrow,
                                        jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
-static jl_value_t *instantiate_unionall_(jl_unionall_t *u, jl_value_t *p, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
+static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
 static jl_value_t *jl_apply_tuple_type_v_(jl_value_t **p, size_t np, jl_svec_t *params, int check, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
 static jl_svec_t *compute_fieldtypes_(jl_datatype_t *st JL_PROPAGATES_ROOT, void *stack, int cacheable, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
 
@@ -1703,6 +1703,44 @@ static jl_value_t *inst_datatype_env(jl_value_t *dt, jl_svec_t *p, jl_value_t **
     jl_unionall_t *ua = (jl_unionall_t*)dt;
     jl_typeenv_t e = { ua->var, iparams[c], env };
     return inst_datatype_env(ua->body, p, iparams, ntp, stack, &e, c + 1, nothrow, dcache);
+}
+
+// Substitute `params[i]`, ..., `params[n-1]` for the variables of the outermost UnionAlls of `tc`,
+// with the values of the variables around `tc` in `env`. Throw if a parameter is not within the
+// bounds of its variable, as far as that is known without the values of free type variables.
+// All are substituted at once, since substituting only one can drop a later UnionAll: 0 for `N` in
+// `NTuple{N,T} where {N,T}` gives `Tuple{}`. The next parameters would then no longer belong to
+// the next UnionAlls.
+static jl_value_t *apply_unionall_(jl_value_t *tc, jl_value_t **params, size_t n, size_t i,
+                                   jl_typeenv_t *env, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT
+{
+    if (i == n)
+        return inst_type_w_(tc, env, NULL, 1, 0, dcache);
+    if (!jl_is_unionall(tc)) {
+        char *typ = "";
+        if (jl_is_datatype(tc))
+            typ = jl_symbol_name_(((jl_datatype_t*)tc)->name->name);
+        jl_errorf("too many parameters for type `%s`: expected %zu, got %zu", typ, i, n);
+    }
+    jl_unionall_t *ua = (jl_unionall_t*)tc;
+    jl_value_t *pi = params[i];
+    jl_tvar_t *var = ua->var;
+    jl_value_t *lb = var->lb, *ub = var->ub;
+    JL_GC_PUSH3(&var, &lb, &ub);
+    if (env != NULL) {
+        lb = inst_type_w_(lb, env, NULL, 1, 0, dcache);
+        ub = inst_type_w_(ub, env, NULL, 1, 0, dcache);
+        if (lb != var->lb || ub != var->ub)
+            var = jl_new_typevar(var->name, lb, ub);
+    }
+    if (!jl_has_free_typevars(lb) && !jl_has_free_typevars(ub) && !within_typevar(pi, lb, ub)) {
+        jl_datatype_t *inner = (jl_datatype_t*)jl_unwrap_unionall(tc);
+        jl_type_error_rt(jl_is_datatype(inner) ? jl_symbol_name(inner->name->name) : "Type",
+                         jl_symbol_name(var->name), (jl_value_t*)var, pi);
+    }
+    JL_GC_POP();
+    jl_typeenv_t e = { ua->var, pi, env };
+    return apply_unionall_(ua->body, params, n, i + 1, &e, dcache);
 }
 
 static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT
@@ -1727,7 +1765,6 @@ static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n, jl
             jl_type_error_rt("TypeEgal", "parameter", (jl_value_t*)jl_type_type, params[0]);
         return jl_wrap_TypeEgal(params[0]);
     }
-    size_t i;
     if (n > 1) {
         // detect common case of applying a wrapper, where we know that all parameters will
         // end up as direct parameters of a certain datatype, which can be optimized.
@@ -1737,51 +1774,9 @@ static jl_value_t *apply_type_(jl_value_t *tc, jl_value_t **params, size_t n, jl
             return inst_datatype_env(tc, NULL, params, n, NULL, NULL, 0, 0, dcache);
         }
     }
-    JL_GC_PUSH1(&tc);
-    jl_value_t *tc0 = tc;
-    for (i=0; i < n; i++) {
-        if (!jl_is_unionall(tc0)){
-            char *typ = "";
-            if (jl_is_datatype(tc0))
-                typ = jl_symbol_name_(((jl_datatype_t*)tc0)->name->name);
-            jl_errorf("too many parameters for type `%s`: expected %zu, got %zu", typ, i, n);
-        }
-        jl_value_t *pi = params[i];
-
-        tc0 = ((jl_unionall_t*)tc0)->body;
-        // doing a substitution can cause later UnionAlls to be dropped,
-        // as in `NTuple{0,T} where T` => `Tuple{}`. allow values to be
-        // substituted for these missing parameters.
-        // TODO: figure out how to get back a type error for e.g.
-        // S = Tuple{Vararg{T,N}} where T<:NTuple{N} where N
-        // S{0,Int}
-        if (!jl_is_unionall(tc)) continue;
-
-        jl_unionall_t *ua = (jl_unionall_t*)tc;
-        if (!jl_has_free_typevars(ua->var->lb) && !jl_has_free_typevars(ua->var->ub) &&
-            !within_typevar(pi, ua->var->lb, ua->var->ub)) {
-            jl_datatype_t *inner = (jl_datatype_t*)jl_unwrap_unionall(tc);
-            int iswrapper = 0;
-            if (jl_is_datatype(inner)) {
-                jl_value_t *temp = inner->name->wrapper;
-                while (jl_is_unionall(temp)) {
-                    if (temp == tc) {
-                        iswrapper = 1;
-                        break;
-                    }
-                    temp = ((jl_unionall_t*)temp)->body;
-                }
-            }
-            // if this is a wrapper, let check_datatype_parameters give the error
-            if (!iswrapper)
-                jl_type_error_rt(jl_is_datatype(inner) ? jl_symbol_name(inner->name->name) : "Type",
-                                 jl_symbol_name(ua->var->name), (jl_value_t*)ua->var, pi);
-        }
-
-        tc = instantiate_unionall_(ua, pi, dcache);
-    }
-    JL_GC_POP();
-    return tc;
+    if (n == 0)
+        return tc;
+    return apply_unionall_(tc, params, n, 0, NULL, dcache);
 }
 
 jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n)
@@ -1851,18 +1846,12 @@ JL_EXTENSION struct _jl_typestack_t {
     struct _jl_typestack_t *prev;
 };
 
-static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
 static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable, jl_deferred_typecache_t *dcache) JL_CANSAFEPOINT;
-
-static jl_value_t *instantiate_unionall_(jl_unionall_t *u, jl_value_t *p, jl_deferred_typecache_t *dcache)
-{
-    jl_typeenv_t env = { u->var, p, NULL };
-    return inst_type_w_(u->body, &env, NULL, 1, 0, dcache);
-}
 
 JL_DLLEXPORT jl_value_t *jl_instantiate_unionall(jl_unionall_t *u, jl_value_t *p)
 {
-    return instantiate_unionall_(u, p, NULL);
+    jl_typeenv_t env = { u->var, p, NULL };
+    return inst_type_w_(u->body, &env, NULL, 1, 0, NULL);
 }
 
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u)
@@ -3021,10 +3010,11 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
         jl_value_t *ttN = jl_unwrap_vararg_num(va);
         jl_typeenv_t *e = env;
         while (e != NULL) {
+            // an inner binding of a variable shadows the outer ones
             if ((jl_value_t*)e->var == ttT)
-                T = e->val;
+                T = T ? T : e->val;
             else if ((jl_value_t*)e->var == ttN)
-                N = e->val;
+                N = N ? N : e->val;
             e = e->prev;
         }
         if (T != NULL && N != NULL && jl_is_long(N)) { // TODO: && !jl_has_free_typevars(T) to match inst_datatype_inner, or even && jl_is_concrete_type(T)
