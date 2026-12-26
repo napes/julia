@@ -153,6 +153,61 @@ function test_diagonal()
     @test  issub(Tuple{Tuple{Int, Int}, Int},
                  Tuple{S, T} where {T, S<:Tuple{T, T}})
 
+    # A union compared with a variable stands in the outer body itself, so the
+    # occurrences of `A` in it do count there, also when types are compared for equality.
+    let L = Tuple{A,Union{Int,A}} where A, R = Tuple{Union{Int,A},A} where A
+        @test !((1.0, "a") isa L)
+        @test (1.0, "a") isa Tuple{Any,Any}
+        for T in (L, R)
+            @test issub_strict(T, Tuple{Any,Any})
+            @test !issub(Vector{T}, Vector{Tuple{A,A}} where A)
+            @test !issub(Vector{T}, Vector{Tuple{A,B}} where {A,B})
+            @test !issub(Ref{T}, Ref{Tuple{A,A}} where A)
+            @test !issub(Vector{T}, Vector{Tuple{A,Any}} where A)
+        end
+        # two occurrences beside the union are enough
+        @test !issub(Vector{Tuple{A,A,Union{Int,A}} where A}, Vector{Tuple{A,A,A}} where A)
+        # `A` also occurs in invariant position, so it isn't diagonal, and this is `Tuple{Any,Any}`
+        let T = Tuple{A,Union{Vector{A},A}} where A
+            @test (1.0, "a") isa T
+            @test isequal_type(T, Tuple{Any,Any})
+            @test issub(Vector{T}, Vector{Tuple{A,A}} where A)
+        end
+        # here `B` may be concrete, as `A` takes the other element, whichever stands first in the union
+        for (A, B) in ((TypeVar(:A), TypeVar(:B)), (TypeVar(:A, Real), TypeVar(:B, Real))),
+            U in (Union{A,B}, Union{B,A}, Union{Float64,B,A}), T in (Tuple{U,B}, Tuple{B,U})
+            @test isequal_type(UnionAll(A, UnionAll(B, T)), Tuple{A.ub,B.ub})
+            @test issub(Type{UnionAll(A, UnionAll(B, T))}, UnionAll(A, UnionAll(B, Type{T})))
+            @test issub(Type{UnionAll(A, UnionAll(B, T))}, Type{Tuple{A,A}} where A)
+        end
+        let T = Tuple{Union{A,B},Union{A,B}} where {A,B}
+            @test isequal_type(T, Tuple{Any,Any})
+            @test issub(Type{T}, Type{Tuple{Union{A,B},Union{A,B}}} where {A,B})
+        end
+        # a union of two concrete types can be split up, and then `A` takes one of them
+        for (S, U) in ((Int, Union{Int,Nothing}), (Float64, Union{Int,Float64}))
+            A = TypeVar(:A, U)
+            for (V, W, R) in ((Tuple{Union{S,A},Union{S,A}}, Tuple{U,U}, Type{Tuple{B,B}} where B),
+                              (Tuple{Vararg{Union{S,A}}}, Tuple{Vararg{U}}, Type{Tuple{Vararg{B}}} where B))
+                @test isequal_type(UnionAll(A, V), W)
+                @test issub(Type{UnionAll(A, V)}, UnionAll(A, Type{V}))
+                @test issub(Type{UnionAll(A, V)}, R)
+            end
+        end
+        # a tail counts twice, also if both times are compared with the same union
+        let T = Tuple{Vararg{Union{Int,A}}} where A
+            @test !(("a", 1.0) isa T)
+            @test !issub(Ref{T}, Ref{Tuple{Vararg{A}}} where A)
+            @test !issub(Type{T}, Type{Tuple{Vararg{A}}} where A)
+        end
+        # but not if `A` can't take all of it
+        let T = Tuple{Union{B,A},B} where {A<:Integer,B<:Real}
+            @test (1, 2.0) isa T
+            @test !((2.0, 1) isa T)
+            @test !issub(Type{T}, Type{Tuple{Union{B,A},B}} where {A<:Integer,B<:Real})
+        end
+    end
+
     # don't consider a diagonal variable concrete if it already has an abstract lower bound
     @test isequal_type(Tuple{Vararg{A}} where A>:Integer,
                        Tuple{Vararg{A}} where A>:Integer)
