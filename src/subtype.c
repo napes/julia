@@ -1178,11 +1178,13 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
     return 1;
 }
 
-static int push_consistency_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT;
+static int push_consistency_scope(jl_stenv_t *e, int8_t *saved, jl_value_t *bound, jl_value_t *term) JL_NOTSAFEPOINT;
 static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved) JL_NOTSAFEPOINT;
 
 // subtype for variable bounds consistency check. needs its own forall/exists environment.
-static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+// With `y_in_place`, only `x` is a bound: `y` stands at the current position itself, so
+// its variables occur there (see `push_consistency_scope`).
+static int subtype_ccheck_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int y_in_place) JL_CANSAFEPOINT
 {
     if (jl_is_long(x) && jl_is_long(y))
         return jl_unbox_long(x) == jl_unbox_long(y) + e->Loffset;
@@ -1206,7 +1208,7 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     // counter. Save & reset the counters, then fold the local max into
     // cov_diag on exit.
     int8_t *saved_cov = (int8_t*)alloca(current_env_length(e));
-    int nsaved_cov = push_consistency_scope(e, saved_cov);
+    int nsaved_cov = push_consistency_scope(e, saved_cov, x, y_in_place ? y : NULL);
     // A check on a closed x-term checks an actual value of the query, so bounds
     // recorded inside keep the current certainty channel; descent into that
     // value is structural (`value_descent`), so it also preserves identity
@@ -1235,6 +1237,11 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     pop_consistency_scope(e, saved_cov, nsaved_cov);
     pop_unionstate(&e->Lunions, &oldLunions);
     return sub;
+}
+
+static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    return subtype_ccheck_(x, y, e, 0);
 }
 
 static int subtype_left_var(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
@@ -1320,13 +1327,27 @@ static void record_var_occurrence(jl_varbinding_t *vb, jl_stenv_t *e, jl_param_p
 // variable is diagonal iff it occurred >= 2 times in some single scope (the
 // outer scope or any consistency check), rather than summed across all
 // consistency checks.
-static int push_consistency_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT
+//
+// If `term` is given, the check compares `bound` with `term` because `term`
+// stands where the bounded variable was met. An exists-side variable in `term`
+// that `bound` doesn't mention then keeps the surrounding scope, marked by -1:
+// `T` occurs twice in `Tuple{T,Union{Int,T}}`, also if a variable is compared
+// with the union. A `term` that is a variable was recorded by the caller.
+static int push_consistency_scope(jl_stenv_t *e, int8_t *saved, jl_value_t *bound, jl_value_t *term) JL_NOTSAFEPOINT
 {
+    if (term != NULL && (jl_is_typevar(term) || !jl_has_free_typevars(term)))
+        term = NULL;
     jl_varbinding_t *v = e->vars;
     int i = 0;
     while (v != NULL) {
-        saved[i++] = v->occurs_cov;
-        v->occurs_cov = 0;
+        if (term != NULL && v->existential && v->depth0 >= e->invdepth &&
+            jl_has_typevar(term, v->var) && !jl_has_typevar(bound, v->var)) {
+            saved[i++] = -1;
+        }
+        else {
+            saved[i++] = v->occurs_cov;
+            v->occurs_cov = 0;
+        }
         v = v->prev;
     }
     return i;
@@ -1337,9 +1358,12 @@ static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved
     jl_varbinding_t *v = e->vars;
     int i = 0;
     while (v != NULL && i < nsaved) {
-        if (v->occurs_cov > v->cov_diag)
-            v->cov_diag = v->occurs_cov;
-        v->occurs_cov = saved[i++];
+        int8_t outer = saved[i++];
+        if (outer >= 0) {
+            if (v->occurs_cov > v->cov_diag)
+                v->cov_diag = v->occurs_cov;
+            v->occurs_cov = outer;
+        }
         v = v->prev;
     }
 }
@@ -1439,6 +1463,19 @@ static int subtype_singleton_typevar(jl_value_t *a, jl_tvar_t *v) JL_NOTSAFEPOIN
     return 0;
 }
 
+// Whether one more occurrence of `term` can make a variable in it diagonal (see `push_consistency_scope`)
+static int may_become_diagonal(jl_value_t *term, jl_value_t *bound, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (jl_is_typevar(term) || !jl_has_free_typevars(term))
+        return 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+        if (v->existential && v->depth0 >= e->invdepth && v->occurs_cov < 2 && v->cov_diag < 2 &&
+            jl_has_typevar(term, v->var) && !jl_has_typevar(bound, v->var))
+            return 1;
+    }
+    return 0;
+}
+
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
@@ -1465,9 +1502,9 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         return sub;
     }
     record_var_pin(bb, a, e, param);
-    if (bb->ub == a)
+    if (bb->ub == a && !(param != PARAM_NONE && may_become_diagonal(a, bb->lb, e)))
         return 1;
-    if (!((bb->lb == jl_bottom_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(bb->lb, a, e)))
+    if (!((bb->lb == jl_bottom_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck_(bb->lb, a, e, 1)))
         return 0;
     // for this to work we need to compute issub(left,right) before issub(right,left),
     // since otherwise the issub(a, bb.ub) check in var_gt becomes vacuous.
@@ -2189,6 +2226,23 @@ static int widen_outer_bounds(jl_value_t *lb, jl_varbinding_t *vb, jl_stenv_t *e
     return ans;
 }
 
+// Whether `v` occurs in the upper bound of an exists-side variable from outside of the
+// invariant constructor that `v` is bound in, and nowhere else in the environment.
+static int only_in_outer_upper_bounds(jl_varbinding_t *vars, jl_tvar_t *v, int depth) JL_NOTSAFEPOINT
+{
+    int found = 0;
+    for (; vars != NULL; vars = vars->prev) {
+        if (vars->innervars != NULL || jl_has_typevar(vars->lb, v))
+            return 0;
+        if (jl_has_typevar(vars->ub, v)) {
+            if (!vars->existential || vars->depth0 == depth)
+                return 0;
+            found = 1;
+        }
+    }
+    return found;
+}
+
 static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     u = unalias_unionall(u, e);
@@ -2281,7 +2335,22 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     // must not appear in a result type or static parameter (it is not a real
     // type). It only ever occurs as the top layer of `vb.ub`; over-approximate
     // it now, before `vb.ub` is used to build any result typevar below.
+    int exact_ub = !jl_is_intersecttype(vb.ub);
     vb.ub = widen_intersect(vb.ub);
+
+    // If outer variables have an exists-side variable only in their upper bounds, choose what
+    // leaves them the most room: its upper bound, or its lower bound if it has to be concrete
+    // and that is. `Type{Tuple{Union{B,A},B} where {A,B}} <: Type{Tuple{T,T}} where T` needs
+    // it: `T` is `Any`, and the way back leaves `T <: Union{B,A}`.
+    if (R && only_in_outer_upper_bounds(vb.prev, vb.var, vb.depth0)) {
+        if (vb.concrete || (diagonal && is_leaf_typevar(u->var))) {
+            if (jl_is_concrete_type(vb.lb))
+                vb.ub = vb.lb;
+        }
+        else if (exact_ub) {
+            vb.lb = vb.ub;
+        }
+    }
 
     // If this variable was resolved to something concrete, just use that value for the
     // substitution below.
@@ -5097,7 +5166,7 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     // counter. Save & reset the counters before any env truncation so all
     // vars are captured, and restore after the env is put back.
     int8_t *saved_cov = (int8_t*)alloca(current_env_length(e));
-    int nsaved_cov = push_consistency_scope(e, saved_cov);
+    int nsaved_cov = push_consistency_scope(e, saved_cov, NULL, NULL);
 
     jl_varbinding_t *vars = NULL;
     jl_varbinding_t *bbprev = NULL;
