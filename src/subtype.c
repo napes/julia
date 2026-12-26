@@ -4855,6 +4855,10 @@ static int forall_exists_equal_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
         if (xd->name != jl_tuple_typename)
             return subtype(x, y, e, PARAM_INVARIANT);
     }
+    else if (jl_is_typeeq(x) && jl_is_typeeq(y)) {
+        // Likewise for `Type{A} == Type{B}`, which is no `DataType` but compares `A == B` just the same.
+        return subtype(x, y, e, PARAM_INVARIANT);
+    }
 
     if ((jl_is_uniontype(x) && jl_is_uniontype(y))) {
         if (e->instance_envout &&

@@ -701,6 +701,19 @@ function test_old()
         @test !(Core.TypeEq <: Type{Type{T}})
         @test Type{Type{T}} <: Core.TypeEq
     end
+    # `Type{A} == Type{B}` compares `A` with `B` like any other invariant parameter
+    for F in (T -> Type{T}, T -> Type{Vector{T}}, T -> Type{Type{T}}, T -> Vector{T}, T -> Type{Union{Int,T}})
+        T, S, U = TypeVar(:T), TypeVar(:S), TypeVar(:U, Int, Any)
+        for G in (T -> Type{T}, T -> Ref{T}, T -> Vector{T})
+            one = UnionAll(T, G(F(T)))
+            two = UnionAll(T, UnionAll(S, G(F(Union{T,S}))))
+            @test one <: two
+            @test two <: one
+            @test UnionAll(U, G(F(U))) <: UnionAll(T, G(F(Union{Int,T})))
+        end
+    end
+    @test !((Type{Type{T}} where T) <: (Type{Type{Union{Int,T}}} where T))
+    @test !((Type{Type{T}} where T) <: (Type{Type{Vector{T}}} where T))
     # a `Type{X}` never lies in a single kind, even when instantiated: its
     # members include `UnionAll` spellings such as `Ref{S} where Int<:S<:Int`
     @test !((Type{Ref{T}} where T<:Real) <: DataType)
