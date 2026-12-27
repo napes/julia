@@ -444,7 +444,21 @@ julia> getindex(Int8, 1, 2, 3)
 """
 function getindex(::Type{T}, vals...) where T
     @inline
+    return _typed_vector(T, vals...)
+end
+
+# Elements that already are a `T` aren't converted, so only then is there no effect.
+# Otherwise `convert` may have some.
+function _typed_vector(::Type{T}, vals::T...) where T
+    @inline
     @_effect_free_terminates_locally_meta
+    return _fill_vector(T, vals...)
+end
+_typed_vector(::Type{T}, vals...) where T = (@inline; _fill_vector(T, vals...))
+
+function _fill_vector(::Type{T}, vals...) where T
+    @inline
+    @_terminates_locally_meta
     a = Vector{T}(undef, length(vals))
     if vals isa NTuple
         @_safeindex for i in 1:length(vals)

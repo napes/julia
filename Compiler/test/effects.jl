@@ -957,6 +957,15 @@ for unsafesig = Any[
         @test !Compiler.is_nothrow(effects)
     end
 end
+# `convert` may have an effect, also if the array isn't used
+struct ConvertedCounted; x::Float64; end
+const converted_count = Ref(0)
+Base.convert(::Type{Float64}, c::ConvertedCounted) = (converted_count[] += 1; c.x)
+@test !Compiler.is_effect_free(Base.infer_effects(getindex, (Type{Float64}, ConvertedCounted)))
+let f(c) = (Float64[c]; Float64[c, c]; nothing)
+    f(ConvertedCounted(1.0))
+    @test converted_count[] == 3
+end
 # vect
 for safesig = Any[
         ()
