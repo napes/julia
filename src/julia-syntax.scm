@@ -529,7 +529,8 @@
          (prologue (extract-method-prologue body))
          ;; body statements
          (stmts (cdr body))
-         (positional-sparams (filter-sparams (cons 'list pargl-all) sparams))
+         ;; Names in positional defaults cannot bind static parameters.
+         (positional-sparams (filter-sparams (cons 'list (llist-types pargl-all)) sparams))
          (keyword-sparams
           (filter (lambda (s)
                     (not (any (lambda (p) (eq? (car p) (car s)))

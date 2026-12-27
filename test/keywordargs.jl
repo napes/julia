@@ -134,6 +134,12 @@ f18845() = 2
 end
 
 @testset "keyword args with static parameters" begin
+    # T is bound by the keyword argument alone, even if the positional
+    # default uses the same name for a local variable.
+    kwlocal(x=(let T=1; T end); k::T) where T = (x, k, T)
+    @test kwlocal(k=2.0) === (1, 2.0, Float64)
+    @test kwlocal(3; k=4) === (3, 4, Int)
+
     kwf6(x; k::T=1) where {T} = T
     @test kwf6(1) === Int
     @test kwf6(1;k=2.5) === Float64

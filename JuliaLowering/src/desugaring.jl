@@ -2746,7 +2746,9 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     end
     (kw_decls, kw_names, kw_syms, kw_defaults, restkw) = expand_kw_args(ctx, kws)
     ordered_defaults = any(val->contains_identifier(val, kw_names), kw_defaults)
-    pos_sparams = used_typevars(pargl, sparams)
+    # Only positional declarations can bind static parameters at dispatch.
+    # A name in a positional default may be an unrelated local variable.
+    pos_sparams = used_typevars(pos_decls, sparams)
     prop_metas = getmeta(body, :method_metas, nothing)
 
     m1_name = let n = head(mtable) !== :identifier ? "_" : syntax_name(mtable),
@@ -2802,7 +2804,7 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         kw_temps = use_ssa_kw_temps ?
             mapsyntax(x->ssavar(ctx, x, syntax_name(x)), kw_names) : kw_names
         tempslot = newsym(ctx, kws, "#kwtmp#")
-        keyword_only_spnames = mapindex(unused_typevars(pargl, sparams), 1)
+        keyword_only_spnames = mapindex(unused_typevars(pos_decls, sparams), 1)
 
         kw_assigns = SyntaxList()
         for (tmp, sym, decl, default) in zip(kw_temps, kw_syms, kw_decls, kw_defaults)
