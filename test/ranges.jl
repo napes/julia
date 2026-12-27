@@ -2411,6 +2411,10 @@ end
 end
 
 @testset "Bool indexing of ranges" begin
+    for r in (0.0:1.0, 0:1, 0:1:1, LinRange(0, 1, 2), StepRangeLen(0, 1, 2), 0.0f0:1.0f0), s in (false:true, StepRange(true, -1, false))
+        @test r[s] == collect(r)[s] == collect(r)[collect(s)]
+    end
+
     @test_throws ArgumentError Base.OneTo(true)
     @test_throws ArgumentError Base.OneTo(true:true:true)
 

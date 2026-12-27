@@ -510,8 +510,8 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
             else
                 return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
             end
-        else # len == 2
-            return StepRangeLen{T}(last(r), step(r), oneunit(L), oneunit(L))
+        else # len == 2: `false:true` or `true:-1:false`
+            return StepRangeLen{T}(first(s) ? first(r) : last(r), step(r), oneunit(L), oneunit(L))
         end
     else
         soffset = round(L, (r.offset - first(s))/sstep + 1)

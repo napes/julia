@@ -1103,8 +1103,8 @@ function getindex(r::StepRangeLen{T}, s::OrdinalRange{S}) where {T, S<:Integer}
             else
                 return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
             end
-        else # len == 2
-            return StepRangeLen{T}(last(r), rstep, oneunit(L), oneunit(L))
+        else # len == 2: `false:true` or `true:-1:false`
+            return StepRangeLen{T}(first(s) ? first(r) : last(r), rstep, oneunit(L), oneunit(L))
         end
     else
         # Find closest approach to offset by s
@@ -1135,8 +1135,9 @@ function getindex(r::LinRange{T}, s::OrdinalRange{S}) where {T, S<:Integer}
             else
                 return LinRange{T}(first(r), first(r), zero(L))
             end
-        else # length(s) == 2
-            return LinRange{T}(last(r), last(r), oneunit(L))
+        else # length(s) == 2: `false:true` or `true:-1:false`
+            x = first(s) ? first(r) : last(r)
+            return LinRange{T}(x, x, oneunit(L))
         end
     else
         vfirst = unsafe_getindex(r, first(s))
