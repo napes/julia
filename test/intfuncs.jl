@@ -155,6 +155,22 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     @test lcm(0x5, 3) == 15
     @test gcd(0xf, 20) == 5
     @test gcd(UInt32(6), Int8(-50)) == 2
+    # The magnitude of the signed minimum fits in the unsigned result.
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        U = unsigned(T)
+        a, b = typemin(T), one(U)
+        mag = U(abs(big(a)))
+        @test gcd(a, b) === gcd(b, a) === b
+        @test lcm(a, b) === lcm(b, a) === mag
+        @test lcm(a, zero(U)) === lcm(zero(U), a) === zero(U)
+        for (x, y) in ((a, mag), (mag, a), (a, U(3)), (U(3), a))
+            d, u, v = gcdx(x, y)
+            @test d === gcd(x, y)
+            @test (big(x)*u + big(y)*v) % U === d
+        end
+    end
+    @test lcm(UInt16(256), typemin(Int8)) === UInt16(256)
+    @test gcd(typemin(Int16), UInt8(2)) === Int16(2)
     @test gcd(typemax(UInt), -16) == 1
     @test gcd(typemax(UInt), BigInt(1236189723689716298376189726398761298361892)) == 1
 
