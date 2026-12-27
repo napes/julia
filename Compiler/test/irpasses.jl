@@ -2681,3 +2681,18 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+# a use of a mutable object that is left is not hidden by an intermediary that DCE removed
+let g(f) = @noinline f()
+    f() = (n = 0; g(() -> n = 5); t = (n, n); t[1])
+    @test f() == 5
+    function total(v)
+        s = 0; k = 0
+        foreach(v) do x
+            s += x; k += 1
+        end
+        r = (; s, k)
+        return r.s
+    end
+    @test total([1, 2]) == 3
+end
