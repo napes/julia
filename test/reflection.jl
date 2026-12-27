@@ -209,6 +209,33 @@ not_const = 1
 @test ismutabletype(Vector{Any}) == true
 @test ismutabletype(Union{Int, Vector{Any}}) == false
 
+# Property names on a user type can shadow every field of the type object.
+struct WithTypeProperties{T}
+    x::T
+end
+Base.getproperty(::Type{WithTypeProperties{T}}, ::Symbol) where {T} = :custom
+Base.getproperty(::Type{WithTypeProperties}, ::Symbol) = :custom
+
+@testset "reflection bypasses properties of types" begin
+    T = WithTypeProperties{Int}
+    @test T.name === WithTypeProperties.body === :custom
+    @test nameof(T) === nameof(WithTypeProperties) === :WithTypeProperties
+    @test parentmodule(T) === (@__MODULE__)
+    @test !ismutable(T(1))
+    @test !ismutabletype(WithTypeProperties)
+    @test isstructtype(T) && !isprimitivetype(T)
+    @test isbitstype(T) && isconcretetype(T)
+    @test !isabstracttype(T) && !Base.isdispatchtuple(T)
+    @test fieldnames(T) == (:x,)
+    @test fieldcount(T) == 1
+    @test fieldtypes(T) == (Int,)
+    @test Base.datatype_alignment(T) == Base.datatype_alignment(Int)
+    @test supertype(T) === Any
+    @test typejoin(T, Int) === Any
+    @test typejoin(T, WithTypeProperties{Float64}) === WithTypeProperties
+    @test eltype(Tuple{T,Int}) === Any
+end
+
 ## find bindings tests
 @test ccall(:jl_get_module_of_binding, Any, (Any, Any), Base, :sin)==Base
 

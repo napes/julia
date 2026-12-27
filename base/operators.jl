@@ -83,8 +83,8 @@ julia> supertype(Vector)
 DenseVector (alias for DenseArray{T, 1} where T)
 ```
 """
-supertype(T::DataType) = (@_total_meta; T.super)
-supertype(T::UnionAll) = (@_foldable_meta; UnionAll(T.var, supertype(T.body)))
+supertype(T::DataType) = (@_total_meta; getfield(T, :super))
+supertype(T::UnionAll) = (@_foldable_meta; UnionAll(getfield(T, :var), supertype(getfield(T, :body))))
 # `TypeEgal{T}` (instance `T` by egality) refines `Type{T}`, which sits directly below `AnyType`
 supertype(::TypeEq) = Core.AnyType
 supertype(T::Core.TypeEgal) = Type{type_parameter(T)}
