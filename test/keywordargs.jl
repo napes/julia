@@ -133,6 +133,12 @@ f18845() = 2
     @test (@eval f18845(; $([]...))) == 2
 end
 
+@testset "forward write-only keyword arguments" begin
+    ignored(; _::Int=1, __=2) = 3
+    @test ignored() == ignored(_=4) == ignored(__=5) == 3
+    @test_throws TypeError ignored(_=nothing)
+end
+
 @testset "keyword args with static parameters" begin
     # T is bound by the keyword argument alone, even if the positional
     # default uses the same name for a local variable.

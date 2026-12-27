@@ -506,6 +506,8 @@
          (vals     (map caddr kargl))
          ;; just the keyword names
          (keynames (map decl-var vars))
+         ;; Forward write-only placeholders through private locals.
+         (keytemps (map (lambda (k) (fill-missing-argname k #f)) keynames))
          (kwnames (append keynames (map arg-name restkw)))
          (tempslot (gensy))
          ;; list of function's initial line number and meta nodes (empty if none)
@@ -563,11 +565,11 @@
                    (keep-first linenum? (without-generated prologue)))
             ,(let (;; call mangled(vals..., [rest_kw,] pargs..., [vararg]...)
                    (ret `(return (call ,mangled
-                                       ,@keynames
+                                       ,@keytemps
                                        ,@(if (null? restkw) '() `((call (top pairs) (call (core NamedTuple)))))
                                        ,@(map arg-name pargl)
                                        ,@splatted-vararg))))
-               (scopenest keynames vals ret))))
+               (scopenest keytemps vals ret))))
 
         ;; call with unsorted keyword args. this sorts and re-dispatches.
         ,(method-def-expr-
@@ -590,7 +592,7 @@
                                              (cddr m))))
                    (filter nospecialize-meta? (append annotations prologue)))
             ;; Use the same nested scopes as in the no-keyword wrapper.
-            ,(scopenest keynames
+            ,(scopenest keytemps
               (map (lambda (v dflt)
                      (let* ((k     (decl-var v))
                             (rval0 `(call (core getfield) ,kw (inert ,k)))
@@ -634,7 +636,7 @@
                                           `(call (top structdiff) ,kw (curly (core NamedTuple)
                                                                              (tuple ,@(map quotify keynames))))))))
                 (return (call ,mangled  ;; finally, call the core function
-                              ,@keynames
+                              ,@keytemps
                               ,@(if (null? restkw) '() (list rkw))
                               ,@(map arg-name pargl)
                               ,@splatted-vararg))))))

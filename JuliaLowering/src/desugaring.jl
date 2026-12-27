@@ -2745,6 +2745,9 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         l
     end
     (kw_decls, kw_names, kw_syms, kw_defaults, restkw) = expand_kw_args(ctx, kws)
+    # Keep literal keyword names for lookup. Forward write-only placeholders
+    # to the body through private locals, just as for positional arguments.
+    kw_names = mapsyntax(n -> fix_argname(ctx, n, true), kw_names)
     # Only positional declarations can bind static parameters at dispatch.
     # A name in a positional default may be an unrelated local variable.
     pos_sparams = used_typevars(pos_decls, sparams)
