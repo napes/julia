@@ -3384,6 +3384,16 @@ let X = Tuple{Ref{T},Ref{Tuple{T,T}}} where T,
     @test applicable((::Ref{<:Y}) -> nothing, Base.RefValue{X}())
 end
 
+# Nor must one member of a union decide that a variable of the left side is concrete, if another
+# member fits without that. The two spellings are equal, and a type of one with the same name
+# would be cached for the other, so each gets a constructor of its own.
+let Long = Tuple{Union{Tuple{A,Union{Real,A}},A}} where A, Short = Tuple{Union{Tuple{A,A},A}} where A
+    @test Long == Short == Tuple{Any}
+    @test Ref{Long} <: Ref{Tuple{Union{Tuple{A,A},A}}} where A
+    @test Vector{Short} <: Vector{Tuple{Union{Tuple{A,A},A}}} where A
+    @test !(Set{Long} <: Set{Tuple{Union{Tuple{A,A},A}}} where A<:Real)
+end
+
 # JETLS#509 — inference hang with Union-bounded parametric types
 # subtype_ccheck leaked right-side Union choices into the shared
 # Runions statestack, causing exponential state iteration when
