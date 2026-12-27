@@ -29,10 +29,11 @@ end
 Base.@assume_effects :foldable function (::Type{T})(x::_KnownIrrational, r::RoundingMode) where {T<:Union{Float32,Float64}}
     Base._irrational_to_float(T, x, r)
 end
-Base.@assume_effects :foldable function Base.rationalize(::Type{T}, x::_KnownIrrational; tol::Real=0) where {T<:Integer}
+# For other integer types the result depends on the current precision of `BigFloat`
+Base.@assume_effects :foldable function Base.rationalize(::Type{T}, x::_KnownIrrational; tol::Real=0) where {T<:Base.BitInteger}
     Base._rationalize_irrational(T, x, tol)
 end
-Base.@assume_effects :foldable function Base.lessrational(rx::Rational, x::_KnownIrrational)
+Base.@assume_effects :foldable function Base.lessrational(rx::Rational{<:Base.BitInteger}, x::_KnownIrrational)
     Base._lessrational(rx, x)
 end
 

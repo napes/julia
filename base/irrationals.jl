@@ -144,11 +144,23 @@ end
 function _rationalize_irrational(::Type{T}, x::AbstractIrrational, tol::Real) where {T<:Integer}
     return rationalize(T, big(x), tol=tol)
 end
+# The result must not depend on the current precision, and neighbors in `Rational{Int128}` can be
+# closer than `2^-253`, which is more than the 256 bits of the default precision tell apart
+function _rationalize_irrational(::Type{T}, x::AbstractIrrational, tol::Real) where {T<:BitInteger}
+    return setprecision(BigFloat, 512) do
+        rationalize(T, BigFloat(x)::BigFloat, tol=tol)
+    end
+end
 function rationalize(::Type{T}, x::AbstractIrrational; tol::Real=0) where {T<:Integer}
     return _rationalize_irrational(T, x, tol)
 end
 function _lessrational(rx::Rational, x::AbstractIrrational)
     return rx < big(x)
+end
+function _lessrational(rx::Rational{<:BitInteger}, x::AbstractIrrational)
+    return setprecision(BigFloat, 512) do
+        rx < BigFloat(x)::BigFloat
+    end
 end
 function lessrational(rx::Rational, x::AbstractIrrational)
     return _lessrational(rx, x)

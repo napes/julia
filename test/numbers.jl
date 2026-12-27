@@ -1224,6 +1224,17 @@ end
     @test !(2646693125139304345//842468587426513207 > pi)
     @test 2646693125139304345//842468587426513207 != pi
 
+    # the current precision of `BigFloat` makes no difference, unless the integers have any size
+    for p in (2, 20, 256, 1000)
+        at(f, args...) = setprecision(() -> Base.invokelatest(f, args...), BigFloat, p)
+        @test at(rationalize, Int, pi) === 2646693125139304345//842468587426513207
+        @test at(<, 25//8, pi)
+        @test !at(<, 11//4, ℯ)
+        @test at(rationalize, Int128, pi) === 60728338969805745700507212595448411044//19330430665609526556707216376512714945
+    end
+    @test setprecision(() -> rationalize(BigInt, pi), BigFloat, 64) != rationalize(BigInt, pi)
+    @test Core.Compiler.is_foldable(Base.infer_effects(<, (Rational{Int}, typeof(pi))))
+
     @test sqrt(2) == 1.4142135623730951
 end
 
