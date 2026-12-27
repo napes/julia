@@ -181,8 +181,30 @@ function gcd(a::BitInteger, b::BitInteger, c::BitInteger, xs::BitInteger...)
     return _gcd_magnitudes(promote_typeof(a, b, c, xs...), (a, b, c, xs...))
 end
 
+# A nonzero lcm can only grow. Once it overflows, keep looking for a
+# zero, which makes the exact answer zero regardless of the prefix.
+function _lcm_magnitudes(::Type{T}, xs) where {T<:BitInteger}
+    U = unsigned(T)
+    l = one(U)
+    overflow = false
+    for x in xs
+        iszero(x) && return zero(T)
+        overflow && continue
+        b = U(uabs(x))
+        l, overflow = mul_with_overflow(l, div(b, gcd(l, b)))
+    end
+    (overflow || l > typemax(T)) && throw(OverflowError("lcm overflows the result type"))
+    return T(l)
+end
+
+function lcm(a::BitInteger, b::BitInteger, c::BitInteger, xs::BitInteger...)
+    return _lcm_magnitudes(promote_typeof(a, b, c, xs...), (a, b, c, xs...))
+end
+
 gcd(abc::AbstractArray{<:Real}) = reduce(gcd, abc; init=zero(eltype(abc)))
 function lcm(abc::AbstractArray{<:Real})
+    T = eltype(abc)
+    isconcretetype(T) && T <: BitInteger && return _lcm_magnitudes(T, abc)
     # Using reduce with init=one(eltype(abc)) is buggy for Rationals.
     l = length(abc)
     if l == 0

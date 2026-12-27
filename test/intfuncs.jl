@@ -196,6 +196,20 @@ end
     @test gcd(UInt8(0), typemin(Int8), Int8(0)) === UInt8(128)
 end
 
+@testset "a zero anywhere makes the lcm zero" begin
+    for T in Base.BitInteger_types
+        m, z, u = typemax(T), zero(T), one(T)
+        for xs in ((z,m,T(2)), (m,T(2),z), (m,T(2),u,z), (z,typemin(T),u), (u,typemin(T),z))
+            @test lcm(xs...) === z
+            @test lcm(collect(xs)) === z
+        end
+        @test_throws OverflowError lcm(m,T(2),u)
+        @test_throws OverflowError lcm(T[m,T(2),u])
+    end
+    @test lcm(Int16(1), Int8(126), Int8(127)) === Int16(16002)
+    @test lcm(UInt8(1), typemin(Int8), Int8(1)) === UInt8(128)
+end
+
 @testset "gcd/lcm for arrays" begin
     for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128, BigInt)
         @test gcd(T[]) ⟷ T(0)
