@@ -60,7 +60,7 @@ end
 Return a random UInt32 in the range `0:max-1` using the given seed.
 Max must be greater than 0.
 """
-Base.@assume_effects :total function rand_uniform_max_int32(max::UInt32, seed::UInt64)
+function rand_uniform_max_int32(max::UInt32, seed::UInt64)
     if max == UInt32(1)
         return UInt32(0), seed
     end

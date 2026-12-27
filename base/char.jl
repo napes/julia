@@ -181,7 +181,7 @@ can prove the result is `:nothrow`. Prefer `codepoint(c)` otherwise.
 For non-`Char` `AbstractChar` subtypes this falls back to `UInt32(c)`.
 """
 unsafe_codepoint(c::AbstractChar) = UInt32(c)::UInt32
-@constprop :aggressive @assume_effects :nothrow :foldable function unsafe_codepoint(c::Char)
+@constprop :aggressive function unsafe_codepoint(c::Char)
     u = bitcast(UInt32, c)
     u < 0x80000000 && return u >> 24
     l1 = leading_ones(u)

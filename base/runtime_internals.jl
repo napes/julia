@@ -543,7 +543,6 @@ fields are considered const under this definition (because
 they always throw).
 """
 function isconst(@nospecialize(t::Type), s::Symbol)
-    @_foldable_meta
     t = unwrap_unionall(t)
     isa(t, DataType) || return false
     return isconst(t, fieldindex(t, s, false))
@@ -567,7 +566,6 @@ end
 Determine whether a field `s` is declared `@atomic` in a given type `t`.
 """
 function isfieldatomic(@nospecialize(t::Type), s::Symbol)
-    @_foldable_meta
     t = unwrap_unionall(t)
     isa(t, DataType) || return false
     return isfieldatomic(t, fieldindex(t, s, false))
@@ -744,7 +742,6 @@ Return whether instances of this type can contain references to gc-managed memor
 Can be called on any `isconcretetype`.
 """
 function datatype_pointerfree(dt::DataType)
-    @_foldable_meta
     return datatype_npointers(dt) == 0
 end
 
@@ -859,7 +856,6 @@ If `T` is not a type, then return `false`.
     This function requires at least Julia 1.7.
 """
 function ismutabletype(@nospecialize t)
-    @_total_meta
     t = unwrap_unionall(t)
     # TODO: what to do for `Union`?
     return isa(t, DataType) && ismutabletypename(getfield(t, :name))
@@ -870,7 +866,7 @@ ismutabletypename(tn::Core.TypeName) = tn.flags & 0x2 == 0x2
 # instances hold data that the Julia-visible fields do not describe (C-only fields after
 # them, an opaque layout, or trailing variable-sized data), so only the runtime can allocate
 # them (`Expr(:new)` throws)
-datatype_hashiddenfields(dt::DataType) = (@_total_meta; getfield(dt, :name).flags & 0x8 == 0x8)
+datatype_hashiddenfields(dt::DataType) = getfield(dt, :name).flags & 0x8 == 0x8
 
 """
     isstructtype(T)::Bool
@@ -880,7 +876,6 @@ Determine whether type `T` was declared as a struct type
 If `T` is not a type, then return `false`.
 """
 function isstructtype(@nospecialize t)
-    @_total_meta
     t = unwrap_unionall(t)
     # TODO: what to do for `Union`?
     isa(t, DataType) || return false
@@ -1194,7 +1189,6 @@ false
 ```
 """
 function isabstracttype(@nospecialize(t))
-    @_total_meta
     t = unwrap_unionall(t)
     isType(t) && return true
     # TODO: what to do for `Union`?

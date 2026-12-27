@@ -19,8 +19,8 @@ Number
 """
 typejoin() = Bottom
 typejoin(@nospecialize(t)) = (@_nospecializeinfer_meta; t)
-typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u)) = (@_foldable_meta; @_nospecializeinfer_meta; typejoin(typejoin(t, s), u))
-typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_foldable_meta; @_nospecializeinfer_meta; afoldl(typejoin, typejoin(t, s, u), ts...))
+typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u)) = (@_nospecializeinfer_meta; typejoin(typejoin(t, s), u))
+typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_nospecializeinfer_meta; afoldl(typejoin, typejoin(t, s, u), ts...))
 
 function _has_ancestor_typename(@nospecialize(a), name::Core.TypeName)
     @_foldable_meta

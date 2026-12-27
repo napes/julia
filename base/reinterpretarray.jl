@@ -824,7 +824,7 @@ end
     end
 end
 
-@assume_effects :foldable function ispacked(T)
+function ispacked(T)
     !datatype_haspadding(T)
 end
 

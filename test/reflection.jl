@@ -1665,3 +1665,14 @@ end
     @test reinterpret(Int, [Param(1)]) == [1]
     @test READS[] == 0
 end
+
+# Inference finds the effects of these for all types: they need no `@assume_effects`
+@testset "effects of queries on types" begin
+    total(f, T) = (e = Base.infer_effects(f, (T,)); Core.Compiler.is_foldable(e) && Core.Compiler.is_nothrow(e))
+    for f in (ismutabletype, isstructtype), T in (Any, DataType, Type{Int}, Type{<:Function}, Core.TypeEgal{Int})
+        @test total(f, T)
+    end
+    for f in (supertype, Base.datatype_hashiddenfields), T in (DataType, Core.TypeEgal{Int})
+        @test total(f, T)
+    end
+end
