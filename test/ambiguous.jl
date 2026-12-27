@@ -1414,13 +1414,28 @@ let A1 = AmbigNoBeatAll.A1, B1 = AmbigNoBeatAll.B1,
     end
 end
 
+# A new method can lose to one old match and still block the previous winner.
+module AmbigAfterInsert
+f(::Real, ::Any) = 1
+f(::Integer, ::Vararg) = 2
+g(::T, ::AbstractString) where T = 1
+g(::Any, ::String) = 2
+caller(x, y) = g(x, y)
+end
+@test AmbigAfterInsert.f(1, "b") == 2
+@test AmbigAfterInsert.caller("a", "a") == 2
+@test AmbigAfterInsert.g("a", "a") == 2
+@eval AmbigAfterInsert f(::T, ::T) where {T>:Union{Int,String}} = 3
+@eval AmbigAfterInsert g(::T, ::Vararg{T,1}) where T = 3
+@test_throws MethodError AmbigAfterInsert.f(1, "b")
+@test_throws MethodError AmbigAfterInsert.caller("a", "a")
+@test_throws MethodError AmbigAfterInsert.g("a", "a")
+
 # Adding a method that some existing method is more specific than cannot turn an
 # ambiguous call into a resolved one: selection requires beating every applicable
 # method, and the new method is one more thing to beat. That is what lets the
 # method table backedges skip invalidation here, so a caller compiled while the
-# call was ambiguous (and therefore inferred to always throw) stays valid. n.b.
-# the converse direction is not covered: a new method can turn a resolved call
-# ambiguous without `is_replacing` noticing, which is a pre-existing hole.
+# call was ambiguous (and therefore inferred to always throw) stays valid.
 module AmbigResolveByExclusion
 abstract type Top end
 abstract type MidA <: Top end

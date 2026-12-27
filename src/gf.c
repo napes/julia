@@ -2616,18 +2616,11 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
             r++;
         if (r < n)
             continue;
-        if (morespec[k])
-            // not actually shadowing this--m2 will still be better
+        // Specificity is not transitive. Even if m2 beats the new method,
+        // the latter can block m. Skip only if m could not win before
+        // and the new method cannot win now.
+        if ((morespec[k] || ambig) && !jl_type_morespecific(m->sig, m2->sig))
             return 0;
-        // if type is not more specific than m (thus now dominating it)
-        // then there is a new ambiguity here,
-        // since m2 was also a previous match over isect,
-        // see if m was previously dominant over all m2
-        // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
-            // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
-            return 0;
-        }
     }
     return 1;
 }
@@ -3801,13 +3794,7 @@ static void invalidate_method_dispatch(struct activate_env *env, jl_method_t *m,
         if ((jl_value_t*)mi == jl_nothing)
             continue;
         if (jl_type_intersection2(type, mi->specTypes, &isect, &isect2)) {
-            // Replacing a method--see if this really was the selected method previously
-            // over the intersection (not ambiguous) and the new method will be selected now (morespec).
-            // TODO: this only checks pair-wise for ambiguities, but the ambiguities could arise from the interaction of multiple methods
-            // and thus might miss a case where we introduce an ambiguity between`.u two existing methods
-            // We could instead work to sort this into 3 groups `morespecific .. ambiguous .. lesspecific`, with `type` in ambiguous,
-            // such that everything in `morespecific` dominates everything in `ambiguous`, and everything in `ambiguous` dominates everything in `lessspecific`
-            // And then compute where each isect falls, and whether it changed group--necessitating invalidation--or not.
+            // Could the new method change the winner or introduce an ambiguity?
             int replaced_dispatch = is_replacing(ambig, type, m, d, n, isect, isect2, morespec);
             invalidate_specialization(env, mi, type, m, d, n, replaced_dispatch, ambig, morespec, oldmi);
         }
