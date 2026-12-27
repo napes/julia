@@ -894,18 +894,19 @@ translates to the following three methods:
 ```julia
 f(a,b) = a+2b
 f(a) = f(a,2)
-f() = f(1,2)
+f() = f(1)
 ```
 
-This means that calling `f()` is equivalent to calling `f(1,2)`. In this case the result is `5`,
-because `f(1,2)` invokes the first method of `f` above. However, this need not always be the case.
-If you define a fourth method that is more specialized for integers:
+Each method supplies one more argument and dispatches again. Here `f()` calls `f(1)`,
+which calls `f(1,2)` and returns `5`. If you define a fourth method specialized for integers:
 
 ```julia
 f(a::Int,b::Int) = a-2b
 ```
 
-then the result of both `f()` and `f(1,2)` is `-3`. In other words, optional arguments are tied
+then the result of both `f()` and `f(1,2)` is `-3`. An intermediate call can also select a
+more specific method. For example, adding `f(a::Int) = a` makes `f()` return `1` without
+evaluating the second default. In other words, optional arguments are tied
 to a function, not to any specific method of that function. It depends on the types of the optional
 arguments which method is invoked. When optional arguments are defined in terms of a global variable,
 the type of the optional argument may even change at run-time.

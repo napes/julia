@@ -63,6 +63,27 @@ kwdelegator(ones;kw...) = kwf1(ones;kw...)
     @test_throws MethodError opaf1()
     @test_throws MethodError opaf1(0,1,2,3,4)
 
+    @testset "dispatch after each positional default" begin
+        # Renaming a local in a later default cannot change dispatch.
+        f(x::T=1, y=(let U=1; U end)) where {T} = y
+        f(::Int) = 2
+        g(x::T=1, y=(let T=1; T end)) where {T} = y
+        g(::Int) = 2
+        @test f() == g() == 2
+        @test f(1.0) == g(1.0) == 1
+
+        # The first argument binds T through a bound on S.
+        h(x::S=[1], y=T) where {T,S<:AbstractVector{T}} = y
+        @test h() === Int
+        @test h([1.0]) === Float64
+
+        # Forward keywords without evaluating defaults the selected method skips.
+        k(x=1, y=error("unused"); z=0) = y + z
+        k(::Int; z=2) = z
+        @test k() == 2
+        @test k(z=3) == 3
+    end
+
     @testset "with varargs" begin
         opaf2(a=1,rest...) = (a,rest)
         @test isequal(opaf2(), (1,()))

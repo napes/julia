@@ -2656,72 +2656,26 @@ function generated_method_defs(ctx, src, mtable, sparams, argl, body, rett)
         nongen_mdef]
 end
 
-# Semantically, we want each wrapper method's body to call the method with one
-# additional default (on top of its args, `passed`) until we reach the body
-# method with all args filled.  As an optimization, a wrapper can fill all
-# remaining default values as long as we can rule out any of the additional
-# default values depending on the values of non-`passed` arguments.
-#
-# flisp checks dependencies by searching each additional default for every
-# subexpression of `arg::type` for every non-`passed` `arg` before it.  We only
-# check that static params in `::type` are not referenced in later defaults, and
-# use `(let (= arg default) body)` to handle references to `arg`. (flisp likely
-# does this search to accomplish what we do with scope_nest)
+# Each wrapper supplies one more argument. Dispatch can select a more specific
+# method at any step, even when the defaults are independent. It also binds the
+# static parameters of the next wrapper before that wrapper evaluates its default.
 function optional_positional_defs(ctx, src, mtable, sparams, argl, body, rett)
     opt = pos_opt_args(argl)
-    opt_decls = mapindex(opt, 1)
-    opt_names = mapindex(opt_decls, 1)
-    opt_defaults = mapindex(opt, 2)
-
-    # the final optarg (index into `opt`) that might reference `sp` in its type
-    sp_known_by = zeros(Int, length(sparams))
-    for sp_i in eachindex(sparams)
-        for (i, arg) in Iterators.reverse(enumerate(opt_decls))
-            if contains_identifier(arg[2], sparams[sp_i][1])
-                sp_known_by[sp_i] = i
-                break
-            end
-        end
-    end
-    # `deps[i] = j` is the largest `j<i` such that `opt_decls[j]` may affect the
-    # value of `opt_defaults[i]`
-    deps = zeros(Int, length(opt))
-    for i in eachindex(opt)
-        for sp_i in eachindex(sparams)
-            if contains_identifier(opt_defaults[i], sparams[sp_i][1])
-                deps[i] = max(deps[i], sp_known_by[sp_i])
-            end
-        end
-    end
-    req = pos_req_args(argl)
-    passed = copy(req)
+    passed = pos_req_args(argl)
     prop_metas = getmeta(body, :method_metas, nothing)
     methods = SyntaxList()
-    for i in eachindex(opt)
-        @jl_assert i == length(passed)-length(req)+1 src
-        wrapper_body = if all((<)(i), deps[i+1:end])
-            # fill-all-defaults case.  note that the final default may be a
-            # splat, and doesn't have further args referring to it by name, so
-            # we put it directly in the call (see #50563 for some notes)
-            scope_nest(
-                ctx,
-                make_assigns(ctx, opt_names[i:end-1], opt_defaults[i:end-1]),
-                @ast ctx src [:call mapindex(passed, 1)...
-                    opt_names[i:end-1]... opt_defaults[end]])
-        else
-            @ast ctx src [:block
-                [:call mapindex(passed, 1)... opt_defaults[i]]]
-        end
+    for arg in opt
+        decl, default = arg[1], arg[2]
+        wrapper_body = @ast ctx src [:block [:call mapindex(passed, 1)... default]]
         wrapper_body = prepend_method_metas(ctx, src, wrapper_body, prop_metas)
-        # this function and method_def_expr need sp bounds because of this
         push!(methods, method_def_expr(
             ctx, src, mtable, used_typevars(passed, sparams),
             passed, wrapper_body))
-        push!(passed, opt_decls[i])
+        push!(passed, decl)
     end
-    if length(opt) + length(req) < length(argl)
+    if length(passed) < length(argl)
         # positional vararg
-        @jl_assert length(passed) == length(opt) + length(req) == length(argl) - 1 src
+        @jl_assert length(passed) == length(argl) - 1 src
         push!(passed, argl[end])
     end
     push!(methods, method_def_expr(ctx, src, mtable, sparams, passed, body, rett))
