@@ -91,6 +91,39 @@ function test_2()
     @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Integer}})
     @test !(Tuple{Vararg{Int}} <: Union{Tuple{Integer},Tuple{Int,Int,Vararg{Integer}}})
     @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Int,Int,Vararg{Integer}}})
+    # also if the members share a variable
+    let All = Tuple{Vararg{Any}}, Same = Tuple{Vararg{B}} where B, IF = Union{Int,Float64}
+        Y = Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:Union{Int,A})}} where A
+        @test Vector{Union{Tuple{Any,Vararg{Any}},Same}} <: Y{Any} <: Y
+        @test Vector{All} <: Y
+        @test Vector{All} <: Vector{Union{(Tuple{Vararg{B}} where B<:Union{Int,A}),Tuple{A,Vararg{A}}}} where A
+        @test Vector{All} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A>:Int
+        @test !(Vector{All} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A<:Integer)
+        @test Vector{Tuple{Vararg{IF}}} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A
+        @test Vector{Tuple{Int,Vararg{Any}}} <: Vector{Union{Tuple{Int,A,Vararg{A}},(Tuple{Int,Vararg{B}} where B<:A)}} where A
+        @test Vector{All} <: Vector{Union{Tuple{A,A,Vararg{A}},Tuple{A},Tuple{}}} where A
+        @test !(Vector{All} <: Vector{Union{Tuple{A,A,Vararg{A}},Tuple{A}}} where A)
+        @test Pair{All,Any} <: Pair{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)},A} where A
+        @test !(Pair{All,Int} <: Pair{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)},A} where A)
+        @test (Tuple{Vararg{A}} where A) <: Union{Tuple{},Tuple{B,Vararg{B}} where B}
+        @test !(All <: Union{Tuple{},Tuple{A,Vararg{A}}} where A)
+        @test Tuple{Tuple{Vararg{Int}},Vector{Int}} <: Tuple{Union{Tuple{},Tuple{A,Vararg{Integer}}},Vector{A}} where A
+        @test !(Tuple{Tuple{Vararg{Int}},Vector{Float64}} <: Tuple{Union{Tuple{},Tuple{A,Vararg{Integer}}},Vector{A}} where A)
+        # ... also for another spelling of the same type, with a variable of its own
+        @test Vector{Tuple{Vararg{B}} where B<:IF} <: Vector{Union{(Tuple{B,Vararg{B}} where B<:A),Tuple{A},Tuple{}}} where A
+        @test Vector{Tuple{Vararg{B}} where B<:IF} <: Vector{Union{(Tuple{B,Vararg{B}} where B<:Union{Int,A}),Tuple{Vararg{A}}}} where A
+        # ... without losing an answer that is found with the tuple as a whole
+        @test Ref{Union{Tuple{Ref{Int}},Tuple{Vararg{Int}}}} <: Ref{Union{Tuple{Vararg{A}},Tuple{Ref{A}}}} where A
+        @test Vector{Union{Tuple{},Tuple{Int,Vararg{Int}},Tuple{Int,Int,Float64,Int}}} <:
+            Vector{Union{Tuple{A,A,Float64,A},Tuple{A,Vararg{A}},Tuple{}}} where A
+        @test Pair{Union{Tuple{Int,Any,Int},Tuple{Int,Int,Vararg{Int}}},Vector{Int}} <:
+            Pair{Union{Tuple{A,A,Vararg{A}},Tuple{A,Any,A}},Vector{A}} where {Int<:A<:Any}
+        @test Ref{Union{Tuple{Vararg{Integer}},Tuple{Any,Vararg{Any}}}} <:
+            Ref{Union{Tuple{A,Vararg{C}},Tuple{Vararg{Integer}}}} where {A>:Union{Int,String},C}
+        # ... or taking very long if both sides have variables
+        @test !((Vector{Tuple{Vararg{S}}} where S) <: Vector{Union{Tuple{Vararg{Union{Int,A}}},Tuple{A,A,Vararg{A}},
+            (Tuple{B,Vararg{B}} where B<:Union{Int,A})}} where A<:Integer)
+    end
 
     @test issub_strict(Tuple{Tuple{Int,Int},Tuple{Int,Int}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
     @test !issub(Tuple{Tuple{Int,Int},Tuple{Int,}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)

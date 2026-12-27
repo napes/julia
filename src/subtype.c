@@ -237,6 +237,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int Lcount;               // number of decisions met on the left so far, also by closed
                               // queries inside, or -1 if they aren't limited
     int Linorder;             // true iff the limit was reached
+    int split_vararg;         // 1 if a tuple of any length was met that could be split over a union
+                              // with free variables, 2 while such tuples are split
     int Levery;               // whether `subtype_every_member` was used, or -1 if it may not be
     jl_unionstate_t Runions;  // union state for unions on the right
     // N.B.: envout is gc-rooted
@@ -2859,6 +2861,87 @@ static int subtype_split_vararg(jl_value_t *x, jl_value_t *y, jl_stenv_t *outer)
     return ans;
 }
 
+// Whether some member of the union `y` can be a tuple of `n` elements
+static int may_have_length(jl_value_t *y, size_t n) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y))
+        return may_have_length(((jl_uniontype_t*)y)->a, n) || may_have_length(((jl_uniontype_t*)y)->b, n);
+    y = jl_unwrap_unionall(y);
+    if (!jl_is_tuple_type(y))
+        return jl_is_typevar(y);
+    size_t ny = jl_nparams(y);
+    return ny > 0 && jl_is_vararg(jl_tparam(y, ny - 1)) ? ny - 1 <= n : ny == n;
+}
+
+// The most elements before a `Vararg`, over the tuples of any length in the union `y`
+static size_t union_max_vararg_start(jl_value_t *y) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y)) {
+        size_t a = union_max_vararg_start(((jl_uniontype_t*)y)->a);
+        size_t b = union_max_vararg_start(((jl_uniontype_t*)y)->b);
+        return a > b ? a : b;
+    }
+    y = jl_unwrap_unionall(y);
+    return has_unbound_vararg(y) ? jl_nparams(y) - 1 : 0;
+}
+
+// Whether all variables on the left are bound right around `x`, as in `Ref{Tuple{Vararg{B}} where B}`,
+// so that the parameter with `x` is closed
+static int has_only_own_typevars(jl_value_t *x, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev)
+        if (v->existential ? jl_has_typevar(x, v->var) : v->depth0 != e->invdepth || e->invdepth == 0)
+            return 0;
+    return 1;
+}
+
+// Whether `x` is a tuple of any length that may lie in the union `y` but in no one member of it, and
+// one of them has free type variables. This is not tried if both have, except for those of `x` alone,
+// since that can take very many steps. A member that has all the longer tuples in `x` has the
+// shorter ones too, down to where its own `Vararg` starts. So some `Vararg` has to start later than
+// the one in `x`, and other members have to have each of the lengths between.
+static int splits_free_vararg(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (!jl_is_uniontype(y) || !has_unbound_vararg(x) ||
+        (!jl_has_free_typevars(x) && !jl_has_free_typevars(y)) ||
+        (jl_has_free_typevars(x) && jl_has_free_typevars(y) && !has_only_own_typevars(x, e)))
+        return 0;
+    size_t nfixed = jl_nparams(x) - 1, most = union_max_vararg_start(y);
+    if (nfixed >= most || most - nfixed > MAX_VARARG_SPLITS ||
+        contains_unbound_vararg(jl_unwrap_vararg(jl_tparam(x, nfixed))))
+        return 0;
+    for (size_t n = nfixed; n < most; n++) {
+        if (!may_have_length(y, n))
+            return 0;
+    }
+    return 1;
+}
+
+// The shorter and the longer tuples in `x` can't be queries of their own here, since all of them
+// need the same values for the variables that exist on the right:
+// `Ref{Tuple{Vararg{Any}}} <: Ref{Union{Tuple{A,Vararg{A}},Tuple{Vararg{B}} where B<:A}} where A`.
+// So take `x` for the union of the tuples of each length below the latest start of a `Vararg` in
+// `y`, and of all the others, and compare the one that is chosen on the left.
+static int subtype_free_vararg_piece(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    size_t nfixed = jl_nparams(x) - 1, most = union_max_vararg_start(y), n = nfixed;
+    uintptr_t pos = e->Lunions.pos;
+    int longest = 1;
+    while (n < most && (longest = pick_union_decision(e, 0)))
+        n++;
+    e->Lunions.pos = pos; // the elements are at the same place in each of them
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, n + 2);
+    for (size_t i = 0; i < n; i++)
+        params[i] = i < nfixed ? jl_tparam(x, i) : jl_unwrap_vararg(jl_tparam(x, nfixed));
+    if (longest)
+        params[n] = jl_tparam(x, nfixed);
+    params[n + 1] = jl_apply_tuple_type_v(params, n + longest);
+    int sub = subtype(params[n + 1], y, e, param);
+    JL_GC_POP();
+    return sub;
+}
+
 // check n <: (length of vararg type v)
 static int check_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e) JL_CANSAFEPOINT
 {
@@ -4287,6 +4370,14 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
             return 1;
         if (jl_is_unionall(x))
             return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
+        // this is one more choice on the right, and it is only tried when the search without it
+        // has failed (see `forall_exists_subtype`)
+        if (splits_free_vararg(x, y, e)) {
+            if (e->split_vararg < 2)
+                e->split_vararg = 1;
+            else if (pick_union_decision(e, 1))
+                return subtype_free_vararg_piece(x, y, e, param);
+        }
         int ui = 1;
         if (jl_is_typevar(x)) {
             // The `convert(Type{T},T)` pattern, where T is a Union, required changing priority
@@ -5028,6 +5119,10 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
             // `x` is a subtype, but a variable need not have the same value for other tuples than
             // the hardest one, or any. So search again for those, in the way that tries them.
             e->Levery = -1;
+        else if (limited && !sub && e->split_vararg == 1)
+            // No member of some union has a tuple of any length as a whole. So search again, with
+            // the shorter and the longer tuples apart.
+            e->split_vararg = 2;
         else
             break;
         e->Lstack.len = e->Lunions.base;
@@ -5079,6 +5174,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->Lunions.nested = 0;
     e->Lcount = -1;
     e->Linorder = 0;
+    e->split_vararg = 0;
     e->Levery = 0;
     arraylist_new(&e->Lstack, 0);
     e->Runions.depth = 0;
