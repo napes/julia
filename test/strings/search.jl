@@ -606,3 +606,25 @@ end
     @test_throws BoundsError findprev(UInt8[], b"abc", 5)
     @test_throws BoundsError findprev(UInt8[], b"abc", -1)
 end
+
+@testset "a malformed pattern doesn't match a part of a character" begin
+    @test replace("aα", "a\xce" => "") == "aα"
+    @test findnext("a\xce", "aα", 1) === findprev("a\xce", "aα", 2) === nothing
+    @test !occursin("a\xce", "aα")
+    @test split("aα", "a\xce") == ["aα"]
+    @test findfirst("a\xce", "aαa\xce") == findlast("a\xce", "a\xceaα")  .+ 3 == 4:5
+    @test findfirst("\xb1b", "αb\xb1b") == 4:5
+    # as for the characters in a vector
+    chars = ("a", "\xce", "\xb1", "α", "\xe2\x82", "€")
+    texts = [a * b * c * d for a in chars for b in chars for c in chars for d in chars]
+    @testset "$(repr(t))" for t in (a * b for a in chars for b in chars if length(a * b) > 1)
+        @test all(texts) do s
+            cs, ct = collect(s), collect(t)
+            i = findfirst(i -> cs[i:i+length(ct)-1] == ct, 1:length(cs)-length(ct)+1)
+            j = findlast(i -> cs[i:i+length(ct)-1] == ct, 1:length(cs)-length(ct)+1)
+            r, q = findfirst(t, s), findlast(t, s)
+            (r === nothing ? i === nothing : first(r) == nextind(s, 0, something(i, 0))) &&
+                (q === nothing ? j === nothing : first(q) == nextind(s, 0, something(j, 0)))
+        end
+    end
+end

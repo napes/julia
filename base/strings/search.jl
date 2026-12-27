@@ -392,13 +392,23 @@ end
 _nthbyte(s::DenseUTF8String, i) = codeunit(s, i)
 _nthbyte(t::AbstractVector, index) = t[index + (firstindex(t)-1)]
 
+# Whether the bytes from `k` that equal `t` are whole characters of `s`. Always true if `t` is
+# valid. Else its last character can be the start of one in `s`, or its first the rest of one.
+_is_char_match(s::DenseUTF8String, t::DenseUTF8String, k::Int) =
+    @inbounds isvalid(s, k) && thisind(s, k + ncodeunits(t)) == k + ncodeunits(t)
+
 function _searchindex(s::DenseUTF8String, t::DenseUTF8String, i::Integer)
     # Check for fast case of a single byte
     lastindex(t) == 1 && return something(findnext(isequal(t[1]), s, i), 0)
     if !isempty(t) && 1 <= i <= ncodeunits(s)
         @inbounds isvalid(s, i) || string_index_err(s, i)
     end
-    _searchindex(codeunits(s), codeunits(t), i)
+    k = _searchindex(codeunits(s), codeunits(t), i)
+    isempty(t) && return k
+    while k != 0 && !_is_char_match(s, t, k)
+        k = _searchindex(codeunits(s), codeunits(t), k + 1)
+    end
+    return k
 end
 
 function _searchindex(s::AbstractVector{<:Union{Int8,UInt8}},
@@ -711,7 +721,11 @@ function _rsearchindex(s::DenseUTF8String, t::DenseUTF8String, i::Integer)
         return something(findprev(isequal(t[1]), s, i), 0)
     elseif lastindex(t) != 0
         j = i ≤ ncodeunits(s) ? nextind(s, i)-1 : i
-        return _rsearchindex(codeunits(s), codeunits(t), j)
+        k = _rsearchindex(codeunits(s), codeunits(t), j)
+        while k != 0 && !_is_char_match(s, t, k)
+            k = _rsearchindex(codeunits(s), codeunits(t), k + ncodeunits(t) - 2)
+        end
+        return k
     elseif i < 0 || i > sizeof(s) + 1
         throw(BoundsError(s, i))
     elseif i == 0
