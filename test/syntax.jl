@@ -2808,6 +2808,15 @@ import .Mod: x as x2
 @test x2 == 1
 @test !@isdefined(x)
 
+# A bare global declaration yields to either form of explicit import.
+module WeakImport
+global b, x
+import ..Mod: x as b
+using ..Mod: x
+end
+@test isdefined(WeakImport, :b) && WeakImport.b === Mod.x
+@test isdefined(WeakImport, :x) && WeakImport.x === Mod.x
+
 module_names = names(@__MODULE__; all=true, imported=true)
 @test :x2 ∈ module_names
 @test :x ∉ module_names

@@ -1543,7 +1543,7 @@ JL_DLLEXPORT void jl_module_import(jl_module_t *to, jl_module_t *from, jl_sym_t 
 
     jl_binding_partition_t *btopart = jl_get_binding_partition(bto, new_world);
     enum jl_partition_kind btokind = jl_binding_kind(btopart);
-    if (jl_bkind_is_some_implicit(btokind) ||
+    if (jl_bkind_is_some_implicit(btokind) || btokind == PARTITION_KIND_DECLARED ||
         ((jl_bkind_is_some_explicit_import(btokind) || jl_bkind_is_some_cyclic_import(btokind)) &&
          (eq_bindings(bpart, bto, new_world) || jl_is_in_import_cycle(bto, btopart, new_world)))) {
         // If this is already imported explicitly, the latest import determines the source. It can
