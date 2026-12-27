@@ -651,7 +651,12 @@ function nextpow(a::Real, x::Real)
     # Special case fast path for x::Integer, a == 2.
     # This is a very common case. Constant prop will make sure that a call site
     # specified as `nextpow(2, x)` will get this special case inlined.
-    a == 2 && isa(x, Integer) && return _nextpow2(x)
+    if a == 2 && x isa Integer
+        p = _nextpow2(x)
+        # The leading bit can enter the sign bit or shift out entirely.
+        p < x && throw(OverflowError("next power of two is beyond the range of the argument type"))
+        return p
+    end
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     x <= 1 && return one(a)
     n = ceil(Integer,log(a, x))

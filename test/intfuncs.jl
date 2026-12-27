@@ -411,6 +411,9 @@ end
     @test nextpow(2, 3) == 4
     @test nextpow(2, 4) == 4
     @test nextpow(2, 7) == 8
+    @test nextpow(Int8(2), Int16(129)) === Int16(256)
+    @test_throws OverflowError nextpow(2, Int8(65))
+    @test_throws OverflowError nextpow(2, UInt8(129))
     @test_throws DomainError nextpow(0, 3)
     @test_throws DomainError nextpow(3, 0)
 
@@ -436,7 +439,7 @@ end
     @test nextpow(Int8(17), big(18)) == big(289)
 
     # Independent exact powers. Check the type and every overflow as well.
-    for T in (Int8, UInt8), a in T(3):typemax(T)
+    for T in (Int8, UInt8), a in T(2):typemax(T)
         p = big(1)
         for x in one(T):typemax(T)
             while p < x
