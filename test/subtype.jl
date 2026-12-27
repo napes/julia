@@ -4511,3 +4511,21 @@ let L = Ref{Tuple{Int, Vararg{A,N}} where A} where N, R = Ref{Tuple{Int, Vararg{
     @testintersect(L, R, Ref{Tuple{Int}})
     @test length(methods(f, Tuple{L})) == 1
 end
+
+# a tail of any length binds its count to no type, not even to `Any`
+@testset "count of a tail of any length" begin
+    any_length = Tuple{Vararg{Int}}
+    @test any_length <: Tuple{Vararg{Int,N}} where N
+    @test !(Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{N}} where N)
+    @test !(Tuple{Val{Any}, any_length} <: Tuple{Val{N}, Tuple{Vararg{Int,N}}} where N)
+    @test !(Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{<:N}} where N)
+    @test !(Tuple{any_length, Any} <: Tuple{Tuple{Vararg{Int,N}}, N} where N)
+    @test !(Tuple{any_length, Union{Val{Any},Int}} <: Tuple{Tuple{Vararg{Int,N}}, Union{Val{N},Int}} where N)
+    @test Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{M}} where {N,M}
+    @test Tuple{any_length, Union{Val{Any},Int}} <: Tuple{Tuple{Vararg{Int,N}}, Union{Val{N},Val{Any},Int}} where N
+    @testintersect(Tuple{any_length, Val{Any}}, Tuple{Tuple{Vararg{Int,N}}, Val{N}} where N, Union{})
+    f(::Tuple{Vararg{Int,N}}, ::Val{N}) where N = N
+    f(@nospecialize(x), @nospecialize(y)) = "other"
+    g(x) = f(x[1]::Tuple{Vararg{Int}}, x[2]::Val{Any})
+    @test g(Any[(1, 2), Val(Any)]) == "other"
+end

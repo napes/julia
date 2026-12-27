@@ -2250,8 +2250,11 @@ static jl_value_t *subtype_unionall_envout_value(jl_value_t *t, jl_unionall_t *u
                                                  jl_value_t **new_tvar JL_REQUIRE_ROOTED_SLOT,
                                                  int constrained) JL_CANSAFEPOINT
 {
+    // special token result that represents N::Int in the envout
+    if (jl_is_vararg(lb))
+        return lb;
     if (vb->intvalued && lb == (jl_value_t*)jl_any_type)
-        return (jl_value_t*)jl_wrap_vararg(NULL, NULL, 0, 0); // special token result that represents N::Int in the envout
+        return (jl_value_t*)jl_wrap_vararg(NULL, NULL, 0, 0);
     // A var whose invariant occurrences are all alternatives of a union is pinned
     // by none of them (see `jl_stenv_t.inv_union`): each instance binds it to the
     // join of its own lower bounds. If those are the same for every instance, so
@@ -3164,6 +3167,12 @@ constrain_length:
         // appropriately.
         e->invdepth++;
         int ans = subtype((jl_value_t*)jl_any_type, yp1, e, PARAM_INVARIANT);
+        if (ans && ylv && ylv->existential && !e->intersection) {
+            // The type `Any` isn't a length, so no other occurrence may match it. Bind the
+            // variable to a value that no type parameter can have.
+            ylv->lb = (jl_value_t*)jl_wrap_vararg(NULL, NULL, 0, 0);
+            ylv->ub = ylv->lb;
+        }
         if (ylv && !ylv->intersected)
             ylv->max_offset = max_offsety;
         e->invdepth--;
