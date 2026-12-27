@@ -544,7 +544,7 @@ tail(::Tuple{}) = throw(ArgumentError("Cannot call tail on an empty tuple."))
 function unwrap_unionall(@nospecialize(a))
     @_foldable_meta
     while isa(a,UnionAll)
-        a = a.body
+        a = getfield(a, :body)
     end
     return a
 end
@@ -554,7 +554,7 @@ function rewrap_unionall(@nospecialize(t), @nospecialize(u))
     if !isa(u, UnionAll)
         return t
     end
-    return UnionAll(u.var, rewrap_unionall(t, u.body))
+    return UnionAll(getfield(u, :var), rewrap_unionall(t, getfield(u, :body)))
 end
 
 function rewrap_unionall(t::Core.TypeofVararg, @nospecialize(u))
@@ -564,7 +564,7 @@ function rewrap_unionall(t::Core.TypeofVararg, @nospecialize(u))
         return t
     end
     T = rewrap_unionall(t.T, u)
-    if !isdefined(t, :N) || t.N === u.var
+    if !isdefined(t, :N) || t.N === getfield(u, :var)
         return Vararg{T}
     end
     return Vararg{T, t.N}
@@ -575,8 +575,8 @@ function rename_unionall(@nospecialize(u))
     if !isa(u, UnionAll)
         return u
     end
-    var = u.var::TypeVar
-    body = UnionAll(var, rename_unionall(u.body))
+    var = getfield(u, :var)::TypeVar
+    body = UnionAll(var, rename_unionall(getfield(u, :body)))
     nv = TypeVar(var.name, var.lb, var.ub)
     return UnionAll(nv, body{nv})
 end
@@ -594,15 +594,15 @@ function isvatuple(@nospecialize(t))
     @_foldable_meta
     t = unwrap_unionall(t)
     if isa(t, DataType)
-        n = length(t.parameters)
-        return n > 0 && isvarargtype(t.parameters[n])
+        n = length(getfield(t, :parameters))
+        return n > 0 && isvarargtype(getfield(t, :parameters)[n])
     end
     return false
 end
 
 function unwrapva(@nospecialize(t))
     isa(t, Core.TypeofVararg) || return t
-    return isdefined(t, :T) ? t.T : Any
+    return isdefined(t, :T) ? getfield(t, :T) : Any
 end
 
 function unconstrain_vararg_length(va::Core.TypeofVararg)
@@ -618,19 +618,19 @@ function datatype_min_ninitialized(@nospecialize t0)
     t = unwrap_unionall(t0)
     t isa DataType || return 0
     isabstracttype(t) && return 0
-    if t.name === _NAMEDTUPLE_NAME
-        names, types = t.parameters[1], t.parameters[2]
+    if getfield(t, :name) === _NAMEDTUPLE_NAME
+        names, types = getfield(t, :parameters)[1], getfield(t, :parameters)[2]
         if names isa Tuple
             return length(names)
         end
         t = unwrap_unionall(types)
         t isa DataType || return 0
-        t.name === Tuple.name || return 0
+        getfield(t, :name) === getfield(Tuple, :name) || return 0
     end
-    if t.name === Tuple.name
-        n = length(t.parameters)
+    if getfield(t, :name) === getfield(Tuple, :name)
+        n = length(getfield(t, :parameters))
         n == 0 && return 0
-        va = t.parameters[n]
+        va = getfield(t, :parameters)[n]
         if isvarargtype(va)
             n -= 1
             if isdefined(va, :N)
@@ -642,7 +642,7 @@ function datatype_min_ninitialized(@nospecialize t0)
         end
         return n
     end
-    return length(t.name.names) - t.name.n_uninitialized
+    return length(getfield(t, :name).names) - getfield(t, :name).n_uninitialized
 end
 
 import Core: typename
@@ -1172,7 +1172,7 @@ end
 const (:) = Colon()
 
 function show(io::IO, ::Colon)
-    show_type_name(io, Colon.name)
+    show_type_name(io, getfield(Colon, :name))
     print(io, "()")
 end
 
@@ -1344,15 +1344,15 @@ function _defaultctor_typeinfo(@nospecialize(ty::Type))
     ua = ty
     while isa(ua, UnionAll)
         nparams = nparams + 1
-        ua = ua.body
+        ua = getfield(ua, :body)
     end
     dt = ua::DataType
     tvars = Array{Any,1}(Core.undef, nparams)
     ua = ty
     i = 1
     while i !== nparams + 1
-        @inbounds tvars[i] = (ua::UnionAll).var
-        ua = (ua::UnionAll).body
+        @inbounds tvars[i] = getfield(ua::UnionAll, :var)
+        ua = getfield(ua::UnionAll, :body)
         i = i + 1
     end
     fts = ccall(:jl_get_fieldtypes, Any, (Any,), dt)::Core.SimpleVector
@@ -1380,9 +1380,9 @@ function _defaultctors(@nospecialize(ty), functionloc)
     fts = getfield(typeinfo, 3)
     nparams = length(tvars)
 
-    mod = dt.name.module
+    mod = getfield(dt, :name).module
     n = length(fts)
-    names = dt.name.names::Core.SimpleVector
+    names = getfield(dt, :name).names::Core.SimpleVector
 
     is_parametric = nparams !== 0
 

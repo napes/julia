@@ -338,7 +338,7 @@ function show_error_hints(io, ex, args...)
                 # TODO: deal with handlers accepting different signatures?
                 @invokelatest handler(io, ex, args...)
             catch
-                tn = typeof(handler).name
+                tn = getfield(typeof(handler), :name)
                 ScopedValues.@with _hints_disabled => true begin
                     @error "Hint-handler $handler for $(ex_supertype) in $(tn.module) caused an error" exception=current_exceptions()
                 end

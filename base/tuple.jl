@@ -300,10 +300,10 @@ function _compute_eltype(@nospecialize t)
     # Given t = Tuple{Vararg{S}} where S<:Real, the various
     # unwrapping/wrapping/va-handling here will return Real
     if t´ isa Union
-        return promote_typejoin(_compute_eltype(rewrap_unionall(t´.a, t)),
-                                _compute_eltype(rewrap_unionall(t´.b, t)))
+        return promote_typejoin(_compute_eltype(rewrap_unionall(getfield(t´, :a), t)),
+                                _compute_eltype(rewrap_unionall(getfield(t´, :b), t)))
     end
-    p = (t´::DataType).parameters
+    p = getfield(t´::DataType, :parameters)
     length(p) == 0 && return Union{}
     elt = rewrap_unionall(unwrapva(p[1]), t)
     elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
@@ -392,7 +392,7 @@ end
 function _front_type(@nospecialize T::Type{<:Tuple})
     @_foldable_meta
     (T isa DataType && !isvatuple(T)) || return Tuple
-    params = (T::DataType).parameters
+    params = getfield(T::DataType, :parameters)
     return Tuple{params[1:(length(params)::Int - 1)]...}
 end
 
@@ -458,17 +458,17 @@ fill_to_length(t::Tuple{}, val, ::Val{2}) = (val, val)
 function tuple_type_tail(T::Type)
     @_foldable_meta # TODO: this method is wrong (and not :foldable)
     if isa(T, UnionAll)
-        return UnionAll(T.var, tuple_type_tail(T.body))
+        return UnionAll(getfield(T, :var), tuple_type_tail(getfield(T, :body)))
     elseif isa(T, Union)
-        return Union{tuple_type_tail(T.a), tuple_type_tail(T.b)}
+        return Union{tuple_type_tail(getfield(T, :a)), tuple_type_tail(getfield(T, :b))}
     else
-        T.name === Tuple.name || throw(MethodError(tuple_type_tail, (T,)))
-        if isvatuple(T) && length(T.parameters) == 1
-            va = unwrap_unionall(T.parameters[1])::Core.TypeofVararg
+        getfield(T, :name) === getfield(Tuple, :name) || throw(MethodError(tuple_type_tail, (T,)))
+        if isvatuple(T) && length(getfield(T, :parameters)) == 1
+            va = unwrap_unionall(getfield(T, :parameters)[1])::Core.TypeofVararg
             (isdefined(va, :N) && isa(va.N, Int)) || return T
             return Tuple{Vararg{va.T, va.N-1}}
         end
-        return Tuple{argtail(T.parameters...)...}
+        return Tuple{argtail(getfield(T, :parameters)...)...}
     end
 end
 

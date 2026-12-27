@@ -1613,7 +1613,7 @@ function print_tree(io::IO, alg::Algorithm, cols::Int)
     end
     print(io, ')')
 end
-show_type(io::IO, alg::Algorithm) = Base.show_type_name(io, typeof(alg).name)
+show_type(io::IO, alg::Algorithm) = Base.show_type_name(io, getfield(typeof(alg), :name))
 show_type(io::IO, alg::Small{N}) where N = print(io, "Base.Sort.Small{$N}")
 
 defalg(v::AbstractArray) = DEFAULT_STABLE

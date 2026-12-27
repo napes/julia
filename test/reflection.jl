@@ -1640,3 +1640,28 @@ using .X1ConstConflict, .X2ConstConflict
 @test_throws ErrorException which(@__MODULE__, :xconstconflict)
 
 @test Base.infer_return_type(which, (Type,)) == Method
+
+# A type with a `getproperty` of its own: Base reads the fields of types with `getfield`
+module OwnTypeProperty
+    struct Circle end
+    struct Param{T}; x::T; end
+    const READS = Ref(0)
+    for T in (Circle, Param, Param{Int})
+        @eval Base.getproperty(::Type{$T}, s::Symbol) = (READS[] += 1; "mine")
+    end
+end
+@testset "getproperty of a type's own" begin
+    (; Circle, Param, READS) = OwnTypeProperty
+    x = Ref{Any}(OwnTypeProperty.Circle())
+    @test !ismutable(x[]) && !ismutabletype(typeof(x[]))
+    @test isbitstype(typeof(x[])) && isconcretetype(typeof(x[])) && !isabstracttype(typeof(x[]))
+    @test isstructtype(typeof(x[])) && !isprimitivetype(typeof(x[])) && Base.issingletontype(typeof(x[]))
+    @test eltype(Tuple{Circle, Int}) === Any
+    @test typejoin(Circle, Vector{Int}) === Any
+    @test supertype(Param) === Any && supertype(Circle) === Any
+    @test fieldcount(Param{Int}) == 1 && fieldtypes(Param{Int}) === (Int,) && fieldnames(Param) === (:x,)
+    @test nameof(Circle) === :Circle && parentmodule(Param) === OwnTypeProperty
+    @test endswith(string(Param{Int}), "Param{$Int}") && endswith(repr(x[]), "Circle()")
+    @test reinterpret(Int, [Param(1)]) == [1]
+    @test READS[] == 0
+end

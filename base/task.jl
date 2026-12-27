@@ -788,7 +788,7 @@ function errormonitor(t::Task)
                     Core.println(Core.stderr, current_exceptions(t)[end][1])
                 catch e
                     # give up
-                    Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", typeof(e).name.name,
+                    Core.print(Core.stderr, "\nSYSTEM: caught exception of type ", getfield(typeof(e), :name).name,
                             " while trying to print a failed Task notice; giving up\n")
                 end
             end

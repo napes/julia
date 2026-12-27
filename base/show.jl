@@ -39,7 +39,7 @@ function show(io::IO, ::MIME"text/plain", r::LogRange)  # display LogRange like 
 end
 
 function _isself(ft::DataType)
-    ftname = ft.name
+    ftname = getfield(ft, :name)
     name = ftname.singletonname
     ftname.name === name && return false
     mod = parentmodule(ft)
@@ -55,7 +55,7 @@ end
 function show(io::IO, ::MIME"text/plain", f::Function)
     get(io, :compact, false)::Bool && return show(io, f)
     ft = typeof(f)
-    name = ft.name.singletonname
+    name = getfield(ft, :name).singletonname
     if isa(f, Core.IntrinsicFunction)
         print(io, f)
         id = Core.Intrinsics.bitcast(Int32, f)
@@ -562,7 +562,7 @@ module UsesBaseOnly
 end
 
 function show_function(io::IO, f::Function, compact::Bool, fallback::Function)
-    fname = typeof(f).name
+    fname = getfield(typeof(f), :name)
     if fname.name === fname.singletonname
         fallback(io, f)
     elseif compact
@@ -597,7 +597,7 @@ show(io::IO, ::MIME"text/plain", ::Core.TypeofBottom) = print(io, "Union{}")
 
 function print_without_params(@nospecialize(x))
     b = unwrap_unionall(x)
-    return isa(b, DataType) && b.name.wrapper === x
+    return isa(b, DataType) && getfield(b, :name).wrapper === x
 end
 
 function io_has_tvar_name(io::IOContext, name::Symbol, @nospecialize(x))
@@ -627,8 +627,8 @@ function modulesof!(s::Set{Module}, x::Type)
     elseif x isa Core.TypeEgal
         modulesof!(s, x)
     elseif x isa Union
-        modulesof!(s, x.a)
-        modulesof!(s, x.b)
+        modulesof!(s, getfield(x, :a))
+        modulesof!(s, getfield(x, :b))
     end
     s
 end
@@ -655,10 +655,10 @@ end
 # references an outer binder is rewritten consistently with that binder.
 function unbounded_typealias(@nospecialize(alias))
     alias isa UnionAll || return alias
-    body = unbounded_typealias(alias.body)
-    var = alias.var
+    body = unbounded_typealias(getfield(alias, :body))
+    var = getfield(alias, :var)
     if var.lb === Union{} && var.ub === Any
-        body === alias.body && return alias
+        body === getfield(alias, :body) && return alias
         return UnionAll(var, body)
     end
     newvar = TypeVar(var.name)
@@ -836,8 +836,8 @@ function show_typealias(io::IO, name::GlobalRef, env::SimpleVector, wheres::Vect
     orig = getfield(name.mod, name.name)
     vars = TypeVar[]
     while orig isa UnionAll
-        push!(vars, orig.var)
-        orig = orig.body
+        push!(vars, getfield(orig, :var))
+        orig = getfield(orig, :body)
     end
     show_typeparams(io, env, Core.svec(vars...), wheres)
     nothing
@@ -856,11 +856,11 @@ function make_wheres(io::IO, env::SimpleVector, @nospecialize(x::Type))
     end
     # record things in x to print outermost
     while x isa UnionAll
-        if !(x.var in seen)
-            push!(seen, x.var)
-            push!(wheres, x.var)
+        if !(getfield(x, :var) in seen)
+            push!(seen, getfield(x, :var))
+            push!(wheres, getfield(x, :var))
         end
-        x = x.body
+        x = getfield(x, :body)
     end
     # record remaining things in env to print innermost
     for i = length(env):-1:1
@@ -1040,7 +1040,7 @@ function show(io::IO, ::MIME"text/plain", @nospecialize(x::Type))
     show(io, x)
     # give a helpful hint for function types
     if x isa DataType && x !== UnionAll && !(get(io, :compact, false)::Bool)
-        tn = x.name::Core.TypeName
+        tn = getfield(x, :name)::Core.TypeName
         globname = tn.singletonname
         if is_global_function(tn, globname)
             print(io, " (singleton type of function ")
@@ -1080,7 +1080,7 @@ function _show_type(io::IO, @nospecialize(x::Type))
         show_typeegal(io, x)
         return
     elseif print_without_params(x)
-        show_type_name(io, (unwrap_unionall(x)::DataType).name)
+        show_type_name(io, getfield(unwrap_unionall(x)::DataType, :name))
         return
     elseif get(io, :compact, true)::Bool && show_typealias(io, x)
         return
@@ -1106,7 +1106,7 @@ function _show_type(io::IO, @nospecialize(x::Type))
     wheres = TypeVar[]
     let io = IOContext(io)
         while x isa UnionAll
-            var = x.var
+            var = getfield(x, :var)
             if var.name === :_ || io_has_tvar_name(io, var.name, x)
                 counter = 1
                 while true
@@ -1119,7 +1119,7 @@ function _show_type(io::IO, @nospecialize(x::Type))
                     counter += 1
                 end
             else
-                x = x.body
+                x = getfield(x, :body)
             end
             push!(wheres, var)
             io = IOContext(io, :unionall_env => var)
@@ -1159,7 +1159,7 @@ end
 end
 
 function is_global_function(tn::Core.TypeName, globname::Union{Symbol,Nothing})
-    if globname !== nothing && isconcretetype(tn.wrapper) && tn !== DataType.name # ignore that typeof(DataType)===DataType, since it is valid but not useful
+    if globname !== nothing && isconcretetype(tn.wrapper) && tn !== getfield(DataType, :name) # ignore that typeof(DataType)===DataType, since it is valid but not useful
         globname_str = string(globname::Symbol)
         if '#' ∉ globname_str && '@' ∉ globname_str && isdefined(tn, :module) &&
                 isdefinedglobal(tn.module, globname) && isconst(tn.module, globname) &&
@@ -1191,7 +1191,7 @@ function check_world_bounded(tn::Core.TypeName)
 end
 
 function show_type_name(io::IO, tn::Core.TypeName)
-    if tn === UnionAll.name
+    if tn === getfield(UnionAll, :name)
         # by coincidence, `typeof(Type)` is a valid representation of the UnionAll type.
         # intercept this case and print `UnionAll` instead.
         return print(io, "UnionAll")
@@ -1230,25 +1230,25 @@ end
 function maybe_kws_nt(x::DataType)
     # manually-written version of
     # x <: (Pairs{Symbol, eltype(NT), Nothing, NT} where NT <: NamedTuple)
-    x.name === typename(Pairs) || return nothing
-    length(x.parameters) == 4 || return nothing
-    x.parameters[1] === Symbol || return nothing
-    p4 = x.parameters[4]
-    if (isa(p4, DataType) && p4.name === typename(NamedTuple) && length(p4.parameters) == 2)
-        syms, types = p4.parameters
+    getfield(x, :name) === typename(Pairs) || return nothing
+    length(getfield(x, :parameters)) == 4 || return nothing
+    getfield(x, :parameters)[1] === Symbol || return nothing
+    p4 = getfield(x, :parameters)[4]
+    if (isa(p4, DataType) && getfield(p4, :name) === typename(NamedTuple) && length(getfield(p4, :parameters)) == 2)
+        syms, types = getfield(p4, :parameters)
         types isa DataType || return nothing
-        x.parameters[2] === eltype(p4) || return nothing
+        getfield(x, :parameters)[2] === eltype(p4) || return nothing
         isa(syms, Tuple) || return nothing
-        x.parameters[3] === Nothing || return nothing
+        getfield(x, :parameters)[3] === Nothing || return nothing
         return p4
     end
     return nothing
 end
 
 function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
-    parameters = x.parameters::SimpleVector
-    istuple = x.name === Tuple.name
-    isnamedtuple = x.name === typename(NamedTuple)
+    parameters = getfield(x, :parameters)::SimpleVector
+    istuple = getfield(x, :name) === getfield(Tuple, :name)
+    isnamedtuple = getfield(x, :name) === typename(NamedTuple)
     kwsnt = maybe_kws_nt(x)
     n = length(parameters)
 
@@ -1326,7 +1326,7 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
         return
     elseif isnamedtuple
         syms, types = parameters
-        if syms isa Tuple && types isa DataType && length(types.parameters) == length(syms) && !isvatuple(types)
+        if syms isa Tuple && types isa DataType && length(getfield(types, :parameters)) == length(syms) && !isvatuple(types)
             print(io, "@NamedTuple{")
             show_at_namedtuple(io, syms, types)
             print(io, "}")
@@ -1336,13 +1336,13 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
         # simplify the type representation of keyword arguments
         # when printing signature of keyword method in the stack trace
         print(io, "@Kwargs{")
-        show_at_namedtuple(io, kwsnt.parameters[1]::Tuple, kwsnt.parameters[2]::DataType)
+        show_at_namedtuple(io, getfield(kwsnt, :parameters)[1]::Tuple, getfield(kwsnt, :parameters)[2]::DataType)
         print(io, "}")
         return
     end
 
-    show_type_name(io, x.name)
-    show_typeparams(io, parameters, (unwrap_unionall(x.name.wrapper)::DataType).parameters, wheres)
+    show_type_name(io, getfield(x, :name))
+    show_typeparams(io, parameters, getfield(unwrap_unionall(getfield(x, :name).wrapper)::DataType, :parameters), wheres)
 end
 
 function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
@@ -1357,7 +1357,7 @@ function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
         else
             print(io, "var\"", escape_raw_string(string(sym)), '"')
         end
-        typ = types.parameters[i]
+        typ = getfield(types, :parameters)[i]
         if typ !== Any
             print(io, "::")
             show(io, typ)
@@ -1428,8 +1428,8 @@ end
 print(io::IO, n::Unsigned) = print(io, string(n))
 
 has_tight_type(p::Pair) =
-    typeof(p.first)  == typeof(p).parameters[1] &&
-    typeof(p.second) == typeof(p).parameters[2]
+    typeof(p.first)  == getfield(typeof(p), :parameters)[1] &&
+    typeof(p.second) == getfield(typeof(p), :parameters)[2]
 
 isdelimited(io::IO, x) = true
 isdelimited(io::IO, x::Function) = !isoperator(Symbol(x))
@@ -2625,16 +2625,16 @@ end
 # `io` should contain the UnionAll env of the signature
 function show_signature_function(io::IO, @nospecialize(ft), demangle=false, fargname="", html=false, qualified=false)
     uw = unwrap_unionall(ft)
-    if ft <: Function && isa(uw, DataType) && isempty(uw.parameters) && _isself(uw)
+    if ft <: Function && isa(uw, DataType) && isempty(getfield(uw, :parameters)) && _isself(uw)
         uwmod = parentmodule(uw)
-        if qualified && !isexported(uwmod, uw.name.singletonname) && uwmod !== Main
+        if qualified && !isexported(uwmod, getfield(uw, :name).singletonname) && uwmod !== Main
             print_within_stacktrace(io, uwmod, '.', bold=true)
         end
-        s = sprint(show_sym, (demangle ? demangle_function_name : identity)(uw.name.singletonname), context=io)
+        s = sprint(show_sym, (demangle ? demangle_function_name : identity)(getfield(uw, :name).singletonname), context=io)
         print_within_stacktrace(io, s, bold=true)
     elseif isType(ft) && (f = type_parameter(ft); !isa(f, TypeVar))
         uwf = unwrap_unionall(f)
-        parens = isa(f, UnionAll) && !(isa(uwf, DataType) && f === uwf.name.wrapper)
+        parens = isa(f, UnionAll) && !(isa(uwf, DataType) && f === getfield(uwf, :name).wrapper)
         parens && print(io, "(")
         print_within_stacktrace(io, f, bold=true)
         parens && print(io, ")")
@@ -2669,12 +2669,12 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
     io = IOContext(buf, out)
     env_io = io
     while isa(sig, UnionAll)
-        push!(tv, sig.var)
-        env_io = IOContext(env_io, :unionall_env => sig.var)
-        sig = sig.body
+        push!(tv, getfield(sig, :var))
+        env_io = IOContext(env_io, :unionall_env => getfield(sig, :var))
+        sig = getfield(sig, :body)
     end
     n = 1
-    sig = (sig::DataType).parameters
+    sig = getfield(sig::DataType, :parameters)
     if hasfirst
         show_signature_function(env_io, sig[1], demangle, "", false, qualified)
         n += 1
@@ -3117,14 +3117,14 @@ function dump(io::IOContext, x::DataType, n::Int, indent)
     end
     if n > 0 && !(x <: Tuple) && !isabstracttype(x)
         tvar_io::IOContext = io
-        for tparam in x.parameters
+        for tparam in getfield(x, :parameters)
             # approximately recapture the list of tvar parameterization
             # that may be used by the internal fields
             if isa(tparam, TypeVar)
                 tvar_io = IOContext(tvar_io, :unionall_env => tparam)
             end
         end
-        if x.name === _NAMEDTUPLE_NAME && !(x.parameters[1] isa Tuple)
+        if getfield(x, :name) === _NAMEDTUPLE_NAME && !(getfield(x, :parameters)[1] isa Tuple)
             # named tuple type with unknown field names
             return
         end
@@ -3460,7 +3460,7 @@ bitstring(B::BitArray) = sprint(bitshow, B)
 
 # printing OpaqueClosure
 function show(io::IO, oc::Core.OpaqueClosure)
-    A, R = typeof(oc).parameters
+    A, R = getfield(typeof(oc), :parameters)
     show_tuple_as_call(io, Symbol(""), A; hasfirst=false)
     print(io, "->◌")
     print(io, "::", R)
