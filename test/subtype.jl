@@ -3341,6 +3341,16 @@ let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
     @test !(A{Int} <: B{Int8})
 end
 
+# A successful diagonal match can still fail when the outer variable is checked.
+let X = Tuple{Ref{T},Ref{Tuple{T,T}}} where T,
+    Y = Tuple{Ref{R},Ref{Union{Tuple{S,S} where S<:R,Tuple{S,P} where {S<:R,P<:R}}}} where R,
+    Z = Tuple{Ref{R},Ref{Union{Tuple{S,P} where {S<:R,P<:R},Tuple{S,S} where S<:R}}} where R
+    @test X <: Y
+    @test X <: Z
+    @test Y == Z
+    @test applicable((::Ref{<:Y}) -> nothing, Base.RefValue{X}())
+end
+
 # JETLS#509 — inference hang with Union-bounded parametric types
 # subtype_ccheck leaked right-side Union choices into the shared
 # Runions statestack, causing exponential state iteration when

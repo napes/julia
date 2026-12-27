@@ -1263,6 +1263,9 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
     int i = 0, j = 2;
     while (v != NULL) {
         assert(roots != NULL);
+        // A diagonal match can constrain a variable on either side.
+        if (v->concrete != se->buf[j+14])
+            return 0;
         if (v->existential) {
             if (v->lb != roots[i] || v->ub != roots[i + 1])
                 return 0; // check if bounds changed
