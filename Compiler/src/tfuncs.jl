@@ -154,11 +154,10 @@ function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(tro
         tb, isexact_b, isconcrete_b, istype_b = instanceof_tfunc(unwraptv(t.b), astag, troot)
         isconcrete = isconcrete_a && isconcrete_b
         istype = istype_a && istype_b
-        # most users already handle the Union case, so here we assume that
-        # `isexact` only cares about the answers where there's actually a Type
-        # (and assuming other cases causing runtime errors)
-        ta === Union{} && return tb, isexact_b, isconcrete, istype
-        tb === Union{} && return ta, isexact_a, isconcrete, istype
+        # A non-type arm throws, but the type object Union{} is a valid
+        # alternative. In that case the other arm is only an upper bound.
+        ta === Bottom && return tb, isexact_b && !isa(Bottom, unwraptv(t.a)), isconcrete, istype
+        tb === Bottom && return ta, isexact_a && !isa(Bottom, unwraptv(t.b)), isconcrete, istype
         return Union{ta, tb}, false, isconcrete, istype # at runtime, will be exactly one of these
     end
     return Any, false, false, false

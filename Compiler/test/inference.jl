@@ -2171,6 +2171,29 @@ isdefined_f3(x) = isdefined(x, 3)
 @test @inferred(isdefined_f3(())) == false
 @test find_call(only(code_typed(isdefined_f3, Tuple{Tuple{Vararg{Int}}}))[1], isdefined, 3)
 
+# Union{} is a possible value of the type argument, even though it has no instances.
+let
+    for t in (Union{Core.TypeofBottom, Type{Int}}, Union{Type{Int}, Type{Union{}}})
+        @test !Compiler.instanceof_tfunc(t)[2]
+    end
+    @test Compiler.instanceof_tfunc(Union{Int, Type{Int}})[2]
+
+    check(x, b) = x isa (b ? Int : Union{})
+    assert_type(x, b) = (x::(b ? Int : Union{}); true)
+    function has_int(xs)
+        t = Union{}
+        for x in xs
+            t = typejoin(t, typeof(x))
+        end
+        return Int <: t
+    end
+    @test !check(1, false)
+    @test check(1, true)
+    @test_throws TypeError assert_type(1, false)
+    @test !has_int(Int[])
+    @test has_int([1])
+end
+
 let isa_tfunc(@nospecialize xs...) =
         Compiler.isa_tfunc(Compiler.fallback_lattice, xs...)
     @test isa_tfunc(Array, Const(AbstractArray)) === Const(true)
