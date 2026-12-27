@@ -1230,9 +1230,12 @@ smallest such type or one close to it.
 A special case where exact behavior is guaranteed: when `T <: S`,
 `typeintersect(S, T) == T == typeintersect(T, S)`.
 """
-typeintersect(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_intersection, Any, (Any, Any), a::Type, b::Type))
+typeintersect(@nospecialize(a), @nospecialize(b)) = _typeintersect(a::Type, b::Type)
+# apart from the assertions above, which can throw: `--check-bounds=no` only folds what doesn't
+_typeintersect(@nospecialize(a::Type), @nospecialize(b::Type)) = (@_total_meta; ccall(:jl_type_intersection, Any, (Any, Any), a, b))
 
-morespecific(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_morespecific, Cint, (Any, Any), a::Type, b::Type) != 0)
+morespecific(@nospecialize(a), @nospecialize(b)) = _morespecific(a::Type, b::Type)
+_morespecific(@nospecialize(a::Type), @nospecialize(b::Type)) = (@_total_meta; ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0)
 morespecific(a::Method, b::Method) = ccall(:jl_method_morespecific, Cint, (Any, Any), a, b) != 0
 
 """

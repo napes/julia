@@ -2035,3 +2035,18 @@ relocatable_ptr(m) = m.ptr
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
 end
+
+# functions with an assertion that can fail don't promise that they never throw
+let
+    @test_throws TypeError ((x::Ref{Any}) -> (typeintersect(x[], Int); "goes on"))(Ref{Any}(1.5))
+    @test_throws TypeError ((x::Ref{Any}) -> (Base.morespecific(x[], Int); "goes on"))(Ref{Any}(1.5))
+    @test_throws TypeError ((x::Ref{Any}) -> (Base._has_ancestor_typename(x[], Int.name); "goes on"))(Ref{Any}(1))
+    caught(x) = try typeintersect(x, Int); "no error" catch; "caught" end
+    @test caught(1.5) == "caught"
+end
+for f in (typeintersect, Base.morespecific)
+    effects = Base.infer_effects(f, (Type, Any))
+    @test Compiler.is_foldable(effects) && !Compiler.is_nothrow(effects)
+    # but they do for types, so that `--check-bounds=no` can fold them
+    @test Compiler.is_foldable_nothrow(Base.infer_effects(f, (Type, Type)))
+end

@@ -24,7 +24,6 @@ typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_folda
 
 function _has_ancestor_typename(@nospecialize(a), name::Core.TypeName)
     @_foldable_meta
-    @_nothrow_meta
     @_nospecializeinfer_meta
     a = a::DataType
     while true

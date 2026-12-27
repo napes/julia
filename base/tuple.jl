@@ -294,7 +294,7 @@ function eltype(t::Type{<:Tuple})
     end
 end
 function _compute_eltype(@nospecialize t)
-    @_total_meta
+    @_foldable_meta
     has_free_typevars(t) && return Any
     t´ = unwrap_unionall(t)
     # Given t = Tuple{Vararg{S}} where S<:Real, the various
