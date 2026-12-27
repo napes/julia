@@ -343,6 +343,7 @@ There are in general four kinds of binding definitions:
    2. Those provided via explicit import (e.g. `using M: x`, `import M: x`)
    3. Those declared implicitly as global (via `global x` without type specification)
    4. Those declared explicitly using definition syntax (`const`, `global x::T`, `struct`, etc.)
+      or by assignment to an unqualified global name, even inside a function that has never been called
 
 Syntactically, we divide these into three precedence levels (from weakest to strongest)
    1. Implicit imports
@@ -360,7 +361,7 @@ julia> using .M1
 julia> x # Implicit import from M1
 1
 
-julia> begin; f() = (global x; x = 1) end
+julia> global x
 
 julia> x # Implicit declaration
 ERROR: UndefVarError: `x` not defined in `Main`
