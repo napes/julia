@@ -1527,7 +1527,24 @@ ftwoparams(::TwoParams{<:Real,<:Real}) = 3
     @test !(Tuple{Vararg{U}} <: Union{Tuple{Vararg{AB}},Tuple{Vararg{BC}},Tuple{Vararg{AC}}})
     @test !(Tuple{Vararg{U}} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
     @test !(Tuple{Vararg{Integer}} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
-    @test_broken !(Tuple{U,U,U} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test !(Tuple{U,U,U} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test !(Tuple{U,U,U} <: (Tuple{Union{S,T},Union{S,T},Union{S,T}} where {S<:U,T<:U}))
+    @test Tuple{U,U} <: (Tuple{Union{S,T},Union{S,T}} where {S<:U,T<:U})
+    @test !(Tuple{Integer,Integer,Integer} <: (Tuple{Union{S,T},Union{S,T},Union{S,T}} where {S,T}))
+    # each variable with a lower bound can take one element of another type
+    let y = Tuple{Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}, z = Tuple{Union{S,T},Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}
+        @test Tuple{C,C} <: y
+        @test !(Tuple{C,C,C} <: y)
+        @test !(Tuple{Vararg{C}} <: y)
+        @test Tuple{Vararg{A}} <: y
+        @test Tuple{Vararg{Union{A,B}}} <: y
+        @test Tuple{C,C} <: z
+        # ... which doesn't matter for a variable outside of a type parameter
+        @test (Ref{Ref{Tuple{Union{Real,S},Vararg{Union{C,Tuple{Vararg{S}}}}}}} where S>:B) <:
+            Ref{Ref{Tuple{Union{Real,S},Vararg{Union{Tuple{Vararg{S}},T}}}}} where {S>:B,T<:C}
+        @test !(Tuple{C,C,C} <: z)
+        @test z <: Tuple{Union{Nothing,S,T},Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}
+    end
     # with k variables it can take 2^k different elements, any fewer of which fit
     let P = Any[Pair{Ref{a},Ref{b}} for a in (A,B) for b in (A,B)]
         y = Tuple{Vararg{Union{Pair{Ref{S},R} where R, Pair{R,Ref{T}} where R}}} where {S,T}

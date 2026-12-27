@@ -2974,16 +2974,6 @@ static int subtype_element(jl_value_t *xi, jl_value_t *yi, size_t i, jl_stenv_t 
     return sub;
 }
 
-// Whether to compare the `x_reps`th of a run of identical elements to an identical type on the
-// right. Two are enough for the diagonal rule. If they are split, it can take one element to miss
-// each member of a union on the right, so up to four are tried, as long as that is cheap.
-static int compare_repeated(size_t x_reps, jl_stenv_t *e) JL_NOTSAFEPOINT
-{
-    return x_reps <= 2 ||
-        (x_reps <= 4 && e->Lunions.split && e->Lcount >= 0 && e->Lcount <= MAX_LEFT_DECISIONS / 4 &&
-         x_reps <= jl_count_union_components(jl_unwrap_unionall(e->Lunions.right)));
-}
-
 // The number of ways to match `y` by choosing members of its unions, or if not `open`, of those
 // that use no free type variable. Stops at MAX_LEFT_DECISIONS.
 static size_t count_ways(jl_value_t *y, int open) JL_NOTSAFEPOINT
@@ -3001,6 +2991,52 @@ static size_t count_ways(jl_value_t *y, int open) JL_NOTSAFEPOINT
         for (size_t i = 0; i < jl_nparams(y) && n < MAX_LEFT_DECISIONS; i++)
             n *= count_ways(jl_tparam(y, i), open);
     return n < MAX_LEFT_DECISIONS ? n : MAX_LEFT_DECISIONS;
+}
+
+// The ways to match `y` with a type variable
+static size_t count_var_ways(jl_value_t *y) JL_NOTSAFEPOINT
+{
+    size_t k = count_ways(y, 1);
+    return k < MAX_LEFT_DECISIONS ? k - count_ways(y, 0) : k;
+}
+
+// The number of variables in `y` that exist and have a lower bound. Such a variable can be a union of
+// the bound and one more type, which the diagonal rule allows if the variable is used once.
+static size_t count_lower_bounds(jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    size_t d = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev)
+        d += v->existential && v->var->lb != jl_bottom_type && jl_has_typevar(y, v->var);
+    return d;
+}
+
+// Whether the diagonal rule can apply to a variable that exists and is used in `y`
+static int has_diagonal_var(jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev)
+        if (v->existential && v->depth0 == e->invdepth && jl_has_typevar(y, v->var))
+            return 1;
+    return 0;
+}
+
+// Whether to compare the `x_reps`th of a run of elements `x` to the same type `y` on the right. Two are
+// enough for the diagonal rule if there is one way to match them. A concrete `x` can be matched once by
+// each variable with a lower bound, and any number of times if it is matched twice by one of the others.
+// Another `x` can be matched once in each way, and `k` variables can take `2^k` different elements to miss
+// all the ways. If `x` is split, it can also take one element to miss each
+// member of a union on the right. More than two are only tried as long as that is cheap.
+static int compare_repeated(size_t x_reps, jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (x_reps <= 2)
+        return 1;
+    if (e->Lcount < 0 || e->Lcount > MAX_LEFT_DECISIONS / 4)
+        return 0;
+    int open = !jl_has_free_typevars(x) && has_diagonal_var(y, e);
+    if (jl_is_concrete_type(x))
+        return open && x_reps <= 1 + count_lower_bounds(y, e);
+    return x_reps <= 4 &&
+        ((open && count_var_ways(y) > 1) ||
+         (e->Lunions.split && x_reps <= jl_count_union_components(jl_unwrap_unionall(e->Lunions.right))));
 }
 
 // Choose a member of each union in `x`, also of those that are elements of a tuple
@@ -3078,16 +3114,11 @@ static int has_every_member(jl_value_t *vtx, jl_value_t *y, jl_stenv_t *e) JL_NO
 // every member of `x`, so compare them all in one search, with no choice between them. If there
 // are `k` ways to match `y` with a variable, then of `k + 1` elements two are matched in the same
 // way, and then so can any number be. A concrete member has only one type, so once is enough,
-// unless a variable has a lower bound: `Float64` alone doesn't show that `A` isn't concrete in
-// `Tuple{Vararg{Union{Int,A}}} where A>:Int`.
+// unless variables have a lower bound: `Float64` alone doesn't show that `A` isn't concrete in
+// `Tuple{Vararg{Union{Int,A}}} where A>:Int`. Each of them can match it once, so it takes one more.
 static int subtype_every_member(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
-    size_t k = count_ways(y, 1);
-    if (k < MAX_LEFT_DECISIONS)
-        k -= count_ways(y, 0);
-    int has_lower_bound = 0;
-    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev)
-        has_lower_bound |= v->existential && v->var->lb != jl_bottom_type;
+    size_t k = count_var_ways(y), d = count_lower_bounds(y, e);
     int sub;
     jl_value_t *xi = NULL;
     JL_GC_PUSH1(&xi);
@@ -3102,7 +3133,7 @@ static int subtype_every_member(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_
         start_left_pass(e);
         xi = k > 1 ? pick_member(x, e) : jl_is_uniontype(x) ? pick_union_element(x, e, 0) : x;
         uintptr_t pos = e->Lunions.pos;
-        size_t copies = jl_is_concrete_type(xi) ? 1 + has_lower_bound : k > 1 ? k + 1 : 2;
+        size_t copies = jl_is_concrete_type(xi) ? 1 + d : k > 1 ? k + 1 : 2;
         do {
             int16_t more = e->Runions.more;
             re_save_env(e, &se, 1);
@@ -3180,7 +3211,7 @@ static int subtype_tuple_varargs(
                                             !subtype_closed(xp0, yp0, e))
                 return 0;
         }
-        else if (!compare_repeated(x_reps, e)) {
+        else if (!compare_repeated(x_reps, xp0, yp0, e)) {
             // an identical type on the left doesn't need to be compared to the same
             // element type on the right again.
         }
@@ -3221,7 +3252,7 @@ static int subtype_tuple_varargs(
             do {
                 sub = subtype_element(xp0, yp0, n++, e, param);
                 param = PARAM_COVARIANT;
-            } while (sub && compare_repeated(++x_reps, e));
+            } while (sub && compare_repeated(++x_reps, xp0, yp0, e));
             if (optional)
                 leave_alternative(e, saved);
             if (!sub)
@@ -3388,7 +3419,7 @@ static int subtype_tuple_tail(jl_datatype_t *xd, jl_datatype_t *yd, int8_t R, jl
         int y_same = vy > 1 || (lasty && obviously_egal(yi, lasty));
         // keep track of number of consecutive identical subtyping
         x_reps = y_same && x_same ? x_reps + 1 : 1;
-        if (!compare_repeated(x_reps, e)) {
+        if (!compare_repeated(x_reps, xi, yi, e)) {
             // an identical type on the left doesn't need to be compared to the same
             // element type on the right again.
         }
