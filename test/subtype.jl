@@ -4529,3 +4529,17 @@ end
     g(x) = f(x[1]::Tuple{Vararg{Int}}, x[2]::Val{Any})
     @test g(Any[(1, 2), Val(Any)]) == "other"
 end
+
+# two tails can be empty, also if what their elements have in common leaves nothing of the whole
+@testset "intersection of tails that contradict the rest" begin
+    @testintersect(Tuple{Type{A},Vararg{Type{A}}} where A, Tuple{Type{A},Vararg{A}} where A, Tuple{Type{A}} where A)
+    @testintersect(Tuple{Vararg{Type{Int}}}, Tuple{B,Vararg{Type{A}}} where {A,B<:A}, Tuple{Type{Int}})
+    # but not a tail with a count that is used elsewhere
+    @testintersect(Tuple{Int,Vararg{Any,T}} where T, Tuple{T,Vararg{Any,T}} where T, Union{})
+    # the method doesn't depend on the order of the definitions
+    f(::Type{A}, ::Type{A}...) where A = "types"
+    f(::Type{A}, ::A...) where A = "values"
+    g(::Type{A}, ::A...) where A = "values"
+    g(::Type{A}, ::Type{A}...) where A = "types"
+    @test f(Int) == g(Int) == "types"
+end

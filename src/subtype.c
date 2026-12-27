@@ -283,6 +283,9 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // tells whether a contribution binds a canonical
                               // spelling in each instance that makes it
     int intersection;         // true iff subtype is being called from intersection
+    int tail_matched;         // whether two tails without a count, outside of invariant constructors, were found
+                              // to have an element in common
+    int empty_tails;          // take such tails as empty (see `intersect_root`)
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
     int counted_tail;         // true while intersecting the elements of a tail with a length `N`
     int ignore_lb_required;   // true while checking a variable's declared bound
@@ -5050,6 +5053,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->ident_spell = BOUND_EGAL;
     e->value_descent = 0;
     e->intersection = 0;
+    e->tail_matched = 0;
+    e->empty_tails = 0;
     e->triangular = 0;
     e->counted_tail = 0;
     e->ignore_lb_required = 0;
@@ -7226,15 +7231,21 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
             jl_savedenv_t se;
             save_env(e, &se, 1);
             e->vararg_elements++;
-            ii = intersect_varargs((jl_vararg_t*)xi,
-                                   (jl_vararg_t*)yi,
-                                   lly - llx, // xi's offset: {A^n...,Vararg{T,N}} ∩ {Vararg{S,M}}
-                                            // {(A∩S)^n...,Vararg{T∩S,N}} plus N = M-n
-                                   e,
-                                   param);
+            int may_be_empty = e->invdepth == 0 && vvx == JL_VARARG_UNBOUND && vvy == JL_VARARG_UNBOUND;
+            if (e->empty_tails && may_be_empty)
+                ii = jl_bottom_type;
+            else
+                ii = intersect_varargs((jl_vararg_t*)xi,
+                                       (jl_vararg_t*)yi,
+                                       lly - llx, // xi's offset: {A^n...,Vararg{T,N}} ∩ {Vararg{S,M}}
+                                                // {(A∩S)^n...,Vararg{T∩S,N}} plus N = M-n
+                                       e,
+                                       param);
             e->vararg_elements--;
             if (ii == jl_bottom_type)
                 restore_env(e, &se, 1);
+            else if (may_be_empty)
+                e->tail_matched = 1;
             free_env(&se);
         }
         else {
@@ -8067,6 +8078,21 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
 
 // type intersection entry points
 
+// The element that two tails have in common can restrict a variable so much that nothing is left of
+// the whole, though the tails can also be empty: `Tuple{Type{A},Vararg{Type{A}}} where A` and
+// `Tuple{Type{A},Vararg{A}} where A` have `Tuple{Type{Int}}` in common. Then ask again without them.
+static jl_value_t *intersect_root(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only) JL_CANSAFEPOINT
+{
+    jl_value_t *ans = intersect_all(x, y, e, emptiness_only);
+    if (ans == jl_bottom_type && e->tail_matched) {
+        e->empty_tails = 1;
+        for (int i = 0; e->envout != NULL && i < e->envsz; i++)
+            e->envout[i] = NULL;
+        ans = intersect_all(x, y, e, emptiness_only);
+    }
+    return ans;
+}
+
 static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_only) JL_CANSAFEPOINT
 {
     jl_stenv_t e;
@@ -8087,7 +8113,7 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
     e.closed_inputs = -1;
     e.inputs[0] = x;
     e.inputs[1] = y;
-    jl_value_t *ans = intersect_all(x, y, &e, emptiness_only);
+    jl_value_t *ans = intersect_root(x, y, &e, emptiness_only);
     free_stenv(&e);
     return ans;
 }
@@ -8280,7 +8306,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         if (szb)
             memset(env, 0, szb*sizeof(void*));
         e.envsz = szb;
-        *ans = intersect_all(a, b, &e, 0);
+        *ans = intersect_root(a, b, &e, 0);
         free_stenv(&e);
         if (*ans == jl_bottom_type) goto bot;
         // TODO: code dealing with method signatures is not able to handle unions, so if
