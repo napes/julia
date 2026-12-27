@@ -4678,10 +4678,15 @@ end
 end
 
 let d = Dict(:a=>1)
-    # quoted symbols should not be recognized as argument uses
+    # The quoted key is independent of the argument named a.
+    lookup(a=d[:a], b=d[:a]) = (a,b)
+    @test lookup(:another) == (:another, 1)
+
+    # Even independent defaults dispatch through the one-argument method.
     foo(a=d[:a], b=d[:a]) = 1
     foo(a::Int) = 2
-    @test foo() == 1
+    @test foo() == foo(1) == 2
+    @test foo(1.0) == foo(1,1) == 1
 end
 
 # Test new macroexpand functionality - define test module at top level
