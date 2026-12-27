@@ -4133,6 +4133,13 @@ end
     @test !(Type{Int} <: UnionAll)
     @test Type{Int} <: Union{DataType,UnionAll}
     @test !(Type{Int} <: Union{DataType,Union})
+    # Closed arms beyond the first 32 can complete a kind cover.
+    let pad = ntuple(i -> Val{i}, 31)
+        @test Type{Int} <: Union{pad...,DataType,UnionAll}
+        @test !(Type{Int} <: Union{pad...,DataType})
+        @test Tuple{Type{Int},Ref{String}} <: (Tuple{Union{pad...,DataType,UnionAll,T},Ref{T}} where T)
+    end
+
     # a `Type{T'}` union component covers all of `Type{T}` (when `T' == T`) or
     # nothing, and mixes with kind components
     @test Type{Int} <: Union{String,Type{Int}}

@@ -3827,17 +3827,16 @@ static int typeeq_mask_meets(int mask, jl_value_t *y) JL_NOTSAFEPOINT
     return 0;
 }
 
-// collect the components of the union `y` that have no free typevars;
-// components beyond `cap` are dropped (making the caller's check conservative)
-static void typeeq_collect_closed_components(jl_value_t *y, jl_value_t **out, size_t *n, size_t cap) JL_NOTSAFEPOINT
+// A concrete kind cannot split across union arms. Each kind can use a
+// different closed arm, even if the union also has free variables.
+static int typeeq_kind_covered(jl_datatype_t *kind, jl_value_t *y) JL_CANSAFEPOINT
 {
-    if (jl_is_uniontype(y)) {
-        typeeq_collect_closed_components(((jl_uniontype_t*)y)->a, out, n, cap);
-        typeeq_collect_closed_components(((jl_uniontype_t*)y)->b, out, n, cap);
-        return;
-    }
-    if (*n < cap && !jl_has_free_typevars(y))
-        out[(*n)++] = y;
+    if (jl_is_uniontype(y))
+        return typeeq_kind_covered(kind, ((jl_uniontype_t*)y)->a) ||
+               typeeq_kind_covered(kind, ((jl_uniontype_t*)y)->b);
+    if (jl_is_datatype(y))
+        return typeeq_kind_le(kind, y);
+    return !jl_has_free_typevars(y) && jl_subtype((jl_value_t*)kind, y);
 }
 
 // `Type{tp0} <: y` for a union `y`: check the kind cover against the union of
@@ -3850,25 +3849,12 @@ static void typeeq_collect_closed_components(jl_value_t *y, jl_value_t **out, si
 static int typeeq_subtype_kind_cover(jl_value_t *tp0, jl_value_t *y) JL_CANSAFEPOINT
 {
     int mask = typeeq_kind_mask(tp0);
-    jl_value_t *kinds[6];
-    size_t n = 0;
-    int i;
-    for (i = 0; i < 6; i++) {
-        if (mask & typeeq_kind_bits[i])
-            kinds[n++] = (jl_value_t*)typeeq_kind_datatype(typeeq_kind_bits[i]);
+    for (int i = 0; i < 6; i++) {
+        if ((mask & typeeq_kind_bits[i]) &&
+            !typeeq_kind_covered(typeeq_kind_datatype(typeeq_kind_bits[i]), y))
+            return 0;
     }
-    jl_value_t *closed[32];
-    size_t nc = 0;
-    typeeq_collect_closed_components(y, closed, &nc, sizeof(closed) / sizeof(closed[0]));
-    if (nc == 0)
-        return 0;
-    jl_value_t *cover = NULL, *target = NULL;
-    JL_GC_PUSH2(&cover, &target);
-    cover = jl_type_union(kinds, n);
-    target = jl_type_union(closed, nc);
-    int ans = jl_subtype(cover, target);
-    JL_GC_POP();
-    return ans;
+    return 1;
 }
 
 // quick scan: does the union `y` contain a kind (or `AnyType`) component, so
@@ -3942,6 +3928,19 @@ static int typeeq_rows_cover(const uint8_t *left, uint8_t (*rows)[MAX_KIND_COVER
         rest[i] = left[i] & rows[0][i];
     }
     return 1;
+}
+
+// collect the components of the union `y` that have no free typevars;
+// components beyond `cap` are dropped (making the caller's check conservative)
+static void typeeq_collect_closed_components(jl_value_t *y, jl_value_t **out, size_t *n, size_t cap) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(y)) {
+        typeeq_collect_closed_components(((jl_uniontype_t*)y)->a, out, n, cap);
+        typeeq_collect_closed_components(((jl_uniontype_t*)y)->b, out, n, cap);
+        return;
+    }
+    if (*n < cap && !jl_has_free_typevars(y))
+        out[(*n)++] = y;
 }
 
 // Does some tuple in `y` have a kind where `x` has a `Type{T}`? If not, each tuple takes all or
