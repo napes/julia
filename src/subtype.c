@@ -9146,6 +9146,10 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
         return 0;
     }
 
+    // Two spellings of Type{Union{}} tie, even inside a pair of bounds.
+    if (is_typeofbottom_typealias(a) && jl_is_typeofbottom_param(b))
+        return 0;
+
     if (jl_is_some_Type(a) && !invariant) {
         if (b == (jl_value_t*)jl_typeofbottom_type)
             return 0;
