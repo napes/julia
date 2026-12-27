@@ -2234,12 +2234,23 @@ let isa_tfunc(@nospecialize xs...) =
     @test isa_tfunc(Union{Int64, Float64}, Type{AbstractArray}) === Const(false)
 end
 
+let
+    disjoint(b) = (b ? Int : Union{}) <: String
+    @test disjoint(false)
+    @test !disjoint(true)
+end
+
 let subtype_tfunc(@nospecialize xs...) =
         Compiler.subtype_tfunc(Compiler.fallback_lattice, xs...)
     @test subtype_tfunc(Type{<:Array}, Const(AbstractArray)) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray}) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray{Int}}) == Bool
-    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Const(false)
+    # Both Union{} and Array{Real} satisfy the left bound. Only Union{} is a subtype.
+    @test Union{} isa Type{<:Array{Real}}
+    @test Union{} <: AbstractArray{Int}
+    @test !(Array{Real} <: AbstractArray{Int})
+    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Bool
+    @test subtype_tfunc(Union{Core.TypeofBottom, Type{Int}}, Type{String}) === Bool
     @test subtype_tfunc(Type{<:Array{Real, 2}}, Const(AbstractArray{Real, 2})) === Const(true)
     @test subtype_tfunc(Type{Array{Real, 2}}, Const(AbstractArray{Int, 2})) === Const(false)
     @test subtype_tfunc(DataType, Int) === Bool

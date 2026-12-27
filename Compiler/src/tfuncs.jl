@@ -1004,8 +1004,8 @@ add_tfunc(isa, 2, 2, isa_tfunc, 1)
     return typ ⊑ Type
 end
 
-@nospecs function subtype_tfunc(𝕃::AbstractLattice, a, b)
-    a, isexact_a = instanceof_tfunc(a, false)
+@nospecs function subtype_tfunc(𝕃::AbstractLattice, a0, b)
+    a, isexact_a = instanceof_tfunc(a0, false)
     b, isexact_b = instanceof_tfunc(b, false)
     if !has_free_typevars(a) && !has_free_typevars(b)
         if a <: b
@@ -1013,7 +1013,8 @@ end
                 return Const(true)
             end
         else
-            if isexact_a || (b !== Bottom && !hasintersect(a, b))
+            # Even disjoint bounds allow Union{} on the left, a subtype of every type.
+            if isexact_a || (b !== Bottom && !hasintersect(a, b) && !isa(Bottom, widenconst(a0)))
                 return Const(false)
             end
         end
