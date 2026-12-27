@@ -569,11 +569,9 @@ end
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/x slot₃/y(single_assign)]
-    1   1
-    2   (= slot₃/y %₁)
-    3   (call slot₁/#self# slot₂/x slot₃/y 2)
-    4   (return %₃)
+    slots: [slot₁/#self#(called) slot₂/x]
+    1   (call slot₁/#self# slot₂/x 1)
+    2   (return %₁)
 11  latestworld
 12  TestMod.f
 13  (call core.TypeEqOf %₁₂)
@@ -623,11 +621,9 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/x(single_assign)]
-    1   1
-    2   (= slot₂/x %₁)
-    3   (call slot₁/#self# slot₂/x slot₂/x)
-    4   (return %₃)
+    slots: [slot₁/#self#(called)]
+    1   (call slot₁/#self# 1)
+    2   (return %₁)
 10  latestworld
 11  TestMod.f
 12  (call core.TypeEqOf %₁₁)
@@ -673,11 +669,9 @@ end
 9   (call core.svec %₆ %₇ %₈)
 10  (call core.define_method TestMod TestMod.f %₉
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/#arg# slot₃/y(single_assign)]
-    1   1
-    2   (= slot₃/y %₁)
-    3   (call slot₁/#self# slot₂/#arg# slot₃/y 2)
-    4   (return %₃)
+    slots: [slot₁/#self#(called) slot₂/#arg#]
+    1   (call slot₁/#self# slot₂/#arg# 1)
+    2   (return %₁)
 11  latestworld
 12  TestMod.f
 13  (call core.TypeEqOf %₁₂)
@@ -764,11 +758,9 @@ end
 11  (call core.svec %₈ %₉ %₁₀)
 12  (call core.define_method TestMod TestMod.f %₁₁
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/x slot₃/y(single_assign)]
-    1   1
-    2   (= slot₃/y %₁)
-    3   (call slot₁/#self# slot₂/x slot₃/y 2)
-    4   (return %₃)
+    slots: [slot₁/#self#(called) slot₂/x]
+    1   (call slot₁/#self# slot₂/x 1)
+    2   (return %₁)
 13  latestworld
 14  TestMod.f
 15  (call core.TypeEqOf %₁₄)
@@ -820,11 +812,10 @@ end
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  (call core.define_method TestMod TestMod.f %₁₃
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/x slot₃/y(single_assign)]
+    slots: [slot₁/#self#(called) slot₂/x]
     1   (call top.vect 1)
-    2   (= slot₃/y %₁)
-    3   (call slot₁/#self# slot₂/x slot₃/y 2)
-    4   (return %₃)
+    2   (call slot₁/#self# slot₂/x %₁)
+    3   (return %₂)
 15  latestworld
 16  TestMod.f
 17  (call core.TypeEqOf %₁₆)
@@ -1545,11 +1536,9 @@ end
 24  (call core.svec %₂₁ %₂₂ %₂₃)
 25  (call core.define_method TestMod TestMod.f_kw_simple %₂₄
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/a(single_assign)]
-    1   1
-    2   (= slot₂/a %₁)
-    3   (call slot₁/#self# slot₂/a 1.0)
-    4   (return %₃)
+    slots: [slot₁/#self#(called)]
+    1   (call slot₁/#self# 1)
+    2   (return %₁)
 26  latestworld
 27  TestMod.f_kw_simple
 28  (call core.TypeEqOf %₂₇)
@@ -1574,10 +1563,14 @@ end
 43  (call core.svec %₄₀ %₄₁ %₄₂)
 44  (call core.define_method TestMod TestMod.f_kw_simple %₄₃
     --- code_info
-    slots: [slot₁/#self# slot₂/a slot₃/b]
-    1   TestMod.#f_kw_simple#kw_body#1
-    2   (call %₁ 'a' true slot₁/#self# slot₂/a slot₃/b)
-    3   (return %₂)
+    slots: [slot₁/#self# slot₂/a slot₃/b slot₄/x(single_assign) slot₅/y(single_assign)]
+    1   'a'
+    2   (= slot₄/x %₁)
+    3   true
+    4   (= slot₅/y %₃)
+    5   TestMod.#f_kw_simple#kw_body#1
+    6   (call %₅ slot₄/x slot₅/y slot₁/#self# slot₂/a slot₃/b)
+    7   (return %₆)
 45  latestworld
 46  (call core.typeof core.kwcall)
 47  TestMod.f_kw_simple
@@ -1588,11 +1581,9 @@ end
 52  (call core.svec %₄₉ %₅₀ %₅₁)
 53  (call core.define_method TestMod TestMod.f_kw_simple %₅₂
     --- code_info
-    slots: [slot₁/#kwcall_self#(called) slot₂/kws slot₃/#self# slot₄/a(single_assign)]
-    1   1
-    2   (= slot₄/a %₁)
-    3   (call slot₁/#kwcall_self# slot₂/kws slot₃/#self# slot₄/a 1.0)
-    4   (return %₃)
+    slots: [slot₁/#kwcall_self#(called) slot₂/kws slot₃/#self#]
+    1   (call slot₁/#kwcall_self# slot₂/kws slot₃/#self# 1)
+    2   (return %₁)
 54  latestworld
 55  (call core.typeof core.kwcall)
 56  TestMod.f_kw_simple
@@ -1619,38 +1610,38 @@ end
 73  (call core.svec %₇₀ %₇₁ %₇₂)
 74  (call core.define_method TestMod TestMod.f_kw_simple %₇₃
     --- code_info
-    slots: [slot₁/#kwcall_self#(!read) slot₂/kws slot₃/#self# slot₄/a slot₅/b slot₆/x(!read) slot₇/y(!read) slot₈/#kwtmp#]
-    1   (newvar slot₆/x)
-    2   (newvar slot₇/y)
-    3   (newvar slot₈/#kwtmp#)
-    4   (call core.isdefined slot₂/kws :x)
-    5   (gotoifnot %₄ label₁₆)
-    6   (call core.getfield slot₂/kws :x)
-    7   TestMod.Char
-    8   (call core.isa %₆ %₇)
-    9   (gotoifnot %₈ label₁₁)
-    10  (goto label₁₄)
-    11  TestMod.Char
-    12  (new core.TypeError :keyword argument :x %₁₁ %₆)
-    13  (call core.throw %₁₂)
-    14  (= slot₈/#kwtmp# %₆)
-    15  (goto label₁₇)
-    16  (= slot₈/#kwtmp# 'a')
-    17  slot₈/#kwtmp#
-    18  (call core.isdefined slot₂/kws :y)
-    19  (gotoifnot %₁₈ label₃₀)
-    20  (call core.getfield slot₂/kws :y)
-    21  TestMod.Bool
-    22  (call core.isa %₂₀ %₂₁)
-    23  (gotoifnot %₂₂ label₂₅)
-    24  (goto label₂₈)
-    25  TestMod.Bool
-    26  (new core.TypeError :keyword argument :y %₂₅ %₂₀)
-    27  (call core.throw %₂₆)
-    28  (= slot₈/#kwtmp# %₂₀)
-    29  (goto label₃₁)
-    30  (= slot₈/#kwtmp# true)
-    31  slot₈/#kwtmp#
+    slots: [slot₁/#kwcall_self#(!read) slot₂/kws slot₃/#self# slot₄/a slot₅/b slot₆/#kwtmp# slot₇/x(single_assign) slot₈/y(single_assign)]
+    1   (newvar slot₆/#kwtmp#)
+    2   (call core.isdefined slot₂/kws :x)
+    3   (gotoifnot %₂ label₁₄)
+    4   (call core.getfield slot₂/kws :x)
+    5   TestMod.Char
+    6   (call core.isa %₄ %₅)
+    7   (gotoifnot %₆ label₉)
+    8   (goto label₁₂)
+    9   TestMod.Char
+    10  (new core.TypeError :keyword argument :x %₉ %₄)
+    11  (call core.throw %₁₀)
+    12  (= slot₆/#kwtmp# %₄)
+    13  (goto label₁₅)
+    14  (= slot₆/#kwtmp# 'a')
+    15  slot₆/#kwtmp#
+    16  (= slot₇/x %₁₅)
+    17  (call core.isdefined slot₂/kws :y)
+    18  (gotoifnot %₁₇ label₂₉)
+    19  (call core.getfield slot₂/kws :y)
+    20  TestMod.Bool
+    21  (call core.isa %₁₉ %₂₀)
+    22  (gotoifnot %₂₁ label₂₄)
+    23  (goto label₂₇)
+    24  TestMod.Bool
+    25  (new core.TypeError :keyword argument :y %₂₄ %₁₉)
+    26  (call core.throw %₂₅)
+    27  (= slot₆/#kwtmp# %₁₉)
+    28  (goto label₃₀)
+    29  (= slot₆/#kwtmp# true)
+    30  slot₆/#kwtmp#
+    31  (= slot₈/y %₃₀)
     32  (call top.keys slot₂/kws)
     33  (call core.tuple :x :y)
     34  (call top.diff_names %₃₂ %₃₃)
@@ -1659,7 +1650,7 @@ end
     37  (goto label₃₉)
     38  (call top.kwerr slot₂/kws slot₃/#self# slot₄/a slot₅/b)
     39  TestMod.#f_kw_simple#kw_body#1
-    40  (call %₃₉ %₁₇ %₃₁ slot₃/#self# slot₄/a slot₅/b)
+    40  (call %₃₉ slot₇/x slot₈/y slot₃/#self# slot₄/a slot₅/b)
     41  (return %₄₀)
 75  latestworld
 76  TestMod.f_kw_simple
@@ -1828,13 +1819,14 @@ end
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp %₂₁
     --- code_info
-    slots: [slot₁/#self#]
-    1   TestMod.#f_kw_slurp#kw_body#3
-    2   TestMod.x_default
-    3   (call core.NamedTuple)
-    4   (call top.pairs %₃)
-    5   (call %₁ %₂ %₄ slot₁/#self#)
-    6   (return %₅)
+    slots: [slot₁/#self# slot₂/x(single_assign)]
+    1   TestMod.x_default
+    2   (= slot₂/x %₁)
+    3   TestMod.#f_kw_slurp#kw_body#3
+    4   (call core.NamedTuple)
+    5   (call top.pairs %₄)
+    6   (call %₃ slot₂/x %₅ slot₁/#self#)
+    7   (return %₆)
 23  latestworld
 24  (call core.typeof core.kwcall)
 25  TestMod.f_kw_slurp
@@ -1845,22 +1837,22 @@ end
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/x(!read) slot₅/#kwtmp# slot₆/non_x_kws...(single_assign)]
-    1   (newvar slot₄/x)
-    2   (newvar slot₅/#kwtmp#)
-    3   (call core.isdefined slot₂/kws :x)
-    4   (gotoifnot %₃ label₇)
-    5   (= slot₅/#kwtmp# (call core.getfield slot₂/kws :x))
-    6   (goto label₉)
-    7   TestMod.x_default
-    8   (= slot₅/#kwtmp# %₇)
-    9   slot₅/#kwtmp#
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/#kwtmp# slot₅/x(single_assign) slot₆/non_x_kws...(single_assign)]
+    1   (newvar slot₄/#kwtmp#)
+    2   (call core.isdefined slot₂/kws :x)
+    3   (gotoifnot %₂ label₆)
+    4   (= slot₄/#kwtmp# (call core.getfield slot₂/kws :x))
+    5   (goto label₈)
+    6   TestMod.x_default
+    7   (= slot₄/#kwtmp# %₆)
+    8   slot₄/#kwtmp#
+    9   (= slot₅/x %₈)
     10  (call core.tuple :x)
     11  (call core.apply_type core.NamedTuple %₁₀)
     12  (call top.structdiff slot₂/kws %₁₁)
     13  (= slot₆/non_x_kws... (call top.pairs %₁₂))
     14  TestMod.#f_kw_slurp#kw_body#3
-    15  (call %₁₄ %₉ slot₆/non_x_kws... slot₃/#self#)
+    15  (call %₁₄ slot₅/x slot₆/non_x_kws... slot₃/#self#)
     16  (return %₁₅)
 32  latestworld
 33  TestMod.f_kw_slurp
@@ -1993,12 +1985,14 @@ end
 23  (call core.svec %₂₀ %₂₁ %₂₂)
 24  (call core.define_method TestMod TestMod.f_kw_sparams %₂₃
     --- code_info
-    slots: [slot₁/#self# slot₂/x]
-    1   TestMod.#f_kw_sparams#kw_body#5
-    2   TestMod.a_def
+    slots: [slot₁/#self# slot₂/x slot₃/a(single_assign) slot₄/b(single_assign)]
+    1   TestMod.a_def
+    2   (= slot₃/a %₁)
     3   TestMod.b_def
-    4   (call %₁ %₂ %₃ slot₁/#self# slot₂/x)
-    5   (return %₄)
+    4   (= slot₄/b %₃)
+    5   TestMod.#f_kw_sparams#kw_body#5
+    6   (call %₅ slot₃/a slot₄/b slot₁/#self# slot₂/x)
+    7   (return %₆)
 25  latestworld
 26  (call core.TypeVar :X)
 27  (call core.typeof core.kwcall)
@@ -2010,32 +2004,32 @@ end
 33  (call core.svec %₃₀ %₃₁ %₃₂)
 34  (call core.define_method TestMod TestMod.f_kw_sparams %₃₃
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/x slot₅/a(!read) slot₆/b(!read) slot₇/#kwtmp#]
-    1   (newvar slot₅/a)
-    2   (newvar slot₆/b)
-    3   (newvar slot₇/#kwtmp#)
-    4   (call core.isdefined slot₂/kws :a)
-    5   (gotoifnot %₄ label₈)
-    6   (= slot₇/#kwtmp# (call core.getfield slot₂/kws :a))
-    7   (goto label₁₀)
-    8   TestMod.a_def
-    9   (= slot₇/#kwtmp# %₈)
-    10  slot₇/#kwtmp#
-    11  (call core.isdefined slot₂/kws :b)
-    12  (gotoifnot %₁₁ label₂₃)
-    13  (call core.getfield slot₂/kws :b)
-    14  static_parameter₁
-    15  (call core.isa %₁₃ %₁₄)
-    16  (gotoifnot %₁₅ label₁₈)
-    17  (goto label₂₁)
-    18  static_parameter₁
-    19  (new core.TypeError :keyword argument :b %₁₈ %₁₃)
-    20  (call core.throw %₁₉)
-    21  (= slot₇/#kwtmp# %₁₃)
-    22  (goto label₂₅)
-    23  TestMod.b_def
-    24  (= slot₇/#kwtmp# %₂₃)
-    25  slot₇/#kwtmp#
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/x slot₅/#kwtmp# slot₆/a(single_assign) slot₇/b(single_assign)]
+    1   (newvar slot₅/#kwtmp#)
+    2   (call core.isdefined slot₂/kws :a)
+    3   (gotoifnot %₂ label₆)
+    4   (= slot₅/#kwtmp# (call core.getfield slot₂/kws :a))
+    5   (goto label₈)
+    6   TestMod.a_def
+    7   (= slot₅/#kwtmp# %₆)
+    8   slot₅/#kwtmp#
+    9   (= slot₆/a %₈)
+    10  (call core.isdefined slot₂/kws :b)
+    11  (gotoifnot %₁₀ label₂₂)
+    12  (call core.getfield slot₂/kws :b)
+    13  static_parameter₁
+    14  (call core.isa %₁₂ %₁₃)
+    15  (gotoifnot %₁₄ label₁₇)
+    16  (goto label₂₀)
+    17  static_parameter₁
+    18  (new core.TypeError :keyword argument :b %₁₇ %₁₂)
+    19  (call core.throw %₁₈)
+    20  (= slot₅/#kwtmp# %₁₂)
+    21  (goto label₂₄)
+    22  TestMod.b_def
+    23  (= slot₅/#kwtmp# %₂₂)
+    24  slot₅/#kwtmp#
+    25  (= slot₇/b %₂₄)
     26  (call top.keys slot₂/kws)
     27  (call core.tuple :a :b)
     28  (call top.diff_names %₂₆ %₂₇)
@@ -2044,7 +2038,7 @@ end
     31  (goto label₃₃)
     32  (call top.kwerr slot₂/kws slot₃/#self# slot₄/x)
     33  TestMod.#f_kw_sparams#kw_body#5
-    34  (call %₃₃ %₁₀ %₂₅ slot₃/#self# slot₄/x)
+    34  (call %₃₃ slot₆/a slot₇/b slot₃/#self# slot₄/x)
     35  (return %₃₄)
 35  latestworld
 36  TestMod.f_kw_sparams
@@ -2084,15 +2078,18 @@ end
 21  (call core.svec %₁₈ %₁₉ %₂₀)
 22  (call core.define_method TestMod TestMod.f_kw_slurp %₂₁
     --- code_info
-    slots: [slot₁/#self# slot₂/a]
+    slots: [slot₁/#self# slot₂/a slot₃/kw1(single_assign) slot₄/kw2(single_assign)]
     1   (meta :nospecialize)
-    2   TestMod.#f_kw_slurp#kw_body#6
-    3   (call core.UndefKeywordError :kw1)
-    4   (call core.throw %₃)
-    5   (call core.NamedTuple)
-    6   (call top.pairs %₅)
-    7   (call %₂ %₄ 2 %₆ slot₁/#self# slot₂/a)
-    8   (return %₇)
+    2   (call core.UndefKeywordError :kw1)
+    3   (call core.throw %₂)
+    4   (= slot₃/kw1 %₃)
+    5   2
+    6   (= slot₄/kw2 %₅)
+    7   TestMod.#f_kw_slurp#kw_body#6
+    8   (call core.NamedTuple)
+    9   (call top.pairs %₈)
+    10  (call %₇ slot₃/kw1 slot₄/kw2 %₉ slot₁/#self# slot₂/a)
+    11  (return %₁₀)
 23  latestworld
 24  (call core.typeof core.kwcall)
 25  TestMod.f_kw_slurp
@@ -2103,30 +2100,30 @@ end
 30  (call core.svec %₂₇ %₂₈ %₂₉)
 31  (call core.define_method TestMod TestMod.f_kw_slurp %₃₀
     --- code_info
-    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/a slot₅/kw1(!read) slot₆/kw2(!read) slot₇/#kwtmp# slot₈/restkw...(single_assign)]
-    1   (newvar slot₅/kw1)
-    2   (newvar slot₆/kw2)
-    3   (newvar slot₇/#kwtmp#)
-    4   (meta :nospecialize)
-    5   (call core.isdefined slot₂/kws :kw1)
-    6   (gotoifnot %₅ label₉)
-    7   (= slot₇/#kwtmp# (call core.getfield slot₂/kws :kw1))
-    8   (goto label₁₁)
-    9   (call core.UndefKeywordError :kw1)
-    10  (= slot₇/#kwtmp# (call core.throw %₉))
-    11  slot₇/#kwtmp#
-    12  (call core.isdefined slot₂/kws :kw2)
-    13  (gotoifnot %₁₂ label₁₆)
-    14  (= slot₇/#kwtmp# (call core.getfield slot₂/kws :kw2))
-    15  (goto label₁₇)
-    16  (= slot₇/#kwtmp# 2)
-    17  slot₇/#kwtmp#
+    slots: [slot₁/#unused#(!read) slot₂/kws slot₃/#self# slot₄/a slot₅/#kwtmp# slot₆/kw1(single_assign) slot₇/kw2(single_assign) slot₈/restkw...(single_assign)]
+    1   (newvar slot₅/#kwtmp#)
+    2   (meta :nospecialize)
+    3   (call core.isdefined slot₂/kws :kw1)
+    4   (gotoifnot %₃ label₇)
+    5   (= slot₅/#kwtmp# (call core.getfield slot₂/kws :kw1))
+    6   (goto label₉)
+    7   (call core.UndefKeywordError :kw1)
+    8   (= slot₅/#kwtmp# (call core.throw %₇))
+    9   slot₅/#kwtmp#
+    10  (= slot₆/kw1 %₉)
+    11  (call core.isdefined slot₂/kws :kw2)
+    12  (gotoifnot %₁₁ label₁₅)
+    13  (= slot₅/#kwtmp# (call core.getfield slot₂/kws :kw2))
+    14  (goto label₁₆)
+    15  (= slot₅/#kwtmp# 2)
+    16  slot₅/#kwtmp#
+    17  (= slot₇/kw2 %₁₆)
     18  (call core.tuple :kw1 :kw2)
     19  (call core.apply_type core.NamedTuple %₁₈)
     20  (call top.structdiff slot₂/kws %₁₉)
     21  (= slot₈/restkw... (call top.pairs %₂₀))
     22  TestMod.#f_kw_slurp#kw_body#6
-    23  (call %₂₂ %₁₁ %₁₇ slot₈/restkw... slot₃/#self# slot₄/a)
+    23  (call %₂₂ slot₆/kw1 slot₇/kw2 slot₈/restkw... slot₃/#self# slot₄/a)
     24  (return %₂₃)
 32  latestworld
 33  TestMod.f_kw_slurp
