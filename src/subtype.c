@@ -4980,10 +4980,19 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
         e->Lcount = e->Lcount < 0 ? 0 : e->Lcount;
         e->Linorder = e->Lcount > MAX_LEFT_DECISIONS;
     }
+    // Each choice on the left counts the occurrences of a variable by itself
+    int nvars = current_env_length(e);
+    int8_t *cov_entry = (int8_t*)alloca(2 * nvars + 1);
+    int8_t *cov_max = cov_entry + nvars;
+    get_occurs_cov(e, cov_entry);
+    memcpy(cov_max, cov_entry, nvars);
     int sub;
     while (1) {
         sub = exists_subtype(x, y, e, &se, param);
+        if (sub)
+            max_occurs_cov(e, cov_max);
         if (sub && next_union_state(e, 0)) {
+            set_occurs_cov(e, cov_entry);
             re_save_env(e, &se, 1);
             continue;
         }
@@ -4999,6 +5008,8 @@ static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl
         restore_env(e, &se, 1);
         e->diverged = 0; // what the first search chose says nothing about the second
     }
+    if (sub)
+        set_occurs_cov(e, cov_max);
 
     free_env(&se);
     return sub;

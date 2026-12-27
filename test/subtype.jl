@@ -4472,3 +4472,14 @@ let A = Tuple{Vararg{Tuple{Vararg{Int,N}}}} where N,
     @test ((1,),) isa typeintersect(A, B)
     @test ((1,),) isa typeintersect(B, A)
 end
+
+# each member of a union on the left counts the occurrences of a variable by itself
+let A = Tuple{T,S} where {T<:Union{Int,Float64}, S<:T}, B = Tuple{T,T} where T<:Real
+    @test (1, 2.0) isa A && !((1, 2.0) isa B)
+    @test !(A <: B)
+    @test !(Tuple{A} <: Tuple{B})
+    @test !((Tuple{T,S,Int} where {T<:Union{Int,Float64}, S<:T}) <: (Tuple{T,T,Any} where T<:Real))
+    @test (Tuple{T,T,S} where {T<:Union{Int,Float64}, S<:T}) <: (Tuple{T,T,S} where {T<:Real, S<:Real})
+    @test (Tuple{T,T} where T<:Union{Int,Float64}) <: B
+    @test B <: B
+end
