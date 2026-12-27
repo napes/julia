@@ -4254,6 +4254,22 @@ end
     end
 end
 
+# A variable under an invariant constructor can escape as its unique bound.
+# Construct the two unions separately and try the fresh bounds first.
+module EqualUnionBounds
+using Test
+struct Tag end
+f(::Ref{Ref{S}}) where S = S
+const V = Union{Tag,String}
+const B = Ref{Ref{W}} where Union{Tag,String}<:W<:Union{Tag,String}
+const A = Ref{Ref{W}} where V<:W<:V
+@test A == B
+@test Tuple{Ref{B}} <: (Tuple{Ref{Ref{S}}} where S)
+@test f(Base.RefValue{B}()) === Ref{V}
+@test Tuple{Ref{A}} <: (Tuple{Ref{Ref{S}}} where S)
+@test !(Tuple{Ref{Ref{Ref{W}} where Tag<:W<:V}} <: (Tuple{Ref{Ref{S}}} where S))
+end
+
 # a variable bound inside an invariant parameter is diagonal in a tuple there
 let Y = (Val{Tuple{Vararg{T,N}} where T} where N)
     @test !(Val{Tuple{Any,Any}} <: Y)

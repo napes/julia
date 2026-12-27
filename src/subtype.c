@@ -2555,9 +2555,9 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         }
     }
 
-    // If this variable was resolved to something concrete, just use that value for the
-    // substitution below.
-    if (vb.lb == vb.ub) {
+    // Equal bounds can be distinct objects, for example two copies of a union.
+    int fixed = jl_egal(vb.lb, vb.ub);
+    if (fixed) {
         new_tvar = vb.lb;
     }
 
@@ -2587,7 +2587,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
                 // up as T<:S<:T. Since `T` is universally qualified over its bounds, this would require `S` to
                 // take the full range. However, the `∃` qualifier needs a single value, so unless `T` is similarly
                 // constrained, this is unsatisfiable.
-                if (vb.lb != vb.ub) {
+                if (!fixed) {
                     JL_GC_POP();
                     return 0;
                 }
