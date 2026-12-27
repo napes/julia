@@ -356,6 +356,19 @@ end
     @test f17240(a=2, b=1) == (2, 1)
 end
 
+# Assignments in later defaults must not capture names in earlier ones.
+# A global here keeps the test independent of local variable capture.
+const kw_scope_outer = 7
+kw_scope_a(; a=kw_scope_outer, b=(kw_scope_outer=2), c=(let v=1; v end)) = (a,b,c)
+kw_scope_b(; a=kw_scope_outer, b=(kw_scope_outer=2), c=(let a=1; a end)) = (a,b,c)
+@test kw_scope_a() == kw_scope_b() == (7,2,1)
+@test kw_scope_a(c=3) == kw_scope_b(c=3) == (7,2,3)
+# A local declaration also shadows a global, even without an assignment.
+kw_lambda_a(; a=kw_scope_outer, b=(local kw_scope_outer; 2), c=(v->v)) = (a,b)
+kw_lambda_b(; a=kw_scope_outer, b=(local kw_scope_outer; 2), c=(a->a)) = (a,b)
+@test kw_lambda_a() == kw_lambda_b() == (7,2)
+@test kw_lambda_a(c=3) == kw_lambda_b(c=3) == (7,2)
+
 @testset "issue #9535 - evaluate all arguments left-to-right" begin
     counter = 0
     function get_next()

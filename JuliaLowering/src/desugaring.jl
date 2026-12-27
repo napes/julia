@@ -2745,7 +2745,6 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         l
     end
     (kw_decls, kw_names, kw_syms, kw_defaults, restkw) = expand_kw_args(ctx, kws)
-    ordered_defaults = any(val->contains_identifier(val, kw_names), kw_defaults)
     # Only positional declarations can bind static parameters at dispatch.
     # A name in a positional default may be an unrelated local variable.
     pos_sparams = used_typevars(pos_decls, sparams)
@@ -2775,12 +2774,10 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     mdefs2 = let rkw = isempty(restkw) ? nothing :
             @ast ctx restkw[1] [:call
                 "pairs"::top [:call "NamedTuple"::core]]
-        body2 = if !ordered_defaults
-            @ast ctx src [:call m1_name kw_defaults... rkw forward_pargl...]
-        else
-            scope_nest(ctx, make_assigns(ctx, kw_names, kw_defaults),
-                @ast ctx src [:call m1_name kw_names... rkw forward_pargl...])
-        end
+        # Even a default that does not name any other keyword can introduce
+        # a local. Give each default the same scope in both wrappers.
+        body2 = scope_nest(ctx, make_assigns(ctx, kw_names, kw_defaults),
+            @ast ctx src [:call m1_name kw_names... rkw forward_pargl...])
         nokw_body = prepend_method_metas(
             ctx, src, @ast(ctx, src, [:block [:return body2]]), prop_metas)
         method_def_expr(
@@ -2790,24 +2787,18 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     # - for each kwarg:
     #   - kw_temp = if kwname in arg2, extract and typecheck it, else use default
     # - collect excess kws (caller-provided fields in arg2 minus `kw_names`)
-    # - call body method using all kw_temps
+    # - call the body method with the bound keyword values
     # sig: (kwcall_self::typeof(Core.kwcall) kw_namedtuple pargl...)
     mdefs3 = let
         arg2_name = newsym(ctx, kws, "kws")
         # The type of `kws` includes the type of every keyword
         any(d->getmeta(d[1], :nospecialize, false), [kw_decls; restkw]) &&
             setmeta!(arg2_name, :nospecialize, true)
-            # If kwargs don't depend on each other, and their defaults don't contain
-            # assignments, then we can use ssavalues instead of slots
-            use_ssa_kw_temps = !ordered_defaults &&
-                !any(val->contains_unquoted(e->head(e) == :(=), val), kw_defaults)
-        kw_temps = use_ssa_kw_temps ?
-            mapsyntax(x->ssavar(ctx, x, syntax_name(x)), kw_names) : kw_names
         tempslot = newsym(ctx, kws, "#kwtmp#")
         keyword_only_spnames = mapindex(unused_typevars(pos_decls, sparams), 1)
 
         kw_assigns = SyntaxList()
-        for (tmp, sym, decl, default) in zip(kw_temps, kw_syms, kw_decls, kw_defaults)
+        for (name, sym, decl, default) in zip(kw_names, kw_syms, kw_decls, kw_defaults)
             get_kw = @ast ctx decl [:call "getfield"::core arg2_name sym]
             if !is_core_Any(decl[2]) &&
                     !contains_identifier(decl[2], keyword_only_spnames)
@@ -2824,7 +2815,7 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
                                 sym decl[2] getkw_tmp]]]
                     getkw_tmp]
             end
-            push!(kw_assigns, @ast ctx decl [:(=) tmp [:block
+            push!(kw_assigns, @ast ctx decl [:(=) name [:block
                 [:if [:call "isdefined"::core arg2_name sym]
                     [:(=) tempslot get_kw]
                     [:(=) tempslot default]]
@@ -2853,20 +2844,11 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         end
         final_call = @ast ctx kws [:call
             m1_name
-            kw_temps...
+            kw_names...
             isempty(restkw) ? nothing : excess_kw
             forward_pargl...]
-        kwcall_body = if use_ssa_kw_temps
-            for n in kw_names
-                # If not using slots for the keyword argument values, still
-                # declare them for reflection purposes
-                push!(kw_assigns, @ast ctx n [:local setmeta(n, :is_internal, true)])
-            end
-            @ast(ctx, src, [:block kw_assigns... handle_excess final_call])
-        else
-            scope_nest(ctx, kw_assigns,
-                       @ast ctx src [:block handle_excess final_call])
-        end
+        kwcall_body = scope_nest(ctx, kw_assigns,
+            @ast ctx src [:block handle_excess final_call])
         kwcall_body = prepend_method_metas(ctx, src, kwcall_body, prop_metas)
         # Core.kwcall method has its own first argument.  Ensure closure
         # conversion knows not to put the closure there.

@@ -455,11 +455,6 @@
          (block
           ,(scopenest (cdr names) (cdr vals) expr)))))
 
-(define (make-assignments names vals expr)
-  `(block
-    ,@(map make-assignment names vals)
-    ,expr))
-
 (define (keywords-method-def-expr name sparams argl body rett)
   (let* ((kargl (cdar argl))  ;; keyword expressions (= k v)
          ;; fill in missing argnames for nospecialize-wrapped args first,
@@ -511,19 +506,6 @@
          (vals     (map caddr kargl))
          ;; just the keyword names
          (keynames (map decl-var vars))
-         ;; do some default values depend on other keyword arguments?
-         (ordered-defaults (any (lambda (v) (contains
-                                             (lambda (x) (eq? x v))
-                                             vals))
-                                keynames))
-         ;; if keyword args don't depend on each other and the default
-         ;; values don't have embedded assignments (ick) then we can use
-         ;; ssavalues instead of slots in the sorter method.
-         (ssa-keyvars? (and (not ordered-defaults)
-                            (not (contains assignment? vals))))
-         (keyvars (if ssa-keyvars?
-                      (map (lambda (x) (make-ssavalue)) keynames)
-                      keynames))
          (tempslot (gensy))
          ;; list of function's initial line number and meta nodes (empty if none)
          (prologue (extract-method-prologue body))
@@ -572,13 +554,11 @@
             ,@(keep-first linenum? (without-generated prologue))
             ,(let (;; call mangled(vals..., [rest_kw,] pargs..., [vararg]...)
                    (ret `(return (call ,mangled
-                                       ,@(if ordered-defaults keynames vals)
+                                       ,@keynames
                                        ,@(if (null? restkw) '() `((call (top pairs) (call (core NamedTuple)))))
                                        ,@(map arg-name pargl)
                                        ,@splatted-vararg))))
-               (if ordered-defaults
-                   (scopenest keynames vals ret)
-                   ret))))
+               (scopenest keynames vals ret))))
 
         ;; call with unsorted keyword args. this sorts and re-dispatches.
         ,(method-def-expr-
@@ -601,13 +581,8 @@
                        `(meta ,(cadr m) ,@(map (lambda (v) (if (memq v kwnames) kw v))
                                                (cddr m))))
                      (filter nospecialize-meta? (append annotations prologue))))
-            ;; If not using slots for the keyword argument values, still declare them
-            ;; for reflection purposes.
-            ,@(if ssa-keyvars?
-                  (map (lambda (v) `(local ,v)) (reverse keynames))
-                  '())
-            ,((if ssa-keyvars? make-assignments scopenest)
-              keyvars
+            ;; Use the same nested scopes as in the no-keyword wrapper.
+            ,(scopenest keynames
               (map (lambda (v dflt)
                      (let* ((k     (decl-var v))
                             (rval0 `(call (core getfield) ,kw (inert ,k)))
@@ -651,7 +626,7 @@
                                           `(call (top structdiff) ,kw (curly (core NamedTuple)
                                                                              (tuple ,@(map quotify keynames))))))))
                 (return (call ,mangled  ;; finally, call the core function
-                              ,@keyvars
+                              ,@keynames
                               ,@(if (null? restkw) '() (list rkw))
                               ,@(map arg-name pargl)
                               ,@splatted-vararg))))))
