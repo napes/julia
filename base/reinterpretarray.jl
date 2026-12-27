@@ -473,7 +473,7 @@ end
 @propagate_inbounds function _getindex_ra(a::NonReshapedReinterpretArray{T,N,S}, i1::Int, tailinds::TT) where {T,N,S,TT}
     if issingletontype(T) # singleton types
         @boundscheck checkbounds(a, i1, tailinds...)
-        return T.instance
+        return getfield(T, :instance)
     elseif _is_scalar_reinterpret_applicable(T, S)
         return reinterpret(T, a.parent[i1, tailinds...])
     else
@@ -527,7 +527,7 @@ end
 @propagate_inbounds function _getindex_ra(a::ReshapedReinterpretArray{T,N,S}, i1::Int, tailinds::TT) where {T,N,S,TT}
     if issingletontype(T) # singleton types
         @boundscheck checkbounds(a, i1, tailinds...)
-        return T.instance
+        return getfield(T, :instance)
     elseif _is_scalar_reinterpret_applicable(T, S)
         return reinterpret(T, a.parent[i1, tailinds...])
     end

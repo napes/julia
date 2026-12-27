@@ -213,16 +213,17 @@ end
 typesof(@nospecialize args...) = Tuple{Any[Core.Typeof(arg) for arg in args]...}
 
 function print_with_compare(io::IO, @nospecialize(a::DataType), @nospecialize(b::DataType), color::Symbol)
-    if a.name === b.name
-        Base.show_type_name(io, a.name)
-        n = length(a.parameters)
+    if getfield(a, :name) === getfield(b, :name)
+        Base.show_type_name(io, getfield(a, :name))
+        ap, bp = getfield(a, :parameters), getfield(b, :parameters)
+        n = length(ap)
         n > 0 || return
         print(io, '{')
         for i = 1:n
-            if i > length(b.parameters)
-                printstyled(io, a.parameters[i], color=color)
+            if i > length(bp)
+                printstyled(io, ap[i], color=color)
             else
-                print_with_compare(io::IO, a.parameters[i], b.parameters[i], color)
+                print_with_compare(io::IO, ap[i], bp[i], color)
             end
             i < n && print(io, ',')
         end
@@ -247,7 +248,7 @@ function show_convert_error(io::IO, ex::MethodError, arg_types_param)
         print(io, "First argument to `convert` must be a Type, got ", ex.args[1])
     else
         p2 = arg_types_param[2]
-        print_one_line = isa(T, DataType) && isa(p2, DataType) && T.name != p2.name
+        print_one_line = isa(T, DataType) && isa(p2, DataType) && getfield(T, :name) != getfield(p2, :name)
         printstyled(io, "Cannot `convert` an object of type ")
         print_one_line || printstyled(io, "\n  ")
         print_with_compare(io, p2, T, :light_green)
@@ -276,7 +277,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
     # a tuple of the arguments otherwise.
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
-    arg_types_param::SimpleVector = (unwrap_unionall(arg_types)::DataType).parameters
+    arg_types_param::SimpleVector = getfield(unwrap_unionall(arg_types)::DataType, :parameters)
     san_arg_types_param = Any[rewrap_unionall(arg_types_param[i], arg_types) for i in 1:length(arg_types_param)]
     f = ex.f
     meth = methods_including_ambiguous(f, arg_types)
@@ -299,7 +300,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         end
         arg_types_param = arg_types_param[3:end]
         san_arg_types_param = san_arg_types_param[3:end]
-        keys = kwt.parameters[1]::Tuple
+        keys = getfield(kwt, :parameters)[1]::Tuple
         kwargs = Any[(keys[i], fieldtype(kwt, i)) for i in eachindex(keys)]
         arg_types = rewrap_unionall(Tuple{arg_types_param...}, arg_types)
     end
@@ -313,7 +314,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         print(io, "In case you did not try calling it explicitly, check if a ", ft,
             " has been passed as an argument to a method that expects a callable instead.")
     else
-        if ft <: Function && isempty(ft.parameters) && _isself(ft)
+        if ft <: Function && isempty(getfield(ft, :parameters)) && _isself(ft)
             f_is_function = true
         end
         if is_arg_types
@@ -347,7 +348,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
     end
     # Check for functions with the same name in other modules
     if f_is_function && ex.world != typemax(UInt)
-        let name = ft.name.singletonname
+        let name = getfield(ft, :name).singletonname
             modules_to_check = Set{Module}()
             push!(modules_to_check, Base)
             for T in san_arg_types_param
@@ -423,7 +424,7 @@ end
 
 function showerror(io::IO, exc::FieldError)
     @nospecialize
-    print(io, "FieldError: type $(exc.type.name.wrapper) has no field `$(exc.field)`")
+    print(io, "FieldError: type $(getfield(exc.type, :name).wrapper) has no field `$(exc.field)`")
     Base.Experimental.show_error_hints(io, exc)
 end
 
@@ -489,7 +490,7 @@ function show_type_diff(io::IO, @nospecialize(sig), @nospecialize(called), use_c
     elseif sig isa TypeEq
         print(io, "Type")
     else
-        show_type_name(io, (sig::DataType).name)
+        show_type_name(io, getfield(sig::DataType, :name))
     end
     print(io, "{")
     for k in 1:length(sig_params)
@@ -526,22 +527,24 @@ end
 function show_namedtuple_diff(io::IO, @nospecialize(sig), @nospecialize(called),
                               use_color::Bool, top_level::Bool)
     sig isa DataType && called isa DataType || return false
-    sig.name === typename(NamedTuple) && called.name === typename(NamedTuple) || return false
-    length(sig.parameters) == 2 && length(called.parameters) == 2 || return false
-    s_syms, s_types = sig.parameters
-    c_syms, c_types = called.parameters
+    getfield(sig, :name) === typename(NamedTuple) && getfield(called, :name) === typename(NamedTuple) || return false
+    s_params, c_params = getfield(sig, :parameters), getfield(called, :parameters)
+    length(s_params) == 2 && length(c_params) == 2 || return false
+    s_syms, s_types = s_params
+    c_syms, c_types = c_params
     s_syms isa Tuple && c_syms isa Tuple && s_syms === c_syms || return false
     s_types isa DataType && c_types isa DataType || return false
     n = length(s_syms)::Int
-    length(s_types.parameters) == n == length(c_types.parameters) || return false
+    s_params, c_params = getfield(s_types, :parameters), getfield(c_types, :parameters)
+    length(s_params) == n == length(c_params) || return false
     (isvatuple(s_types) || isvatuple(c_types)) && return false
     top_level && print(io, "::")
     print(io, "@NamedTuple{")
     for i in 1:n
         i > 1 && show_separator(io, use_color)
         show_sym(io, s_syms[i])
-        sp = s_types.parameters[i]
-        cp = c_types.parameters[i]
+        sp = s_params[i]
+        cp = c_params[i]
         if sp === cp
             sp === Any && continue   # match `show_at_namedtuple` and don't print `::Any`
             print(io, "::")
@@ -565,12 +568,12 @@ function descend_params(io::IO, @nospecialize(sig), @nospecialize(called))
         return Core.svec(type_parameter(sig)), Core.svec(type_parameter(called)), nothing
     end
     sig isa DataType && called isa DataType || return nothing
-    sig.name === called.name || return nothing
-    sp = (sig::DataType).parameters
-    cp = (called::DataType).parameters
+    getfield(sig, :name) === getfield(called, :name) || return nothing
+    sp = getfield(sig::DataType, :parameters)
+    cp = getfield(called::DataType, :parameters)
     n = length(sp)
     n > 0 && n == length(cp) || return nothing
-    sig.name === typename(NamedTuple) && return nothing
+    getfield(sig, :name) === typename(NamedTuple) && return nothing
     (any(isvarargtype, sp) || any(isvarargtype, cp)) && return nothing
     sa = make_typealias(sig, io)
     ca = make_typealias(called, io)
@@ -618,7 +621,7 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
     ft = Core.Typeof(f)
     for method in methods(f)
         msig = unwrap_unionall(method.sig)::DataType
-        mparams = msig.parameters
+        mparams = getfield(msig, :parameters)
 
         # skip methods where the arity can't match the call
         nargs = length(san_arg_types_param)
@@ -635,7 +638,7 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
 
             e_dt = unwrap_unionall(expected); isa(e_dt, DataType) || continue
             a_dt = unwrap_unionall(san_arg_types_param[i]); isa(a_dt, DataType) || continue
-            e_tn, a_tn = e_dt.name, a_dt.name
+            e_tn, a_tn = getfield(e_dt, :name), getfield(a_dt, :name)
 
             # actual shadowing heuristics
             e_tn === a_tn && continue
@@ -669,7 +672,7 @@ end
 function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
-    arg_types_param = Any[(unwrap_unionall(arg_types)::DataType).parameters...]
+    arg_types_param = Any[getfield(unwrap_unionall(arg_types)::DataType, :parameters)...]
     arg_types_param = Any[rewrap_unionall(a, arg_types) for a in arg_types_param]
     # Displays the closest candidates of the given function by looping over the
     # functions methods and counting the number of matching arguments.
@@ -695,9 +698,9 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     end
 
     # helpful when a parameterized struct has an unparameterized inner constructor
-    show_constructor_hint = isa(f, DataType) && (f !== f.name.wrapper) && isempty(methods(f))
+    show_constructor_hint = isa(f, DataType) && (f !== getfield(f, :name).wrapper) && isempty(methods(f))
     if show_constructor_hint
-        push!(funcs, (f.name.wrapper, arg_types_param))
+        push!(funcs, (getfield(f, :name).wrapper, arg_types_param))
     end
 
     for (func, arg_types_param) in funcs
@@ -706,17 +709,17 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             iob0 = iob = IOContext(buf, io)
             tv = Any[]
             if func isa Core.OpaqueClosure
-                sig0 = signature_type(func, typeof(func).parameters[1])
+                sig0 = signature_type(func, getfield(typeof(func), :parameters)[1])
             else
                 sig0 = method.sig
             end
             while isa(sig0, UnionAll)
-                push!(tv, sig0.var)
-                iob = IOContext(iob, :unionall_env => sig0.var)
-                sig0 = sig0.body
+                push!(tv, getfield(sig0, :var))
+                iob = IOContext(iob, :unionall_env => getfield(sig0, :var))
+                sig0 = getfield(sig0, :body)
             end
             sig0 = sig0::DataType
-            s1 = sig0.parameters[1]
+            s1 = getfield(sig0, :parameters)[1]
             if !isa(func, rewrap_unionall(s1, method.sig))
                 # function itself doesn't match
                 continue
@@ -727,7 +730,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             print(iob, "(")
             t_i = copy(arg_types_param)
             right_matches = 0
-            sig = sig0.parameters[2:end]
+            sig = getfield(sig0, :parameters)[2:end]
             use_color = get(io, :color, false)::Bool
             for i = 1 : min(length(t_i), length(sig))
                 i > 1 && show_separator(iob, use_color)
@@ -858,7 +861,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     if !isempty(lines) # Display up to three closest candidates
         # build the header here so the closure below does not capture (and specialize on) `f`
         header = if show_constructor_hint
-            sprint(print, "\n\nHint: constructors are defined for `", (f::DataType).name.wrapper,
+            sprint(print, "\n\nHint: constructors are defined for `", getfield(f::DataType, :name).wrapper,
                 "`, but not for `", f::DataType, "`:"; context=io)
         else
             "\n\nClosest candidates are:"
@@ -1397,7 +1400,8 @@ function _backtrace_collapse_repeated_locations!(trace)
             m, last_m = StackTraces.frame_method_or_module(frame),
                         StackTraces.frame_method_or_module(last_frame)
             if m isa Method && last_m isa Method
-                params, last_params = Base.unwrap_unionall(m.sig).parameters::SimpleVector, Base.unwrap_unionall(last_m.sig).parameters::SimpleVector
+                params = getfield(Base.unwrap_unionall(m.sig), :parameters)::SimpleVector
+                last_params = getfield(Base.unwrap_unionall(last_m.sig), :parameters)::SimpleVector
                 if last_m.nkw != 0
                     pos_sig_params = last_params[(last_m.nkw+2):end]
                     if pos_sig_params == params
@@ -1568,7 +1572,7 @@ function fielderror_listfields_hint_handler(io, exc)
     fieldcount_noerror(exc.type) === nothing && return
     fields = fieldnames(exc.type)
     if isempty(fields)
-        print(io, "; $(exc.type.name.wrapper) has no fields at all.")
+        print(io, "; $(getfield(exc.type, :name).wrapper) has no fields at all.")
     else
         print(io, ", available fields: $(join(map(k -> "`$k`", fields), ", "))")
     end
@@ -1583,7 +1587,7 @@ function _propertynames_bytype(T::Type)
     which(propertynames, (T,)) === which(propertynames, (Any,)) && return nothing
     inferred_names = promote_op(Val∘propertynames, T)
     inferred_names isa DataType && inferred_names <: Val || return nothing
-    inferred_names = inferred_names.parameters[1]
+    inferred_names = getfield(inferred_names, :parameters)[1]
     inferred_names isa NTuple{<:Any, Symbol} || return nothing
     return Symbol[inferred_names[i] for i in 1:length(inferred_names)]
 end

@@ -97,8 +97,8 @@ max_values(::Type) = typemax(Int)
 max_values(T::Union{map(X -> Type{X}, BitIntegerSmall_types)...}) = 1 << (8*sizeof(T))
 # saturated addition to prevent overflow with typemax(Int)
 function max_values(T::Union)
-    a = max_values(T.a)::Int
-    b = max_values(T.b)::Int
+    a = max_values(getfield(T, :a))::Int
+    b = max_values(getfield(T, :b))::Int
     r, o = add_with_overflow(a, b)
     o && return typemax(Int)
     return r

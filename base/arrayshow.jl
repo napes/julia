@@ -607,9 +607,9 @@ function typeinfo_prefix(io::IO, X)
 
     if X isa AbstractDict
         if eltype_X == eltype_ctx
-            sprint(show_type_name, typeof(X).name; context=io), false
+            sprint(show_type_name, getfield(typeof(X), :name); context=io), false
         elseif !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X))
-            sprint(show_type_name, typeof(X).name; context=io), true
+            sprint(show_type_name, getfield(typeof(X), :name); context=io), true
         else
             sprint(print, typeof(X); context=io), false
         end
@@ -620,7 +620,7 @@ function typeinfo_prefix(io::IO, X)
         elseif !isempty(X) && _typeinfo_implicit(eltype_X)
             "", true
         elseif print_without_params(eltype_X)
-            sprint(show_type_name, unwrap_unionall(eltype_X).name; context=io), false # Print "Array" rather than "Array{T,N}"
+            sprint(show_type_name, getfield(unwrap_unionall(eltype_X), :name); context=io), false # Print "Array" rather than "Array{T,N}"
         else
             sprint(print, eltype_X; context=io), false
         end

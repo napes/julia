@@ -74,7 +74,7 @@ julia> evalpoly(2, (1, 2, 3))
 """
 function evalpoly(x, p::Tuple)
     if @generated
-        N = length(p.parameters::Core.SimpleVector)
+        N = length(getfield(p, :parameters)::Core.SimpleVector)
         ex = :(p[end])
         for i in N-1:-1:1
             ex = :(muladd(x, $ex, p[$i]))
@@ -99,7 +99,7 @@ end
 
 function evalpoly(z::Complex, p::Tuple)
     if @generated
-        N = length(p.parameters)
+        N = length(getfield(p, :parameters))
         a = :(p[end])
         b = :(p[end-1])
         as = []

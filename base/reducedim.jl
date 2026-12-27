@@ -56,7 +56,7 @@ reducedim_initarray(A::AbstractArrayOrBroadcasted, region, init::T) where {T} = 
 #
 # The current scheme is basically following Steven G. Johnson's original implementation
 #
-promote_union(T::Union) = promote_type(promote_union(T.a), promote_union(T.b))
+promote_union(T::Union) = promote_type(promote_union(getfield(T, :a)), promote_union(getfield(T, :b)))
 promote_union(T) = T
 
 _realtype(::Type{<:Complex}) = Real

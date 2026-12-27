@@ -234,6 +234,8 @@ Base.getproperty(::Type{WithTypeProperties}, ::Symbol) = :custom
     @test typejoin(T, Int) === Any
     @test typejoin(T, WithTypeProperties{Float64}) === WithTypeProperties
     @test eltype(Tuple{T,Int}) === Any
+    @test occursin("WithTypeProperties{Int", sprint(show, T))
+    @test Base.summarysize(T) > 0
 end
 
 ## find bindings tests
