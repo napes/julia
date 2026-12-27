@@ -180,6 +180,31 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     end
 end
 
+@testset "eight-bit gcd and lcm against BigInt" begin
+    function check_pairs(op, ::Type{A}, ::Type{B}) where {A,B}
+        T = promote_type(A, B)
+        for a in typemin(A):typemax(A), b in typemin(B):typemax(B)
+            exact = op(big(a), big(b))
+            if exact <= typemax(T)
+                @test op(a, b) === T(exact)
+            else
+                @test_throws OverflowError op(a, b)
+                # Both a right fold and a left fold can overflow on the
+                # pair before reaching a third operand that fixes the result.
+                c = op === gcd ? one(T) : zero(T)
+                expected = T(op(exact, big(c)))
+                @test op(c, a, b) === expected
+                if A === B
+                    @test op(T[a, b, c]) === expected
+                end
+            end
+        end
+    end
+    for A in (Int8, UInt8), B in (Int8, UInt8), op in (gcd, lcm)
+        check_pairs(op, A, B)
+    end
+end
+
 @testset "gcd may shrink after the signed minimum" begin
     for T in (Int8, Int16, Int32, Int64, Int128)
         m, z, u = typemin(T), zero(T), one(T)
