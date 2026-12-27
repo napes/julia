@@ -506,6 +506,7 @@
          (vals     (map caddr kargl))
          ;; just the keyword names
          (keynames (map decl-var vars))
+         (kwnames (append keynames (map arg-name restkw)))
          (tempslot (gensy))
          ;; list of function's initial line number and meta nodes (empty if none)
          (prologue (extract-method-prologue body))
@@ -551,7 +552,15 @@
         ,(method-def-expr-
           name positional-sparams pargl-all
           `(block
-            ,@(keep-first linenum? (without-generated prologue))
+            ;; Keyword values are locals here. Keep specialization metadata
+            ;; only for positional arguments. An empty nospecialize would
+            ;; apply to every argument, so drop that directive entirely.
+            ,@(map (lambda (m)
+                     (if (nospecialize-meta? m)
+                         (let ((args (filter (lambda (v) (not (memq v kwnames))) (cddr m))))
+                           (if (null? args) '(meta) `(meta ,(cadr m) ,@args)))
+                         m))
+                   (keep-first linenum? (without-generated prologue)))
             ,(let (;; call mangled(vals..., [rest_kw,] pargs..., [vararg]...)
                    (ret `(return (call ,mangled
                                        ,@keynames
@@ -576,11 +585,10 @@
                     (list (car lnns))
                     '()))
             ;; nospecialize meta, with `kw` in place of any keyword names
-            ,@(let ((kwnames (append keynames (map arg-name restkw))))
-                (map (lambda (m)
-                       `(meta ,(cadr m) ,@(map (lambda (v) (if (memq v kwnames) kw v))
-                                               (cddr m))))
-                     (filter nospecialize-meta? (append annotations prologue))))
+            ,@(map (lambda (m)
+                     `(meta ,(cadr m) ,@(map (lambda (v) (if (memq v kwnames) kw v))
+                                             (cddr m))))
+                   (filter nospecialize-meta? (append annotations prologue)))
             ;; Use the same nested scopes as in the no-keyword wrapper.
             ,(scopenest keynames
               (map (lambda (v dflt)
