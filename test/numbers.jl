@@ -2238,6 +2238,14 @@ end
         @test nextpow(2, T(42)) === T(64)
         @test prevpow(2, T(42)) === T(32)
     end
+    for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128)
+        p = prevpow(2, typemax(T)) # the largest power of two
+        @test nextpow(2, p) === p
+        @test nextpow(2, p - one(T)) === p
+        @test_throws OverflowError nextpow(2, p + one(T))
+        @test_throws OverflowError nextpow(2, typemax(T))
+    end
+    @test_throws OverflowError nextprod((2, 5), typemax(Int) ÷ 2 + 2) # did not end
     for T in (Float16, Float32, Float64)
         @test prevpow(2, prevfloat(T(1024.0))) == T(512.0)
         @test nextpow(2, nextfloat(T(1024.0))) == T(2048.0)
