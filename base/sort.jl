@@ -266,6 +266,14 @@ function searchsortedfirst(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderi
     end
 end
 
+# The largest integer that the ascending order of `o` doesn't put after `x`. By `isless` that is
+# -1 for `-0.0`.
+_searchsorted_floor(x::Integer, o::FastRangeOrderings) = floor(Integer, x)
+function _searchsorted_floor(x::Real, o::FastRangeOrderings)
+    n = floor(Integer, x)
+    return iszero(n) && lt(o isa ReverseOrdering ? o.fwd : o, x, n) ? n - oneunit(n) : n
+end
+
 function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
     f, h, l = first(a), step(a), last(a)
@@ -275,7 +283,7 @@ function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrde
         length(a)
     else
         if !(o isa ReverseOrdering)
-            fld(maybe_unsigned(floor(Integer, x) - f), uabs(h)) + 1
+            fld(maybe_unsigned(_searchsorted_floor(x, o) - f), uabs(h)) + 1
         else
             fld(maybe_unsigned(f - ceil(Integer, x)), uabs(h)) + 1
         end
@@ -293,7 +301,7 @@ function searchsortedfirst(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrd
         if !(o isa ReverseOrdering)
             cld(maybe_unsigned(ceil(Integer, x) - f), uabs(h)) + 1
         else
-            cld(maybe_unsigned(f - floor(Integer, x)), uabs(h)) + 1
+            cld(maybe_unsigned(f - _searchsorted_floor(x, o)), uabs(h)) + 1
         end
     end
 end

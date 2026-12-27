@@ -1215,6 +1215,14 @@ end
         end
     end
 
+    # `isless` puts -0.0 before 0, and `<` doesn't
+    for r in (-1:0, -1:1, 0:1, -2:0, -3:3:3, -2:2:4, 0:0, -4:2:0), x in (-0.0, 0.0, -0.0f0, 0.5, -0.5), lt in (isless, <)
+        for f in (searchsorted, searchsortedfirst, searchsortedlast)
+            @test f(r, x; lt) === f(collect(r), x; lt)
+            @test f(reverse(r), x; lt, rev=true) === f(reverse(collect(r)), x; lt, rev=true)
+        end
+    end
+
     rg = 0.0:0.01:1.0
     for i = 2:101
         @test searchsorted(rg, rg[i]) == i:i
