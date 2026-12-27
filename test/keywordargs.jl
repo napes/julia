@@ -467,3 +467,21 @@ Issue62277(s::AbstractVector{<:Union{Char,AbstractString,Symbol}}; cached=false)
     Issue62277(Symbol.(s); cached)
 @test Issue62277([:a, :b]; cached=false).S == [:a, :b]
 @test Issue62277(['a', 'b']).S == [:a, :b]
+
+@testset "local names inside argument types" begin
+    kshadow(x::(let T=Int; T end)=1; k::T) where T = (x,k,T)
+    ksequence(x::(let T=Int, U=T; U end)=1; k::T) where T = (x,k,T)
+    ktuple(x::(let (T,U)=(Int,String); T end)=1; k::T) where T = (x,k,T)
+    kouter(x::(let T=T; T end); k::T) where T = (x,k,T)
+    kwhere(x::(Vector{T} where T)=[1]; k::T) where T = (x,k,T)
+    klocal(x::(let id(v::S) where S = v; id(Int) end); k::T) where T = k
+    kbound(x::(Vector{S} where S<:T); k::T) where T = (x,k,T)
+    @test kshadow(k=2.0) === (1, 2.0, Float64)
+    @test ksequence(k=2.0) === (1, 2.0, Float64)
+    @test ktuple(k=2.0) === (1, 2.0, Float64)
+    @test kouter(1; k=2) === (1, 2, Int)
+    @test_throws TypeError kouter(1; k=2.0)
+    @test kwhere(k=2.0) == ([1], 2.0, Float64)
+    @test klocal(1; k=2.0) === 2.0
+    @test kbound([1]; k=2) == ([1], 2, Int)
+end

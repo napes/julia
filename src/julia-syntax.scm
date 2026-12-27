@@ -288,6 +288,51 @@
              (sym (if (symbol? e) e (last e))))
          `(globalref ,mod ,sym))))
 
+;; A let binds its names for later declarations and the body. A value
+;; on the right still uses the preceding environment. As in expand-let,
+;; the name of a local function is visible inside its own definition.
+(define (replace-let-vars e renames)
+  (let loop ((binds (let-binds e)) (env renames) (out '()))
+    (if (null? binds)
+        `(let (block ,@(reverse! out)) ,(replace-vars (caddr e) env))
+        (let ((b (car binds)))
+          (if (linenum? b)
+              (loop (cdr binds) env (cons b out))
+              (let* ((assign (assignment? b))
+                     (lhs (if assign (cadr b) b))
+                     (names (if (eventually-call? lhs) (list (assigned-name lhs)) (lhs-vars lhs)))
+                     (inner (filter (lambda (p) (not (memq (car p) names))) env))
+                     (decl (replace-vars lhs inner))
+                     (binding (if assign
+                                  `(= ,decl ,(replace-vars (caddr b)
+                                              (if (eventually-call? lhs) inner env)))
+                                  decl)))
+                (loop (cdr binds) inner (cons binding out))))))))
+
+;; Keep the where node. It can be part of a local function signature.
+;; A variable's own bounds see earlier variables, as in method-def-expr-.
+(define (replace-where-vars e renames)
+  (let loop ((vars (cddr e)) (env renames) (out '()))
+    (if (null? vars)
+        `(where ,(replace-vars (cadr e) env) ,@(reverse! out))
+        (let* ((v (analyze-typevar (car vars)))
+               (name (car v))
+               (inner (filter (lambda (p) (not (eq? (car p) name))) env))
+               (decl (if (symbol? (car vars))
+                         name
+                         `(var-bounds ,name ,(replace-vars (cadr v) env)
+                                            ,(replace-vars (caddr v) env)))))
+          (loop (cdr vars) inner (cons decl out))))))
+
+;; Test uses with the same substitution that emits the method signature.
+;; Only nested binders need more work than an ordinary name search.
+(define (signature-uses? name expr)
+  (and (expr-contains-eq name expr)
+       (or (not (expr-contains-p (lambda (x) (and (pair? x) (memq (car x) '(let where))))
+                                 expr))
+           (let ((marker (list 'marker)))
+             (expr-contains-eq marker (replace-vars expr (list (cons name marker))))))))
+
 ;; convert final (... x) to (curly Vararg x)
 (define (dots->vararg a)
   (if (null? a) a
@@ -298,9 +343,12 @@
             `(,@head ,las)))))
 
 (define (replace-vars e renames)
-  (cond ((symbol? e)      (lookup e renames e))
+  (cond ((null? renames)  e)
+        ((symbol? e)      (lookup e renames e))
         ((or (not (pair? e)) (quoted? e))  e)
         ((memq (car e) '(-> function scope-block)) e)
+        ((eq? (car e) 'let) (replace-let-vars e renames))
+        ((eq? (car e) 'where) (replace-where-vars e renames))
         (else
          (cons (car e)
                (map (lambda (x) (replace-vars x renames))
@@ -602,7 +650,7 @@
                             ;; will be picked up when the underlying method is called.
                             (rval (if (and (decl? v)
                                            (not (any (lambda (s)
-                                                       (expr-contains-eq (car s) (caddr v)))
+                                                       (signature-uses? (car s) (caddr v)))
                                                      keyword-sparams)))
                                       (let ((T    (caddr v))
                                             (temp (make-ssavalue)))
@@ -664,8 +712,8 @@
              (params   (reverse sparams)))
     (cond ((null? params)
            filtered)
-          ((or (expr-contains-eq (caar params) expr)
-               (any (lambda (v) (expr-contains-eq (caar params) v))
+          ((or (signature-uses? (caar params) expr)
+               (any (lambda (v) (signature-uses? (caar params) v))
                     filtered))
            (loop (cons (car params) filtered) (cdr params)))
           (else
