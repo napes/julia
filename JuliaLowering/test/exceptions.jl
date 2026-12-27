@@ -577,6 +577,21 @@ end
     end""") == 1
 end
 
+    # An inner function's label cannot be the target of the outer jump.
+    for inner in ("g() = (@label done; 0)", "g = ((@label done; i) for i in 1:2)")
+        @test_throws "`goto` out of a `try` block is not permitted with `finally`" JuliaLowering.include_string(test_mod, """
+            function jump_past_cleanup()
+                try
+                    $inner
+                    @goto done
+                finally
+                    error("cleanup")
+                end
+                @label done
+            end
+            """)
+    end
+
     @testset "valid uses of @goto" for run in (JuliaLowering.include_string,
                                                fl_eval)
         # no finally block

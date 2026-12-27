@@ -24,13 +24,15 @@ end
 # nesting
 struct JumpTarget
     label::SyntaxTree
+    index::Int  # code length at registration, for symbolic labels
     handler_token_stack::Vector{SyntaxTree}
     catch_token_stack::Vector{SyntaxTree}
     result_var::Union{SyntaxTree, Nothing}  # for symbolicblock valued breaks
 end
 
 function JumpTarget(label::SyntaxTree, ctx, result_var=nothing)
-    JumpTarget(label, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack), result_var)
+    JumpTarget(label, length(ctx.code), copy(ctx.handler_token_stack),
+               copy(ctx.catch_token_stack), result_var)
 end
 
 struct JumpOrigin
@@ -481,6 +483,25 @@ function code_trivially_effect_free(ctx, st)
     end
 end
 
+# Only the jumps and labels emitted in this lambda count. Once we have
+# compiled a protected clause, any target outside it (including one we
+# haven't seen yet) would let a goto bypass the finally block.
+function compile_try_clause(ctx, block, needs_value, in_tail_pos, protected, hint)
+    protected || return compile(ctx, block, needs_value, in_tail_pos)
+    start = length(ctx.code)
+    first_jump = length(ctx.symbolic_jump_origins) + 1
+    val = compile(ctx, block, needs_value, in_tail_pos)
+    for i in first_jump:length(ctx.symbolic_jump_origins)
+        jump = ctx.symbolic_jump_origins[i].goto
+        target = get(ctx.symbolic_jump_targets, NameKey(jump), nothing)
+        # A label at the start of a catch can reuse the catch label itself.
+        if isnothing(target) || target.index < start
+            throw(LoweringError(jump, "`goto` out of $hint block is not permitted with `finally`"))
+        end
+    end
+    val
+end
+
 # Lowering of exception handling must ensure that
 #
 # * Each `enter` is matched with a `leave` on every possible non-exceptional
@@ -568,7 +589,7 @@ end
 # the incoming code path. At the exit of the user's code (`h()` in this case) we
 # perform the jump appropriate to the `break`, `continue` or `return` as
 # necessary based on the tag.
-function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
+function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos, protected=false)
     (try_block, catch_block, else_block, finally_block, catch_label, scope) = @stm ex begin
         [:trycatchelse t c] -> (t, c, nothing, nothing, make_label(ctx, c), nothing)
         [:trycatchelse t c e] -> (t, c, e, nothing, make_label(ctx, c), nothing)
@@ -609,8 +630,15 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         emit(ctx, @ast ctx finally_block [:(=) finally_handler.tagvar (-1)::value])
     end
 
-    # Try block code.
-    try_val = compile(ctx, try_block, needs_value, false)
+    # A combined try/catch/finally is a trycatchelse inside a tryfinally.
+    # Check its clauses separately, even if the cleanup is optimized away.
+    # A scope alone (as in `@with`) requires no cleanup code.
+    check_jumps = head(ex) === :tryfinally && (isnothing(scope) || has_finally_block)
+    try_val = if check_jumps && head(try_block) === :trycatchelse
+        compile_try(ctx, try_block, needs_value, false, true)
+    else
+        compile_try_clause(ctx, try_block, needs_value, false, check_jumps || protected, "a `try`")
+    end
     # Exception handler block postfix
     if isnothing(else_block)
         if in_tail_pos
@@ -631,7 +659,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         emit(ctx, @ast ctx ex [:leave handler_token])
         pop!(ctx.handler_token_stack)
         # Else block code
-        else_val = compile(ctx, else_block, needs_value, in_tail_pos)
+        else_val = compile_try_clause(ctx, else_block, needs_value, in_tail_pos, protected, "an `else`")
         if !in_tail_pos
             if needs_value && !isnothing(else_val)
                 emit_assignment(ctx, else_val, try_result, else_val)
@@ -687,7 +715,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     else
         @assert !isnothing(catch_block)
         push!(ctx.catch_token_stack, handler_token)
-        catch_val = compile(ctx, catch_block, needs_value, in_tail_pos)
+        catch_val = compile_try_clause(ctx, catch_block, needs_value, in_tail_pos, protected, "a `catch`")
         if !isnothing(try_result) && !isnothing(catch_val)
             emit_assignment(ctx, catch_val, try_result, catch_val)
         end
