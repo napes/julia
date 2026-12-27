@@ -9,7 +9,15 @@ include(joinpath(@__DIR__,"../Compiler/test/irutils.jl"))
 # sufficient to catch segfault bugs.
 
 module ReflectionTest
+include("type_properties.jl")
 using Test, Random
+
+@testset "Base uses getfield for type metadata" begin
+    audit = TypeProperties.scan()
+    @test audit.ordinary > 0 # the scan saw real property calls
+    @test isempty(audit.failed)
+    @test isempty(audit.definite)
+end
 
 function test_ir_reflection(freflect, f, types)
     @test !isempty(freflect(f, types))
