@@ -164,6 +164,23 @@ lcm(a::Real, b::Real, c::Real...) = lcm(a, lcm(b, c...))
 gcd(a::T, b::T) where T<:Real = throw(MethodError(gcd, (a,b)))
 lcm(a::T, b::T) where T<:Real = throw(MethodError(lcm, (a,b)))
 
+# The magnitude of typemin(T) may be an intermediate gcd. Only the final
+# gcd must fit in T, so keep magnitudes unsigned throughout the reduction.
+function _gcd_magnitudes(::Type{T}, xs) where {T<:BitInteger}
+    U = unsigned(T)
+    g = zero(U)
+    for x in xs
+        g = gcd(g, U(uabs(x)))
+        isone(g) && return one(T)
+    end
+    g > typemax(T) && throw(OverflowError("gcd overflows the result type"))
+    return T(g)
+end
+
+function gcd(a::BitInteger, b::BitInteger, c::BitInteger, xs::BitInteger...)
+    return _gcd_magnitudes(promote_typeof(a, b, c, xs...), (a, b, c, xs...))
+end
+
 gcd(abc::AbstractArray{<:Real}) = reduce(gcd, abc; init=zero(eltype(abc)))
 function lcm(abc::AbstractArray{<:Real})
     # Using reduce with init=one(eltype(abc)) is buggy for Rationals.
@@ -177,6 +194,8 @@ function lcm(abc::AbstractArray{<:Real})
 end
 
 function gcd(abc::AbstractArray{<:Integer})
+    T = eltype(abc)
+    isconcretetype(T) && T <: BitInteger && return _gcd_magnitudes(T, abc)
     a = zero(eltype(abc))
     for b in abc
         a = gcd(a, b)

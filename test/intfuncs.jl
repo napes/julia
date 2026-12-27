@@ -180,6 +180,22 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     end
 end
 
+@testset "gcd may shrink after the signed minimum" begin
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        m, z, u = typemin(T), zero(T), one(T)
+        for xs in ((u,m,z), (m,z,u), (z,m,u), (m,m,T(6)), (m,m,z,z,T(4)))
+            expected = T(foldl(gcd, big.(xs)))
+            @test gcd(xs...) === expected
+            @test gcd(collect(xs)) === expected
+        end
+        @test gcd(T[m, T(2)]) === T(2)
+        @test_throws OverflowError gcd(m,z,m)
+        @test_throws OverflowError gcd(T[m,z,m])
+    end
+    @test gcd(Int16(1), typemin(Int8), Int8(0)) === Int16(1)
+    @test gcd(UInt8(0), typemin(Int8), Int8(0)) === UInt8(128)
+end
+
 @testset "gcd/lcm for arrays" begin
     for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128, BigInt)
         @test gcd(T[]) ⟷ T(0)
