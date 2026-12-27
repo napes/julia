@@ -672,15 +672,16 @@
                                (generated_only-meta? x))))
           stmts))
 
-;; keep only sparams used by `expr` or other sparams
+;; A bound can refer to earlier parameters. Walk backwards so only bounds
+;; of parameters we actually keep can introduce further dependencies.
 (define (filter-sparams expr sparams)
   (let loop ((filtered '())
-             (params   sparams))
+             (params   (reverse sparams)))
     (cond ((null? params)
-           (reverse! filtered))
+           filtered)
           ((or (expr-contains-eq (caar params) expr)
                (any (lambda (v) (expr-contains-eq (caar params) v))
-                    (cdr params)))
+                    filtered))
            (loop (cons (car params) filtered) (cdr params)))
           (else
            (loop filtered (cdr params))))))

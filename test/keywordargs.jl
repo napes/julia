@@ -140,6 +140,10 @@ end
     @test kwlocal(k=2.0) === (1, 2.0, Float64)
     @test kwlocal(3; k=4) === (3, 4, Int)
 
+    # A bound on another keyword-only parameter cannot bind T either.
+    kwbound(; k::S, y::T) where {T,S<:AbstractVector{T}} = (y, T)
+    @test kwbound(k=[1], y=1) === (1, Int)
+
     kwf6(x; k::T=1) where {T} = T
     @test kwf6(1) === Int
     @test kwf6(1;k=2.5) === Float64
