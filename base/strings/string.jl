@@ -414,7 +414,7 @@ const _UTF8_DFA_INVALID = _UTF8DFAState(10) # If the state machine is ever in th
 # The dfa step is broken out so that it may be used in other functions. The mask was calculated to work with state shifts above
 @inline _utf_dfa_step(state::_UTF8DFAState, byte::UInt8) = @inbounds (_UTF8_DFA_TABLE[byte+1] >> state) & _UTF8DFAState(0x0000001E)
 
-@inline function _isvalid_utf8_dfa(state::_UTF8DFAState, bytes::AbstractVector{UInt8}, first::Int = firstindex(bytes), last::Int = lastindex(bytes))
+@inline function _isvalid_utf8_dfa(state::_UTF8DFAState, bytes::AbstractVector{UInt8}, first = firstindex(bytes), last = lastindex(bytes))
     for i = first:last
        @inbounds state = _utf_dfa_step(state, bytes[i])
     end
@@ -455,25 +455,22 @@ function byte_string_classify(bytes::AbstractVector{UInt8})
     return _byte_string_classify_nonascii(bytes,start,last)
 end
 
-function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first, last)
     chunk_size = 256
 
     start = first
-    stop = min(last,first + chunk_size - 1)
     state = _UTF8_DFA_ACCEPT
     while start <= last
-        # try to process ascii chunks
-        while state == _UTF8_DFA_ACCEPT
-            _isascii(bytes,start,stop) || break
-            (start = start + chunk_size) <= last || break
-            stop = min(last,stop + chunk_size)
+        # The vector's indices may be unsigned or offset. Clip the last
+        # chunk even if adding its width wrapped around.
+        stop = start + (chunk_size - 1)
+        (stop < start || stop > last) && (stop = last)
+        if state != _UTF8_DFA_ACCEPT || !_isascii(bytes, start, stop)
+            state = _isvalid_utf8_dfa(state, bytes, start, stop)
+            state == _UTF8_DFA_INVALID && return 0
         end
-        # Process non ascii chunk
-        state = _isvalid_utf8_dfa(state,bytes,start,stop)
-        state == _UTF8_DFA_INVALID && return 0
-
-        start = start + chunk_size
-        stop = min(last,stop + chunk_size)
+        stop == last && break
+        start = stop + 1
     end
     return ifelse(state == _UTF8_DFA_ACCEPT,2,0)
 end

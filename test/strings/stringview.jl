@@ -111,6 +111,20 @@
         @test codeunit(s, 3) == b[3]
     end
 
+    @testset "Views with non-Int lengths" begin
+        for T in (UInt, Int128), text in ("", "abc", "å\r\n")
+            bytes = Vector{UInt8}("!" * text * "!")
+            v = view(bytes, T(2):T(length(bytes) - 1))
+            s = StringView(v)
+            @test codeunits(s) === v
+            for f in (ncodeunits, sizeof, isempty, length, lastindex, isvalid, hash)
+                @test f(s) === f(text)
+            end
+            @test chomp(s) == chomp(text)
+            @test map(identity, s) == text
+        end
+    end
+
     @testset "Pointers" begin
         b = Vector{UInt8}("foobar")
         s = StringView(b)

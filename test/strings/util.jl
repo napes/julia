@@ -760,7 +760,10 @@ end
         @test hex2bytes("0123456789abcdefABCDEF") == hex2bytes(arr)
         @test_throws ArgumentError hex2bytes!(arr1, b"") # incorrect arr1 length
         @test hex2bytes(b"") == UInt8[]
-        @test hex2bytes(view(b"012345",1:6)) == UInt8[0x01,0x23,0x45]
+        for T in (Int, UInt, Int128)
+            @test hex2bytes(view(b"012345", T(1):T(6))) == UInt8[0x01,0x23,0x45]
+            @test_throws ArgumentError hex2bytes(view(b"012345", T(1):T(5)))
+        end
         @test begin
             s = view(b"012345ab",1:6)
             d = view(zeros(UInt8, 10),1:3)

@@ -627,6 +627,14 @@ end
     # Issue #11203
     @test isvalid(String, UInt8[]) == true == isvalid("")
 
+    # Views can have non-Int axes. Exercise short inputs, a character across
+    # a chunk boundary and a long ASCII prefix before the first UTF-8 byte.
+    for T in (UInt, Int128), n in (0, 255, 1791)
+        bytes = [fill(0x61, n); 0xe0; 0xa0; 0x80]
+        @test isvalid(String, view(bytes, T(1):T(n + 3)))
+        @test !isvalid(String, view(bytes, T(1):T(n + 2)))
+    end
+
     # Check UTF-8 characters
     # Check ASCII range (true),
     # then single continuation bytes and lead bytes with no following continuation bytes (false)

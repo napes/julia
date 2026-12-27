@@ -82,8 +82,8 @@ function reverse(s::UTF8String)::String
     return out
 end
 
-sizeof(s::StringView) = length(s.data)
-ncodeunits(s::StringView) = length(s.data)
+# A view may have a non-Int length. String indices and code unit counts are Int.
+ncodeunits(s::StringView) = Int(length(s.data))::Int
 codeunit(::StringView) = UInt8
 @propagate_inbounds codeunit(s::StringView, i::Integer) = s.data[i]::UInt8
 codeunits(s::StringView) = s.data
@@ -138,7 +138,7 @@ end
 
 function chomp(s::StringViewAndSub)
     cu = codeunits(s)
-    ncu = length(cu)
+    ncu = ncodeunits(s)
     len = if iszero(ncu)
         0
     else

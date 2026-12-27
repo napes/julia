@@ -971,6 +971,8 @@ end
 @testset "isvalid(String, ::OffsetVector)" begin
     @test !isvalid(String, OffsetVector(UInt8[0xff, 0x61], -1))
     @test isvalid(String, OffsetVector(UInt8[0x61, 0xce, 0xb2], 5))
+    @test isvalid(String, OffsetVector(UInt8[0x61, 0xce, 0xb2], typemax(Int) - 3))
+    @test !isvalid(String, OffsetVector(UInt8[0x61, 0xce], typemax(Int) - 2))
 end
 
 @testset "SecretBuffer! from an OffsetVector" begin
