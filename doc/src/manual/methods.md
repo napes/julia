@@ -911,6 +911,12 @@ to a function, not to any specific method of that function. It depends on the ty
 arguments which method is invoked. When optional arguments are defined in terms of a global variable,
 the type of the optional argument may even change at run-time.
 
+Each positional default runs in its own method. It can read the preceding arguments, but
+a local introduced inside one default does not carry over to the next. For instance,
+`f(x=(t=1), y=t)` looks up the second `t` in the surrounding scope. Also, the partial
+argument list must match a method at each step, even when a method would accept the full
+list of arguments.
+
 Keyword arguments behave quite differently from ordinary positional arguments. In particular,
 they do not participate in method dispatch. Methods are dispatched based only on positional arguments,
 with keyword arguments processed after the matching method is identified.
