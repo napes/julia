@@ -346,6 +346,16 @@ end
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(); end") == (2,2,2)
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(0); end") == (0,2,2)
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(0,0); end") == (0,0,0)
+
+    # The zero-argument wrapper needs none of the static parameters, even
+    # when tracking them takes more than one word of a BitVector.
+    let params = join(("T$i" for i in 1:65), ",")
+        @test_nowarn @test JL.include_string(test_mod, """
+            f_many_sparams(x::Tuple{$params}=ntuple(identity, 65)) where {$params} = T1
+            f_many_sparams()
+            """) === Int
+    end
+
     # defaults containing previous sparams
     @test JL.include_string(test_mod, "(((x::T=1,y=T) where T)->(x,y,T))()") == (1, Int, Int)
     @test JL.include_string(test_mod, "(((x::T=1,y=T) where T)->(x,y,T))(true)") == (true, Bool, Bool)
