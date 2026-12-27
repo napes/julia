@@ -1611,6 +1611,22 @@ end
     @test xy(0,0) == (1,9,9,9,2,0,0)
 end
 
+@testset "static parameters shadowed inside argument types" begin
+    # Only references to the outer T can bind it at positional dispatch.
+    # A let initializer still sees the outer T, even if the body shadows it.
+    @test_nowarn @test JL.include_string(test_mod, """
+    begin
+        f_kw_let(x::(let T=Int; T end)=1; k::T) where T = (x, k, T)
+        f_kw_where(x::(Vector{T} where T)=[1]; k::T) where T = (x, k, T)
+        f_kw_rhs(x::(let T=T; T end); k::T) where T = (x, k, T)
+        f_kw_inner(; x::(Vector{T} where T), k::T) where T = (x, k, T)
+        (f_kw_let(k=2.0), f_kw_where(k=2.0), f_kw_rhs(1; k=2), f_kw_inner(x=[1], k=2.0))
+    end
+    """) == ((1, 2.0, Float64), ([1], 2.0, Float64), (1, 2, Int), ([1], 2.0, Float64))
+    @test_throws TypeError test_mod.f_kw_rhs(1; k=2.0)
+    @test_throws TypeError test_mod.f_kw_inner(x=1, k=2.0)
+end
+
 @testset "sparam in keyword default" begin
     # The keyword default is evaluated in the body method, which carries all
     # of the function's static parameters

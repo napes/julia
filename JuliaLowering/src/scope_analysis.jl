@@ -222,7 +222,7 @@ function resolve_name(ctx, ex; exclude_toplevel_globals=false)
         b = get_binding(ctx, bid)
         if b.kind === :typevar
             # only visible to lifted scopes in the same lambda (we should only
-            # hit this when we filter sparams with `used_typevars`)
+            # hit this when we filter sparams with `select_used_typevars`)
             s0 = ctx.scopes[ctx.scope_stack[end]]
             s0.is_lifted && ctx.scopes[sid].lambda_id == s0.lambda_id || continue
         end

@@ -9,8 +9,8 @@ end
 
 # Translate a :ssavalue node from pre-lowered code into a normal SSA binding.
 # Uses ctx.ssa_mapping to ensure the same external SSA id maps to the same binding.
-function _resolve_ssavalue(ctx::DesugaringContext, ex)
-    binding_id = get!(ctx.ssa_mapping, ex[1].value) do
+function _resolve_ssavalue(ctx::DesugaringContext, ex, id=ex[1].value)
+    binding_id = get!(ctx.ssa_mapping, id) do
         syntax_id(ssavar(ctx, ex))
     end
     binding_ex(ctx, binding_id)
@@ -2410,6 +2410,29 @@ function flatten_wheres(ex::SyntaxTree)
     return ex, tvs
 end
 
+# Give the resolver a private copy of the temporary variables in a desugared
+# annotation. Desugaring it again could, for example, generate new method names.
+function copy_annotation(ctx, ex)
+    head(ex) === :bindingid && return _resolve_ssavalue(ctx, ex, syntax_id(ex))
+    needs_resolution(ex) || return ex
+    mapchildren(e->copy_annotation(ctx, e), ex)
+end
+
+# Once desugared, both a let and a nested where introduce scope blocks.
+# A matching name in one of these may be a new binding. Ask the ordinary
+# resolver whether the annotation reads the enclosing method's type variable.
+function annotation_uses(ctx, ex, name)
+    contains_identifier(ex, name) || return false
+    contains_unquoted(e->head(e) in (:scope_block, :method_defs), ex) || return true
+    local_ctx = DesugaringContext(ctx.layer, Bindings(), Dict{Int,IdTag}(), ctx.world)
+    probe = @ast local_ctx ex [:method_defs (::nothing)
+        [:block [:typevar name (::nothing)]]
+        [:block copy_annotation(local_ctx, ex)]]
+    resolved, _ = resolve_scopes(local_ctx, probe, false, false)
+    # The first scope is the toplevel thunk. The second is our method.
+    get_binding(resolved, resolved.scopes[2].vars[NameKey(name)]).is_read
+end
+
 # Select static parameters which are used in function arguments `arg_types`, or
 # transitively used.
 #
@@ -2417,12 +2440,15 @@ end
 # inferable during dispatch as they may only be part of the bounds of another
 # type. Thus we might get false positives here but we shouldn't get false
 # negatives.
-function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxTree})
+function select_used_typevars(ctx, uses::AbstractVector{SyntaxTree}, typevars::Vector{SyntaxTree})
     used = falses(length(typevars))
     for (i, tv) in enumerate(typevars)
         @jl_assert head(tv) === :_typevar tv
         for u in uses
-            contains_identifier(u, tv[1]) && (used[i] = true)
+            if annotation_uses(ctx, u, tv[1])
+                used[i] = true
+                break
+            end
         end
     end
     # now find transitive uses
@@ -2444,12 +2470,6 @@ function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxT
     end
     return used
 end
-
-used_typevars(uses::Vector{SyntaxTree}, tvs::Vector{SyntaxTree}) =
-    tvs[select_used_typevars(uses, tvs)]
-
-unused_typevars(uses::Vector{SyntaxTree}, tvs::Vector{SyntaxTree}) =
-    tvs[map(!, select_used_typevars(uses, tvs))]
 
 function make_assigns(ctx, ls::Vector{SyntaxTree}, rs::Vector{SyntaxTree})
     out = SyntaxList()
@@ -2553,7 +2573,7 @@ end
 # - one containing the body
 # - possibly one generated method
 function method_def_expr(ctx, src, mtable, sparams, argl, body,
-                         rett=@ast(ctx, src, "Any"::core))
+                         rett=@ast(ctx, src, "Any"::core); wrapper=false)
     @jl_assert length(argl) > 0 src
     @jl_assert head(argl[end]) !== :parameters src argl[end]
     if length(pos_opt_args(argl)) > 0
@@ -2565,6 +2585,7 @@ function method_def_expr(ctx, src, mtable, sparams, argl, body,
     end
     # Needs to be done per method, not per function (may create ssavalues)
     arg_types = mapsyntax(a->expand_forms_2(ctx, a[2]), argl)
+    wrapper && (sparams = sparams[select_used_typevars(ctx, arg_types, sparams)])
     @ast ctx src [:method mtable
         [:call "svec"::core arg_types...]
         [:lambda(body)
@@ -2669,8 +2690,7 @@ function optional_positional_defs(ctx, src, mtable, sparams, argl, body, rett)
         wrapper_body = @ast ctx src [:block [:call mapindex(passed, 1)... default]]
         wrapper_body = prepend_method_metas(ctx, src, wrapper_body, prop_metas)
         push!(methods, method_def_expr(
-            ctx, src, mtable, used_typevars(passed, sparams),
-            passed, wrapper_body))
+            ctx, src, mtable, sparams, passed, wrapper_body; wrapper=true))
         push!(passed, decl)
     end
     if length(passed) < length(argl)
@@ -2748,9 +2768,6 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     # Keep literal keyword names for lookup. Forward write-only placeholders
     # to the body through private locals, just as for positional arguments.
     kw_names = mapsyntax(n -> fix_argname(ctx, n, true), kw_names)
-    # Only positional declarations can bind static parameters at dispatch.
-    # A name in a positional default may be an unrelated local variable.
-    pos_sparams = used_typevars(pos_decls, sparams)
     prop_metas = getmeta(body, :method_metas, nothing)
 
     m1_name = let n = head(mtable) !== :identifier ? "_" : syntax_name(mtable),
@@ -2771,6 +2788,14 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
             SyntaxList(arg1, kw_decls..., restkw..., pos_decls...),
             prepend_function_body(ctx, body, nkw), rett)
     end
+    # Only positional argument types can bind parameters at dispatch.
+    # For generated functions the body method follows the generator.
+    m1 = head(mdefs1) === :block ? mdefs1[end] : mdefs1
+    @jl_assert head(m1) === :method m1
+    kw_types = m1[2][3:2+length(kw_decls)]
+    pos_types = m1[2][end-length(pos_decls)+1:end]
+    pos_used = select_used_typevars(ctx, pos_types, sparams)
+    pos_sparams = sparams[pos_used]
     # (2) nokw methods (one per optarg).  Lowering wouldn't know to call
     # Core.kwcall given no kws in a call, so this method initializes kw defaults
     # and calls the body method.
@@ -2798,13 +2823,13 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         any(d->getmeta(d[1], :nospecialize, false), [kw_decls; restkw]) &&
             setmeta!(arg2_name, :nospecialize, true)
         tempslot = newsym(ctx, kws, "#kwtmp#")
-        keyword_only_spnames = mapindex(unused_typevars(pos_decls, sparams), 1)
+        keyword_only_spnames = mapindex(sparams[map(!, pos_used)], 1)
 
         kw_assigns = SyntaxList()
-        for (name, sym, decl, default) in zip(kw_names, kw_syms, kw_decls, kw_defaults)
+        for (name, sym, decl, default, typ) in zip(kw_names, kw_syms, kw_decls, kw_defaults, kw_types)
             get_kw = @ast ctx decl [:call "getfield"::core arg2_name sym]
             if !is_core_Any(decl[2]) &&
-                    !contains_identifier(decl[2], keyword_only_spnames)
+                    !any(n -> annotation_uses(ctx, typ, n), keyword_only_spnames)
                 # static parameters don't have values yet, so don't assert the
                 # declared kw type here if it contains any static params.  bad
                 # types will trigger a MethodError when calling body instead.
