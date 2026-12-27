@@ -2696,3 +2696,16 @@ let g(f) = @noinline f()
     end
     @test total([1, 2]) == 3
 end
+
+# the search for a safe definition reaches a `catch` block
+let
+    function f(v, i)
+        t = 0
+        for j in 1:3; t = i; end
+        ok = isassigned(v, i)
+        g = () -> t
+        return ok ? t : 0
+    end
+    @test length(code_typed(f, (Vector{Int}, Int32))) == 1
+    @test f([1, 2], Int32(1)) == 1
+end

@@ -142,6 +142,8 @@ function has_safe_def(
         pred = pop!(worklist)
         # if this block has already been examined, bail out to avoid infinite cycles
         pred in seen && return false
+        # the way into a `catch` block is written as block 0
+        pred == 0 && return false
         idx = last(ir.cfg.blocks[pred].stmts)
         # NOTE `idx` isn't a load, thus we can use inclusive condition within the `find_def_for_use`
         def, _, _ = find_def_for_use(ir, domtree, allblocks, du, idx, true)

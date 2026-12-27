@@ -9347,3 +9347,8 @@ let W = Union{A,B} where {A<:Int,B<:Int} # W == Int, but W !== Int
 end
 
 end # module inference
+
+# the order of a `getglobal` can be a partly known struct
+struct NotAnOrder; a; b::Int; end
+@test length(Base.return_types(x -> getglobal(Main, :sin, NotAnOrder(x, 1)), (Int,))) == 1
+@test TypeError <: Base.infer_exception_type(x -> getglobal(Main, :sin, NotAnOrder(x, 1)), (Int,))

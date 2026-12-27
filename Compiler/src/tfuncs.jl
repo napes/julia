@@ -3824,6 +3824,7 @@ end
 
 function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     if !(o isa Const)
+        o = widenconst(o)
         if o === Symbol
             return ConcurrencyViolationError
         elseif !hasintersect(o, Symbol)
