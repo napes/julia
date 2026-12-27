@@ -3187,6 +3187,14 @@ end
     Tuple{Tuple{Integer},Any},
     Tuple{Tuple{Integer},Tuple{T3,T3}} where {T3<:Tuple{Any}}
 )
+# A failed diagonal match must leave the next union arm unconstrained.
+let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
+    B = Ref{Union{Tuple{Tuple{S,S} where S<:R,Ref{R},Int},Tuple{Tuple{R,R},Ref{R},Integer}}} where R
+    @test A <: B
+    @test applicable((::Ref{<:B}) -> nothing, Base.RefValue{A}())
+    @test !(A{Int} <: B{Int8})
+end
+
 # JETLS#509 — inference hang with Union-bounded parametric types
 # subtype_ccheck leaked right-side Union choices into the shared
 # Runions statestack, causing exponential state iteration when

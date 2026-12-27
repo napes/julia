@@ -475,8 +475,8 @@ static int current_env_length(jl_stenv_t *e)
 
 // Per-var saved env layout:
 // [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned,
-//  inv_certainty, alt_occurs, arm_occurs, ident_eq, lb_varies].
-#define JL_SAVEDENV_BYTES_PER_VAR 14
+//  inv_certainty, alt_occurs, arm_occurs, ident_eq, lb_varies, concrete].
+#define JL_SAVEDENV_BYTES_PER_VAR 15
 
 // Combined covariance count used for diagonal-rule decisions: the max of the
 // counter for the current consistency-check scope and the largest count
@@ -491,7 +491,7 @@ typedef struct {
     int8_t *buf;
     int rdepth;
     int diverged;
-    int8_t _space[112]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
+    int8_t _space[8 * JL_SAVEDENV_BYTES_PER_VAR];
     jl_gcframe_t gcframe;
     jl_value_t *roots[24]; // == 8 * 3 (lb, ub, innervars)
 } jl_savedenv_t;
@@ -555,6 +555,7 @@ static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
         se->buf[j++] = v->arm_occurs;
         se->buf[j++] = v->ident_eq;
         se->buf[j++] = v->lb_varies;
+        se->buf[j++] = v->concrete;
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -666,6 +667,7 @@ static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPO
         v->arm_occurs = se->buf[j++];
         v->ident_eq = se->buf[j++];
         v->lb_varies = se->buf[j++];
+        v->concrete = se->buf[j++];
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -6238,20 +6240,18 @@ static int unionall_always_cov(jl_unionall_t *u, jl_param_pos_t param) JL_NOTSAF
                                 never_occurs_in_inside_ub(u->body, u->var));
 }
 
-// Record what `restore_env` does not reset: whether each variable is concrete,
-// and how many inner variables it has.
-static void snapshot_env_extra(jl_stenv_t *e, int8_t *concrete, size_t *ninner) JL_NOTSAFEPOINT
+// Saving the innervars array does not snapshot its length.
+static void snapshot_env_extra(jl_stenv_t *e, size_t *ninner) JL_NOTSAFEPOINT
 {
     int i = 0;
     for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
-        concrete[i] = v->concrete;
         ninner[i] = v->innervars ? jl_array_nrows(v->innervars) : 0;
     }
 }
 
 // Whether every variable in `e` has the bounds `se` saved and is otherwise as
 // `snapshot_env_extra` found it.
-static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const int8_t *concrete, const size_t *ninner) JL_NOTSAFEPOINT
+static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const size_t *ninner) JL_NOTSAFEPOINT
 {
     jl_value_t **roots = NULL;
     if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
@@ -6263,7 +6263,8 @@ static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const int8_t *c
     int i = 0;
     for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
         if (v->lb != roots[3*i] || v->ub != roots[3*i + 1] || (jl_value_t*)v->innervars != roots[3*i + 2] ||
-            v->concrete != concrete[i] || (v->innervars ? jl_array_nrows(v->innervars) : 0) != ninner[i])
+            v->concrete != se->buf[JL_SAVEDENV_BYTES_PER_VAR*i + 14] ||
+            (v->innervars ? jl_array_nrows(v->innervars) : 0) != ninner[i])
             return 0;
     }
     return 1;
@@ -6286,9 +6287,8 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     JL_GC_PUSH4(&res, &vb.lb, &vb.ub, &vb.innervars);
     save_env(e, &se, 1);
     int envlen = current_env_length(e);
-    int8_t *outer_concrete = (int8_t*)alloca(envlen);
     size_t *outer_ninner = (size_t*)alloca(envlen * sizeof(size_t));
-    snapshot_env_extra(e, outer_concrete, outer_ninner);
+    snapshot_env_extra(e, outer_ninner);
     int noinv = !body_occurs_inv;
     if (is_leaf_typevar(u->var) && noinv && unionall_always_cov(u, param))
         vb.constraintkind = 1;
@@ -6316,7 +6316,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
             vb.max_offset == -1 && vb.innervars == NULL && !vb.pinned && !vb.widened_to_kind &&
             !vb.lb_certainty && !vb.lb_required && !vb.lb_spell &&
             vb.lb == u->var->lb && vb.ub == u->var->ub &&
-            env_unchanged_since(e, &se, outer_concrete, outer_ninner))
+            env_unchanged_since(e, &se, outer_ninner))
             reintersection = 0;
         if (reintersection) {
             if (constraint1 == 1) {
@@ -7296,6 +7296,9 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
         // and only canonical if every merged branch bound a canonical spelling
         if (v->ident_eq)
             me->buf[m+12] = 1;
+        // A merged branch requires a concrete binding only if all arms do.
+        if (!v->concrete)
+            me->buf[m+14] = 0;
         m = m + JL_SAVEDENV_BYTES_PER_VAR;
         n = n + 3;
         v = v->prev;
