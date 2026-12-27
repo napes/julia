@@ -595,6 +595,33 @@ end
         @test intersect(typemin(Int):2:typemax(Int),reverse(typemin(Int):2:typemax(Int))) == typemin(Int):2:typemax(Int)
 
         @test intersect(UnitRange(1, 2), 3) === UnitRange(3, 2)
+
+        # differences and multiples of the steps that don't fit in the type
+        @test intersect(UInt(5):UInt(10), UInt(1):UInt(3):UInt(20)) === UInt(7):UInt(3):UInt(10)
+        @test intersect(UInt(5):UInt(3):UInt(26), UInt(2):UInt(5):UInt(40)) === UInt(17):UInt(15):UInt(17)
+        @test isempty(intersect(0x00:0x00, 0x01:0x01:0x00))
+        @test isempty(intersect(0x00:0x00, 0x01:0x02:0x01))
+        @test intersect(Int8(-100):Int8(100), Int8(-120):Int8(7):Int8(125)) == -99:7:97
+        @test intersect(0x00:0xfb:0xfb, 0x00:0xf1:0xf1) == [0x00]
+        @test_throws InexactError intersect(Int8(80):Int8(-6):Int8(-124), Int8(80):Int8(-44):Int8(-96)) # its step is -132
+        for T in (Int8, UInt8)
+            starts = T[typemin(T), typemin(T) + 1, 0, 9, typemax(T) - 5, typemax(T)]
+            steps = T <: Signed ? T[1, 6, 9, 100, -1, -6, -9, -100] : T[1, 6, 9, 100, 200]
+            ranges = [StepRange(a, d, b) for a in starts for d in steps for b in starts]
+            for r in ranges[1:11:end]
+                @test all(ranges) do s
+                    common = filter(in(s), collect(r))
+                    length(common) > 1 && abs(Int(common[2]) - Int(common[1])) > typemax(T) ||
+                        collect(intersect(r, s)) == common
+                end
+            end
+            for a in starts, b in starts
+                @test all(ranges) do s
+                    common = filter(in(s), a:b)
+                    collect(intersect(a:b, s)) == common && sort!(collect(intersect(s, a:b))) == common
+                end
+            end
+        end
         @test intersect(UnitRange(1, 2), UnitRange(1, 5), UnitRange(3, 7), UnitRange(4, 6)) === UnitRange(4, 2)
 
         @test intersect(1:3, 2) === intersect(2, 1:3) === 2:2

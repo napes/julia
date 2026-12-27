@@ -1226,8 +1226,64 @@ intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)),
 
 intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
 
+# The first and the last common element and the least common multiple of the steps, for two
+# ascending ranges of `T` that aren't empty, or `nothing`. The steps are positive. All differences
+# are taken as `U`, which can hold the difference of any two values of `T`.
+function _common_elements(start1::T, step1::U, stop1::T, start2::T, step2::U, stop2::T) where {T<:_RangeWrappingInteger, U<:_RangeWrappingInteger}
+    if start1 > start2
+        start1, step1, start2, step2 = start2, step2, start1, step1
+    end
+    stop = min(stop1, stop2)
+    stop < start2 && return nothing
+    span = (stop % U) - (start2 % U)
+    # Find the smallest `k` for which `start2 + k * step2` is in the first range:
+    # `k * step2 == -(start2 - start1)`, modulo `step1`
+    g = isone(step1) ? step1 : gcd(step1, step2)
+    d, unaligned = divrem((start2 % U) - (start1 % U), g)
+    iszero(unaligned) || return nothing
+    m = div(step1, g)
+    k = isone(m) ? zero(U) : rem(widemul(m - rem(d, m), invmod(div(step2, g), m)), m) % U
+    k > div(span, step2) && return nothing
+    lo = start2 + (k * step2) % T
+    span -= k * step2
+    step = widemul(m, step2)
+    return lo, step, step > span ? lo : lo + (span - rem(span, step % U)) % T
+end
+
+function _intersect_steprange(r, s, ::Type{T}, ::Type{S}) where {T<:_RangeWrappingInteger, S<:_RangeWrappingInteger}
+    U = unsigned(promote_type(T, S))
+    if !isempty(r) && !isempty(s)
+        start1, step1, stop1 = first_step_last_ascending(r)
+        start2, step2, stop2 = first_step_last_ascending(s)
+        c = _common_elements(T(start1), step1 % U, T(stop1), T(start2), step2 % U, T(stop2))
+        if c !== nothing
+            lo, a, hi = c
+            # the step doesn't matter if there is only one element
+            step12 = lo == hi && a > typemax(S) ? one(S) : S(a)
+            return step(r) < zero(step(r)) ? StepRange{T,S}(hi, -step12, lo) : StepRange{T,S}(lo, step12, hi)
+        end
+    end
+    # An empty range ends before its start, so it can't start at the first value of `T`
+    step12 = S(r isa StepRange ? step(r) : step(s))
+    if step12 < zero(S)
+        start = min(T(first(r)), typemax(T) - one(T))
+        return StepRange{T,S}(start, step12, start + one(T))
+    else
+        start = max(T(first(r)), typemin(T) + one(T))
+        return StepRange{T,S}(start, step12, start - one(T))
+    end
+end
+
+# Whether `T` has each value of both
+_promotes_exactly(::Type{A}, ::Type{B}) where {A<:_RangeWrappingInteger, B<:_RangeWrappingInteger} =
+    promote_type(A, B) <: BitSigned || (A <: BitUnsigned && B <: BitUnsigned)
+_promotes_exactly(::Type, ::Type) = false
+
 function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
     T = promote_type(eltype(r), eltype(s))
+    if _promotes_exactly(eltype(r), eltype(s)) && step(s) isa BitInteger
+        return _intersect_steprange(r, s, T, typeof(step(s)))
+    end
     if isempty(s)
         StepRange{T}(first(r), +step(s), first(r)-step(s))
     else
@@ -1240,6 +1296,7 @@ function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
     end
 end
 
+first_step_last_ascending(r::AbstractUnitRange) = first(r), step(r), last(r)
 function first_step_last_ascending(r::StepRange)
     if step(r) < zero(step(r))
         last(r), -step(r), first(r)
@@ -1259,6 +1316,9 @@ end
 function intersect(r::StepRange, s::StepRange)
     T = promote_type(eltype(r), eltype(s))
     S = promote_type(typeof(step(r)), typeof(step(s)))
+    if _promotes_exactly(eltype(r), eltype(s)) && _promotes_exactly(typeof(step(r)), typeof(step(s)))
+        return _intersect_steprange(r, s, T, S)
+    end
     if isempty(r) || isempty(s)
         return StepRange{T,S}(first(r), step(r), first(r)-step(r))
     end
