@@ -1638,8 +1638,9 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         end
         ir = complete(compact)
         # remove any use that has been optimized away by the DCE
-        for (_, defuse) in values(defuses)
+        for (mid, defuse) in values(defuses)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
+            filter!(i -> ir[SSAValue(i)][:stmt] !== nothing, mid)
         end
         sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
         return ir
