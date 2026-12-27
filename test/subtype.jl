@@ -4483,3 +4483,31 @@ let A = Tuple{T,S} where {T<:Union{Int,Float64}, S<:T}, B = Tuple{T,T} where T<:
     @test (Tuple{T,T} where T<:Union{Int,Float64}) <: B
     @test B <: B
 end
+
+# a variable from outside of an invariant constructor can cover one that is bound inside
+let L = Type{Tuple{Union{A,T}, A} where A} where T
+    for R in (Type{Tuple{Union{S,T}, S}} where {T,S}, Type{Tuple{S,S}} where S,
+              Type{Tuple{S,T}} where {S,T}, Type{Tuple{Any,S}} where S, Type{Tuple{Union{S,Int}, S}} where S)
+        X = Type{Tuple{Any,Any}}
+        @test X <: L && X <: R
+        @test X <: typeintersect(L, R)
+        @test X <: typeintersect(R, L)
+    end
+end
+let X = Vector{Tuple{Float64,Float64}}
+    @test X <: typeintersect(Vector{Tuple{B,B} where B<:A} where A, Vector{Tuple{Float64,A}} where A)
+end
+# but not if the inner one stands for concrete types only
+@testintersect(Type{Tuple{A,A} where A}, Type{Tuple{S,S}} where S, Union{})
+@testintersect(Type{Tuple{A,A} where A<:Real}, Type{Tuple{S,T}} where {S,T}, Union{})
+@testintersect(Ref{Tuple{Vararg{A}} where A}, Ref{Tuple{Vararg{A}}} where A, Union{})
+# nor below another invariant constructor, or if it is a count
+@testintersect(Type{Tuple{Vector{A},A} where A}, Type{Tuple{Vector{S},S}} where S, Union{})
+@testintersect(Type{Tuple{Vararg{Int,N}} where N}, Type{Tuple{Vararg{Int,M}}} where M, Union{})
+@testintersect(Type{Array{Int,N} where N}, Type{Array{Int,M}} where M, Union{})
+# a tail that no single type covers can still be empty
+let L = Ref{Tuple{Int, Vararg{A,N}} where A} where N, R = Ref{Tuple{Int, Vararg{T,N}}} where {T,N}
+    f(::Ref{Tuple{Int, Vararg{T,N}}}) where {T,N} = 1
+    @testintersect(L, R, Ref{Tuple{Int}})
+    @test length(methods(f, Tuple{L})) == 1
+end

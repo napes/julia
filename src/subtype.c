@@ -284,6 +284,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // spelling in each instance that makes it
     int intersection;         // true iff subtype is being called from intersection
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
+    int counted_tail;         // true while intersecting the elements of a tail with a length `N`
     int ignore_lb_required;   // true while checking a variable's declared bound
     int instance_envout;      // true iff `envout` must hold for every instance of an
                               // abstract left side, i.e. for every dispatch tuple
@@ -4201,6 +4202,15 @@ static void note_union_match(jl_value_t *x, jl_value_t *u, jl_stenv_t *e) JL_CAN
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+    if (e->intersection && x != y && jl_is_typevar(x)) {
+        // a variable that the intersection has found already is compared as the type that it is
+        jl_varbinding_t *xx = lookup(e, (jl_tvar_t*)x);
+        if (xx != NULL && xx->existential && xx->lb == xx->ub && jl_is_type(xx->lb) &&
+            !jl_has_free_typevars(xx->lb)) {
+            record_var_occurrence(xx, e, param);
+            x = xx->lb;
+        }
+    }
     if (jl_is_uniontype(x)) {
         if (obviously_egal(x, y))
             return 1;
@@ -5032,6 +5042,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->value_descent = 0;
     e->intersection = 0;
     e->triangular = 0;
+    e->counted_tail = 0;
     e->ignore_lb_required = 0;
     e->instance_envout = 0;
     e->diverged = 0;
@@ -7044,9 +7055,12 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
     // simulate the possibility of multiple arguments, which is needed
     // to implement the diagonal rule correctly.
-    if (intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
-        return jl_bottom_type;
-    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    int counted_tail = e->counted_tail;
+    e->counted_tail |= xp2 != NULL || yp2 != NULL;
+    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param);
+    if (ii != jl_bottom_type)
+        ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    e->counted_tail = counted_tail;
     if (ii == jl_bottom_type)
         return jl_bottom_type;
     if (!xp2 && !yp2) {
@@ -7578,7 +7592,18 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                 if (xx && yy && xx->depth0 != yy->depth0) {
                     record_var_occurrence(xx, e, param);
                     record_var_occurrence(yy, e, param);
-                    return subtype_in_env(yy->ub, yy->lb, e) ? y : jl_bottom_type;
+                    if (subtype_in_env(yy->ub, yy->lb, e))
+                        return y;
+                    // `x` is bound inside of the invariant constructor and `y` outside. So `y` is
+                    // a single type and has to cover each choice of `x`, as in `subtype`. That can
+                    // only be the declared bound of `x`, or what the variables in it are bounded by
+                    // now, and `intersect_invariant` checks if it fits. Where it needn't, since the
+                    // tail with this element can also be empty, leave it at that.
+                    jl_value_t *cover = jl_has_free_typevars(xx->var->ub) ? xx->ub : xx->var->ub;
+                    if (e->invdepth != xx->depth0 || xx->depth0 < yy->depth0 || e->counted_tail ||
+                        jl_has_free_typevars(cover))
+                        return jl_bottom_type;
+                    return intersect_var((jl_tvar_t*)y, cover, e, !R, param);
                 }
                 if (xub == xlb && jl_is_typevar(xub) && xub != x) {
                     record_var_occurrence(xx, e, param);
