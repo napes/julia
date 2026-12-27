@@ -429,6 +429,26 @@ end
 
     # "result is beyond the range of type of the base"
     @test_throws OverflowError nextpow(Int8(3), 82)
+    @test_throws OverflowError nextpow(Int8(7), Int8(127))
+    @test_throws OverflowError nextpow(Int8(17), 18.0)
+    @test_throws OverflowError nextpow(UInt8(17), 18)
+    @test_throws OverflowError nextpow(UInt64(3), UInt64(3)^40 + 1)
+    @test nextpow(Int8(17), big(18)) == big(289)
+
+    # Independent exact powers. Check the type and every overflow as well.
+    for T in (Int8, UInt8), a in T(3):typemax(T)
+        p = big(1)
+        for x in one(T):typemax(T)
+            while p < x
+                p *= a
+            end
+            if p > typemax(T)
+                @test_throws OverflowError nextpow(a, x)
+            else
+                @test nextpow(a, x) === T(p)
+            end
+        end
+    end
 end
 
 @testset "ndigits/ndigits0z" begin

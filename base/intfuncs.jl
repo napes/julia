@@ -655,6 +655,17 @@ function nextpow(a::Real, x::Real)
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     x <= 1 && return one(a)
     n = ceil(Integer,log(a, x))
+    if a isa BitInteger && n isa BitInteger
+        x > typemax(a) &&
+            throw(DomainError(x,"argument is beyond the range of type of the base"))
+        # A wrapped power can exceed both the preceding power and x. Check
+        # the products themselves, including the correction for a rounded log.
+        p = checked_pow(a, max(0, n-1))
+        while p < x
+            p = checked_mul(p, a)
+        end
+        return p
+    end
     # round-off error of log can go either direction, so need some checks
     p = a^(n-1)
     hastypemax(typeof(p)) && x > typemax(p) &&
