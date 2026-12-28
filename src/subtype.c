@@ -2312,7 +2312,11 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         else if (jl_is_typevar(vb.lb)) {
             jl_tvar_t *v = (jl_tvar_t*)vb.lb;
             jl_varbinding_t *vlb = lookup(e, v);
-            if (vlb)
+            if (vlb && vlb->existential && vlb->lb != jl_bottom_type && jl_is_type(vlb->lb) &&
+                !jl_has_free_typevars(vlb->lb) &&
+                !is_leaf_bound(widen_Type_if_concrete(vlb->lb, e, NULL, e->intersection)))
+                ans = 0; // a lower bound only grows, so this one never becomes concrete
+            else if (vlb)
                 vlb->concrete = 1;
         }
         else if (!is_leaf_bound(concrete_lb)) {
