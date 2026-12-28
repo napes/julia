@@ -3195,6 +3195,16 @@ let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
     @test !(A{Int} <: B{Int8})
 end
 
+# An arm of an intersection keeps what another one has found out about a variable
+let V = Pair{Tuple{Vararg{Int}},Int},
+    X = Pair{Tuple{Vararg{S}},S} where S,
+    Y = Pair{Union{(Tuple{A,Vararg{B}} where Int<:B<:Union{Int,A}),(Tuple{Vararg{B}} where B<:A)},A} where Int<:A<:Union{Int,Float64}
+    @test V <: X
+    @test V <: Y
+    @test V <: typeintersect(X, Y)
+    @test_broken V <: typeintersect(Y, X)
+end
+
 # An outer variable whose lower bound is abstract can't become concrete. Without that rule this
 # tried every combination of the choices.
 let I = Tuple{Vararg{Union{Integer,A}}} where A,

@@ -667,7 +667,11 @@ static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPO
         v->arm_occurs = se->buf[j++];
         v->ident_eq = se->buf[j++];
         v->lb_varies = se->buf[j++];
-        v->concrete = se->buf[j++];
+        // An intersection keeps this for all arms of a union. Otherwise it can lose the tie of
+        // such a variable to an inner one, and with it values that are in both types.
+        int8_t concrete = se->buf[j++];
+        if (!e->intersection)
+            v->concrete = concrete;
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -7303,9 +7307,6 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
         // and only canonical if every merged branch bound a canonical spelling
         if (v->ident_eq)
             me->buf[m+12] = 1;
-        // A merged branch requires a concrete binding only if all arms do.
-        if (!v->concrete)
-            me->buf[m+14] = 0;
         m = m + JL_SAVEDENV_BYTES_PER_VAR;
         n = n + 3;
         v = v->prev;
