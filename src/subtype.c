@@ -2901,14 +2901,15 @@ static int has_only_own_typevars(jl_value_t *x, jl_stenv_t *e) JL_NOTSAFEPOINT
 
 // Whether `x` is a tuple of any length that may lie in the union `y` but in no one member of it, and
 // one of them has free type variables. This is not tried if both have, except for those of `x` alone,
-// since that can take very many steps. A member that has all the longer tuples in `x` has the
+// since that can take very many steps, or in the short queries of an intersection. A member that has all the longer tuples in `x` has the
 // shorter ones too, down to where its own `Vararg` starts. So some `Vararg` has to start later than
 // the one in `x`, and other members have to have each of the lengths between.
 static int splits_free_vararg(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
     if (!jl_is_uniontype(y) || !has_unbound_vararg(x) ||
         (!jl_has_free_typevars(x) && !jl_has_free_typevars(y)) ||
-        (jl_has_free_typevars(x) && jl_has_free_typevars(y) && !has_only_own_typevars(x, e)))
+        (!e->intersection && jl_has_free_typevars(x) && jl_has_free_typevars(y) &&
+         !has_only_own_typevars(x, e)))
         return 0;
     size_t nfixed = jl_nparams(x) - 1, most = union_max_vararg_start(y);
     if (nfixed >= most || most - nfixed > MAX_VARARG_SPLITS ||
@@ -4406,7 +4407,7 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
         if (jl_is_unionall(x))
             return subtype_unionall(y, (jl_unionall_t*)x, e, 0, param);
         // this is one more choice on the right, and it is only tried when the search without it
-        // has failed (see `forall_exists_subtype`)
+        // has failed (see `forall_exists_subtype` and `intersect_invariant`)
         if (splits_free_vararg(x, y, e)) {
             if (e->split_vararg < 2)
                 e->split_vararg = 1;
@@ -5744,6 +5745,7 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     init_stenv(&e2, NULL, 0);
     e2.vars = e->vars;
     e2.intersection = e->intersection;
+    e2.split_vararg = e->split_vararg == 2 ? 2 : 0;
     e2.invdepth = e->invdepth;
     e2.envsz = e->envsz;
     e2.envout = e->envout;
@@ -5755,6 +5757,8 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.Loffset = e->Loffset;
     e2.offset_ignored = e->offset_ignored;
     int sub = forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    if (e->split_vararg == 0)
+        e->split_vararg = e2.split_vararg;
     free_stenv(&e2);
     return sub;
 }
@@ -7479,6 +7483,20 @@ static jl_value_t *intersect_sub_datatype(jl_datatype_t *xd, jl_datatype_t *yd, 
     return (jl_value_t*)xd;
 }
 
+// Whether `x` and `y` can be equal in `e`, whose state is `se` before and after
+static int equal_in_env_existential(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_savedenv_t *se) JL_CANSAFEPOINT
+{
+    int equal = subtype_in_env_existential(x, y, e);
+    restore_env(e, se, 1);
+    if (equal) {
+        flip_offset(e);
+        equal = subtype_in_env_existential(y, x, e);
+        flip_offset(e);
+        restore_env(e, se, 1);
+    }
+    return equal;
+}
+
 static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
 {
     if (e->Loffset == 0 && !jl_has_free_typevars(x) && !jl_has_free_typevars(y)) {
@@ -7503,16 +7521,18 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     jl_savedenv_t se;
     JL_GC_PUSH1(&ii);
     save_env(e, &se, 1);
-    if (!subtype_in_env_existential(x, y, e))
-        ii = NULL;
-    else {
-        restore_env(e, &se, 1);
-        flip_offset(e);
-        if (!subtype_in_env_existential(y, x, e))
-            ii = NULL;
-        flip_offset(e);
+    int split_vararg = e->split_vararg;
+    if (split_vararg == 1)
+        e->split_vararg = 0;
+    int equal = equal_in_env_existential(x, y, e, &se);
+    if (!equal && e->split_vararg == 1) {
+        // Some tuple of any length may lie in a union without being in one member
+        e->split_vararg = 2;
+        equal = equal_in_env_existential(x, y, e, &se);
     }
-    restore_env(e, &se, 1);
+    e->split_vararg = split_vararg;
+    if (!equal)
+        ii = NULL;
     free_env(&se);
     JL_GC_POP();
     return ii;

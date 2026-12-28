@@ -3391,6 +3391,23 @@ let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
     @test !(A{Int} <: B{Int8})
 end
 
+# An intersection also has to see that a tuple of any length lies in a union as a whole
+f_split_isect(::Any) = "other"
+f_split_isect(::Ref{Ref{Tuple{Vararg{S}}}}) where S = 1
+let V = Base.RefValue{Ref{Tuple}}
+    for Y in (Ref{Ref{Union{Tuple{Vararg{B}} where B,Tuple{A,Vararg{A}}}}} where A,
+              Ref{Ref{Union{Tuple{Vararg{B}} where B<:A,Tuple{A,Any,Vararg{A}}}}} where A,
+              Ref{Ref{Union{Tuple{Vararg{B}} where B<:A,Tuple{Any,Vararg{A}},Tuple{}}}} where A)
+        X = Ref{Ref{Tuple{Vararg{S}}}} where S
+        @test V <: X
+        @test V <: Y
+        @test V <: typeintersect(X, Y)
+        @test V <: typeintersect(Y, X)
+        g = @eval r -> f_split_isect(r[]::$Y)
+        @test Base.invokelatest(g, Ref{Any}(V(Ref{Tuple}(())))) === 1
+    end
+end
+
 # An outer variable whose lower bound is abstract can't become concrete. Without that rule this
 # tried every combination of the choices.
 let I = Tuple{Vararg{Union{Integer,A}}} where A,
