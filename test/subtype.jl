@@ -3391,6 +3391,16 @@ let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
     @test !(A{Int} <: B{Int8})
 end
 
+# An outer variable whose lower bound is abstract can't become concrete. Without that rule this
+# tried every combination of the choices.
+let I = Tuple{Vararg{Union{Integer,A}}} where A,
+    X = Ref{Tuple{Float64,Vararg{I}}},
+    Y = Ref{Tuple{Float64,Vararg{Tuple{Vararg{Union{Integer,A}}}}}} where A
+    @test !(X <: Y)
+    @test !(Y <: X)
+    @test typeintersect(X, Y) !== Union{}
+end
+
 # A successful diagonal match can still fail when the outer variable is checked.
 let X = Tuple{Ref{T},Ref{Tuple{T,T}}} where T,
     Y = Tuple{Ref{R},Ref{Union{Tuple{S,S} where S<:R,Tuple{S,P} where {S<:R,P<:R}}}} where R,
