@@ -1,4 +1,4 @@
-LINEARALGEBRA_BRANCH = release-1.14
-LINEARALGEBRA_SHA1 = bd21c6f10ff3454c2d3c610f94e40ab97e923c76
-LINEARALGEBRA_GIT_URL := https://github.com/JuliaLang/LinearAlgebra.jl.git
-LINEARALGEBRA_TAR_URL = https://api.github.com/repos/JuliaLang/LinearAlgebra.jl/tarball/$1
+LINEARALGEBRA_BRANCH = verne/LinearAlgebra-1.14.0-rc2-patched-6
+LINEARALGEBRA_SHA1 = 1c9e148391e4334a01a31a3d3855813e011b5db6
+LINEARALGEBRA_GIT_URL := https://github.com/napes/julia.git
+LINEARALGEBRA_TAR_URL = https://api.github.com/repos/napes/julia/tarball/$1

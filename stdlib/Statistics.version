@@ -1,4 +1,4 @@
-STATISTICS_BRANCH = master
-STATISTICS_SHA1 = 59c5fece0f641364caf14f91e7d18afc3b33403d
-STATISTICS_GIT_URL := https://github.com/JuliaStats/Statistics.jl.git
-STATISTICS_TAR_URL = https://api.github.com/repos/JuliaStats/Statistics.jl/tarball/$1
+STATISTICS_BRANCH = verne/Statistics-1.14.0-rc2-patched-6
+STATISTICS_SHA1 = 5de94191355677a4a1e7af6b9c841f1c2777fad1
+STATISTICS_GIT_URL := https://github.com/napes/julia.git
+STATISTICS_TAR_URL = https://api.github.com/repos/napes/julia/tarball/$1
