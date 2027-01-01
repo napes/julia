@@ -20,6 +20,8 @@ struct ScopeInfo
     # locals, args, sparams, and explicit globals belonging to this scope.
     # Variables captured from an outer scope are not included.
     vars::Dict{NameKey,IdTag}
+    # The `x` in each `:relayered_global` in this scope
+    relayered_globals::Vector{SyntaxTree}
     # See `LambdaBindings`. Nothing if not a lambda scope.  This is the final
     # collecting place for locals going in to closure conversion.
     locals_capt::Union{Nothing, Dict{IdTag,Bool}}
@@ -47,7 +49,8 @@ function ScopeInfo(ctx, parent_id, ex::SyntaxTree)
     end
     s = ScopeInfo(
         id, parent_id, lambda_id, ex, is_permeable, is_lifted,
-        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), lambda_bindings)
+        Dict{NameKey, SyntaxTree}(), Dict{NameKey,IdTag}(), SyntaxList(),
+        lambda_bindings)
     push!(ctx.scopes, s)
     return s
 end
@@ -126,6 +129,9 @@ function explicit_declare_in_scope!(ctx, scope::ScopeInfo, ex, new_k::Symbol)
             real_k = new_k === :destructured_arg ? :local : new_k
             declare_in_scope!(ctx, scope, ex, real_k)
         end
+    elseif old_k === :argument && new_k in (:local, :destructured_arg) &&
+            getmeta(get_binding(ctx, bid).node_id, :generated_local, false)
+        return bid
     elseif old_k === new_k
         (new_k === :global || new_k === :local) && return bid
         throw(LoweringError(ex, "function $(_var_str(new_k)) name not unique"))
@@ -260,6 +266,8 @@ function _find_scope_decls!(ctx, scope, ex)
         explicit_declare_in_scope!(ctx, scope, ex[1], var_k)
     elseif k === :global && head(ex[1]) === :identifier
         explicit_declare_in_scope!(ctx, scope, ex[1], :global)
+    elseif k === :relayered_global
+        push!(scope.relayered_globals, ex[1])
     elseif k === :function_decl
         k1 = head(ex[1])
         if k1 === :identifier
@@ -326,6 +334,12 @@ function enter_scope!(ctx, ex)
         for c in children(ex)
             _find_scope_decls!(ctx, scope, c)
         end
+    end
+    # `global x` in an old macro declares `x` in the calling module, but other uses
+    # of `x` in this scope are hygienic, and name the global in the macro's module.
+    # If `x` is also declared here as something else, `:relayered_global` throws.
+    for x in scope.relayered_globals
+        haskey(scope.vars, NameKey(x)) || declare_in_scope!(ctx, scope, x, :global)
     end
     push!(ctx.scope_stack, scope.id) # influences resolution below
 
@@ -457,31 +471,55 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
             syntax_id(arg_bindings[1])
         end
         body = _resolve_scopes(ctx, ex[3], newscope)
+        rett = numchildren(ex) == 4 ?
+            _resolve_scopes(ctx, ex[4], newscope) : nothing
         body_stmts = SyntaxList()
         add_local_decls!(ctx, body_stmts, ex, newscope)
         thisfunction = get(ctx.thisfunction_var, newscope.id, nothing)
         if thisfunction !== nothing
-            tfself = arg_bindings[1] # different from self_id in kw cases
+            # different from self_id in the keyword body method
+            tfself = arg_bindings[getmeta(ex[1][1], :is_kwcall_self, false) ? 3 : 1]
             for i in eachindex(children(ex[1]))
                 getmeta(ex[1][i], :thisfunction_original, false) &&
                     (tfself = arg_bindings[i])
             end
             push!(body_stmts, @ast ctx ex [:(=) thisfunction::bindingid tfself])
         end
-        if head(body) == :block
-            append!(body_stmts, children(body))
+        if !isnothing(rett)
+            # The return type can use and assign arguments and the body's outermost local
+            # variables.  Evaluate it after the `:local` statements above, which can make
+            # these variables undefined or give them a new box.  `closure_convert_lambda`
+            # puts the boxes of arguments in front of all these statements.
+            push!(body_stmts, @ast ctx rett [:return_type rett])
+        end
+        if head(body) == :block && numchildren(body) > 0
+            for stmt in children(body)
+                if !isnothing(rett) && head(stmt) === :meta && numchildren(stmt) > 0 &&
+                        head(stmt[1]) === :symbol && syntax_name(stmt[1]) == "generated"
+                    # The emitted body can see the annotation's outer locals,
+                    # but not bindings in nested scopes, even of the same name.
+                    ids = IdTag[]
+                    for id in values(newscope.vars)
+                        b = get_binding(ctx, id)
+                        b.kind === :local && !b.is_internal || continue
+                        if contains_unquoted(t -> head(t) === :bindingid && syntax_id(t) == id, rett)
+                            push!(ids, id)
+                        end
+                    end
+                    stmt = setmeta(stmt, :generated_locals, sort!(ids))
+                end
+                push!(body_stmts, stmt)
+            end
         else
+            # An empty block has to stay: as the last statement, it returns `nothing`
             push!(body_stmts, body)
         end
-        ret_var = numchildren(ex) == 4 ?
-            _resolve_scopes(ctx, ex[4], newscope) : nothing
         pop!(ctx.scope_stack)
         @ast ctx ex [k
             LambdaBindings(self_id, newscope.id, newscope.locals_capt)::lambdabindings
             arg_bindings
             [:block sparam_bindings...]
             [:block body_stmts...]
-            ret_var
         ]
     elseif k == :scope_block
         newscope = enter_scope!(ctx, ex)
@@ -827,10 +865,12 @@ function analyze_variables!(ctx, ex)
             b = get_binding(ctx, lhs)
             add_assign!(b)
             ensure_captured!(ctx, b)
-            if !isnothing(b.type)
+            if !isnothing(b.type) && !(b.id in ctx.types_in_analysis)
                 # Assignments introduce a variable's type later during closure
                 # conversion, but we must model that explicitly here.
+                push!(ctx.types_in_analysis, b.id)
                 analyze_variables!(ctx, binding_type_ex(ctx, b))
+                delete!(ctx.types_in_analysis, b.id)
             end
         end
         analyze_variables!(ctx, ex[2])
@@ -905,7 +945,15 @@ function analyze_variables!(ctx, ex)
             lbs, false, ctx.method_def_stack,
             ctx.closure_key_stack, ctx.closure_bindings,
             ctx.sp_typevars, ctx.tv_deps, ctx.types_in_analysis)
-            foreach(e->analyze_variables!(ctx2, e), ex[4:end])
+            analyze_variables!(ctx2, ex[4])
+        end
+        # A closure in a deferred type may be constructed in a different
+        # lambda from the one that declared it. Forward its captures through
+        # the actual writer or reader as well as the lexical parent.
+        if !isempty(ctx.types_in_analysis)
+            for (id, capt) in lbs.locals_capt
+                capt && ensure_captured!(ctx, get_binding(ctx, id))
+            end
         end
     else
         for e in children(ex)

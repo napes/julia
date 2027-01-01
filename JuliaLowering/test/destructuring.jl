@@ -1,5 +1,53 @@
 test_mod = Module()
 
+@testset "destructuring saves the right hand side" begin
+    @test JuliaLowering.include_string(test_mod, """
+    f(a) = ((x...,) = (a..., pop!(a)))
+    (f([1]), f([1,2,3]))
+    """) == ((1,), (1,2,3))
+    for rhs in ("(9, 2)", "(9, (2,)...)", "t", "[9, 2]")
+        @test JuliaLowering.include_string(test_mod, """
+        let a = [0, 0], i = 1, t = (9, 2)
+            a[i], i = $rhs
+            a
+        end
+        """) == [0, 9]
+    end
+    @test JuliaLowering.include_string(test_mod, """
+    let a = [0, 0], i = 1
+        (a[i],), i = ((9,), 2)
+        a
+    end
+    """) == [0, 9]
+    @test JuliaLowering.include_string(test_mod, """
+    let a = [1]
+        a[1], tail... = (9, a...)
+        tail
+    end
+    """) == (1,)
+    @test JuliaLowering.include_string(test_mod, """
+    let it = Iterators.Stateful(1:3)
+        (x, y) = (it...,)
+    end
+    """) == (1, 2, 3)
+    @test JuliaLowering.include_string(test_mod, """
+    let x = ((1, 2), 3)
+        ((x, y), z) = x
+    end
+    """) == ((1, 2), 3)
+    @test JuliaLowering.include_string(test_mod, """
+    let x = (1, 2)
+        z = (x, y) = x
+        z
+    end
+    """) == (1, 2)
+    @test JuliaLowering.include_string(test_mod, """
+    let x = (1, 2)
+        (x::Any, y) = x
+    end
+    """) == (1, 2)
+end
+
 @testset "Destructuring via iteration" begin
 
 @test JuliaLowering.include_string(test_mod, """
@@ -234,4 +282,13 @@ const (; pd_const_a, pd_const_b) = (pd_const_a = 1, pd_const_b = 2)
 @test test_mod.pd_const_a == 1 && isconst(test_mod, :pd_const_a)
 @test test_mod.pd_const_b == 2 && isconst(test_mod, :pd_const_b)
 
+end
+
+@testset "later arguments can mutate a splatted collection" begin
+    @test JuliaLowering.include_string(test_mod, """
+        let x = [1, 2]
+            (a..., b) = (x..., pop!(x))
+            (a, b)
+        end
+    """) == ((1,), 2)
 end

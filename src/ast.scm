@@ -297,7 +297,7 @@
 ;; predicates and accessors
 
 (define (quoted? e)
-  (memq (car e) '(quote top core globalref line break inert meta inbounds inline noinline loopinfo)))
+  (memq (car e) '(quote top core globalref line inert meta inbounds inline noinline loopinfo)))
 (define (quotify e) `',e)
 (define (unquote e)
   (if (and (pair? e) (memq (car e) '(quote inert)))
@@ -450,8 +450,13 @@
   e)
 
 (define (vararg? x) (and (pair? x) (eq? (car x) '...) (length= x 2)))
+(define (core-or-base-name? x)
+  (or (memq x '(Core Base))
+      (and (pair? x) (eq? (car x) 'globalref) (memq (caddr x) '(Core Base)) #t)))
 (define (vararg-type-expr? x)
   (or (eq? x 'Vararg)
+      (and (length= x 3) (eq? (car x) '|.|) (core-or-base-name? (cadr x))
+           (or (equal? (caddr x) '(quote Vararg)) (equal? (caddr x) '(inert Vararg))))
       (and (length> x 1)
            (or (and (eq? (car x) 'curly)
                     (vararg-type-expr? (cadr x)))

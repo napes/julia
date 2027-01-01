@@ -24,13 +24,15 @@ end
 # nesting
 struct JumpTarget
     label::SyntaxTree
+    index::Int  # code length at registration, for symbolic labels
     handler_token_stack::Vector{SyntaxTree}
     catch_token_stack::Vector{SyntaxTree}
-    result_var::Union{SyntaxTree, Nothing}  # for symbolicblock valued breaks
+    result_var::Union{SyntaxTree, Nothing}  # variable for the value of a symbolicblock, if that is used
 end
 
 function JumpTarget(label::SyntaxTree, ctx, result_var=nothing)
-    JumpTarget(label, copy(ctx.handler_token_stack), copy(ctx.catch_token_stack), result_var)
+    JumpTarget(label, length(ctx.code), copy(ctx.handler_token_stack),
+               copy(ctx.catch_token_stack), result_var)
 end
 
 struct JumpOrigin
@@ -67,10 +69,13 @@ mutable struct LinearIRContext <: AbstractLoweringContext
     const next_label_id::Base.RefValue{Int}
     const is_toplevel_thunk::Bool
     const lambda_bindings::LambdaBindings
+    # Assigned arguments point to a mutable slot. Elided operand copies
+    # point back to the original, immutable slot.
     const argmap::Dict{IdTag, IdTag}
     const rettype_ssa::Base.RefValue{Union{Nothing,SyntaxTree}}
     const break_targets::Dict{NameKey, JumpTarget}
-    const break_label_stack::Vector{NameKey}  # tracks nesting order of symbolicblock labels
+    # tracks nesting order of symbolicblock labels, and whether each belongs to a loop
+    const break_label_stack::Vector{Tuple{NameKey, Bool}}
     const handler_token_stack::Vector{SyntaxTree}
     const catch_token_stack::Vector{SyntaxTree}
     const finally_handlers::Vector{FinallyHandler}
@@ -91,7 +96,7 @@ function LinearIRContext(ctx, is_toplevel_thunk, lambda_bindings)
     LinearIRContext(SyntaxList(), ctx.bindings, Ref(0),
                     is_toplevel_thunk, lambda_bindings, Dict{IdTag,IdTag}(),
                     Ref{Union{Nothing,SyntaxTree}}(nothing),
-                    Dict{NameKey,JumpTarget}(), NameKey[],
+                    Dict{NameKey,JumpTarget}(), Tuple{NameKey, Bool}[],
                     SyntaxList(), SyntaxList(),
                     Vector{FinallyHandler}(), Dict{NameKey,JumpTarget}(),
                     Vector{JumpOrigin}(), Set{NameKey}(), Dict{Symbol, Any}(), ctx.mod)
@@ -313,21 +318,30 @@ function emit_break(ctx, ex)
     end
     # If targeting loop-exit, check for intervening named @label blocks
     if nk.name == "loop-exit"
-        for i in lastindex(ctx.break_label_stack):-1:1
-            lbl = ctx.break_label_stack[i].name
+        stack = ctx.break_label_stack
+        for i in lastindex(stack):-1:1
+            lbl = stack[i][1].name
             lbl == "loop-exit" && break
-            if lbl != "loop-cont" && !contains(lbl, '#')
+            # @label L for ... wraps the loop body in L#cont. Only that
+            # companion of the surrounding label is transparent to break.
+            if i >= 4 && stack[i-1][1].name == "loop-cont" && stack[i-2][2] &&
+                    lbl == string(stack[i-3][1].name, "#cont")
+                continue
+            end
+            if lbl != "loop-cont"
                 throw(LoweringError(ex,
                     "plain `break` inside `@label $lbl` block is disallowed; use `break $lbl` to exit the block"))
             end
         end
     end
-    # If targeting loop-cont, check for intervening loop-exit (@label block)
+    # If targeting loop-cont, check for intervening anonymous @label blocks.  The
+    # loop-exit of a loop is fine: we are in its iterator or condition, where
+    # `continue` belongs to the outer loop.
     if nk.name == "loop-cont"
         for i in lastindex(ctx.break_label_stack):-1:1
-            lbl = ctx.break_label_stack[i].name
-            lbl == "loop-cont" && break
-            if lbl == "loop-exit"
+            (key, is_loop) = ctx.break_label_stack[i]
+            key.name == "loop-cont" && break
+            if key.name == "loop-exit" && !is_loop
                 throw(LoweringError(ex, "`continue` inside an anonymous `@label` block is not allowed"))
             end
         end
@@ -481,6 +495,25 @@ function code_trivially_effect_free(ctx, st)
     end
 end
 
+# Only the jumps and labels emitted in this lambda count. Once we have
+# compiled a protected clause, any target outside it (including one we
+# haven't seen yet) would let a goto bypass the finally block.
+function compile_try_clause(ctx, block, needs_value, in_tail_pos, protected, hint)
+    protected || return compile(ctx, block, needs_value, in_tail_pos)
+    start = length(ctx.code)
+    first_jump = length(ctx.symbolic_jump_origins) + 1
+    val = compile(ctx, block, needs_value, in_tail_pos)
+    for i in first_jump:length(ctx.symbolic_jump_origins)
+        jump = ctx.symbolic_jump_origins[i].goto
+        target = get(ctx.symbolic_jump_targets, NameKey(jump), nothing)
+        # A label at the start of a catch can reuse the catch label itself.
+        if isnothing(target) || target.index < start
+            throw(LoweringError(jump, "`goto` out of $hint block is not permitted with `finally`"))
+        end
+    end
+    val
+end
+
 # Lowering of exception handling must ensure that
 #
 # * Each `enter` is matched with a `leave` on every possible non-exceptional
@@ -568,7 +601,7 @@ end
 # the incoming code path. At the exit of the user's code (`h()` in this case) we
 # perform the jump appropriate to the `break`, `continue` or `return` as
 # necessary based on the tag.
-function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
+function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos, protected=false)
     (try_block, catch_block, else_block, finally_block, catch_label, scope) = @stm ex begin
         [:trycatchelse t c] -> (t, c, nothing, nothing, make_label(ctx, c), nothing)
         [:trycatchelse t c e] -> (t, c, e, nothing, make_label(ctx, c), nothing)
@@ -609,8 +642,15 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         emit(ctx, @ast ctx finally_block [:(=) finally_handler.tagvar (-1)::value])
     end
 
-    # Try block code.
-    try_val = compile(ctx, try_block, needs_value, false)
+    # A combined try/catch/finally is a trycatchelse inside a tryfinally.
+    # Check its clauses separately, even if the cleanup is optimized away.
+    # A scope alone (as in `@with`) requires no cleanup code.
+    check_jumps = head(ex) === :tryfinally && (isnothing(scope) || has_finally_block)
+    try_val = if check_jumps && head(try_block) === :trycatchelse
+        compile_try(ctx, try_block, needs_value, false, true)
+    else
+        compile_try_clause(ctx, try_block, needs_value, false, check_jumps || protected, "a `try`")
+    end
     # Exception handler block postfix
     if isnothing(else_block)
         if in_tail_pos
@@ -631,7 +671,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         emit(ctx, @ast ctx ex [:leave handler_token])
         pop!(ctx.handler_token_stack)
         # Else block code
-        else_val = compile(ctx, else_block, needs_value, in_tail_pos)
+        else_val = compile_try_clause(ctx, else_block, needs_value, in_tail_pos, protected, "an `else`")
         if !in_tail_pos
             if needs_value && !isnothing(else_val)
                 emit_assignment(ctx, else_val, try_result, else_val)
@@ -687,7 +727,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     else
         @assert !isnothing(catch_block)
         push!(ctx.catch_token_stack, handler_token)
-        catch_val = compile(ctx, catch_block, needs_value, in_tail_pos)
+        catch_val = compile_try_clause(ctx, catch_block, needs_value, in_tail_pos, protected, "a `catch`")
         if !isnothing(try_result) && !isnothing(catch_val)
             emit_assignment(ctx, catch_val, try_result, catch_val)
         end
@@ -750,6 +790,23 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             emit(ctx, callex)
             nothing
         end
+    elseif k == :argument_copy || k == :comparison_copy
+        asgn = ex[1]
+        @jl_assert head(asgn) === :(=) && is_ssa(ctx, asgn[1]) ex
+        rhs = asgn[2]
+        if !needs_value && !in_tail_pos && head(rhs) == :bindingid
+            b = get_binding(ctx, rhs)
+            # A comparison cannot rebind an uncaptured local. Read its slot
+            # in both calls so inference sees both refinements. compile_args
+            # still checks for an undefined variable at the first read.
+            if (k == :comparison_copy && b.kind in (:local, :argument) && !b.is_captured) ||
+                    (is_single_assign_var(ctx, rhs) && is_valid_body_ir_argument(ctx, rhs) &&
+                     !haskey(ctx.argmap, b.id))
+                ctx.argmap[syntax_id(asgn[1])] = get(ctx.argmap, b.id, b.id)
+                return nothing
+            end
+        end
+        compile(ctx, asgn, needs_value, in_tail_pos)
     elseif k == :(=) || k == :constdecl
         lhs = ex[1]
         res = if head(lhs) == :placeholder
@@ -818,9 +875,11 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         end_label = make_label(ctx, ex)
         need_value = needs_value || in_tail_pos
         result_var = need_value ? new_local_binding(ctx, ex, "") : nothing
+        # The value of an earlier run of this block doesn't count.
+        isnothing(result_var) || emit_assignment(ctx, ex, result_var, nothing_(ctx, ex))
         outer_target = get(ctx.break_targets, nk, nothing)
         ctx.break_targets[nk] = JumpTarget(end_label, ctx, result_var)
-        push!(ctx.break_label_stack, nk)
+        push!(ctx.break_label_stack, (nk, numchildren(ex) == 3))
         body_val = compile(ctx, ex[2], need_value, false)
         pop!(ctx.break_label_stack)
         if !isnothing(result_var) && !isnothing(body_val)
@@ -843,6 +902,12 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             emit(ctx, defined_label)
             emit_assignment(ctx, ex, result_var, nothing_(ctx, ex))
             emit(ctx, done_label)
+            if contains_unquoted(t -> head(t) === :symboliclabel, ex[2])
+                # The next run may skip the initialization in the same way.
+                val = emit_assign_tmp(ctx, result_var)
+                emit_assignment(ctx, ex, result_var, nothing_(ctx, ex))
+                result_var = val
+            end
         end
         if in_tail_pos
             emit_return(ctx, ex, result_var)
@@ -1034,6 +1099,39 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
                         @jl_assert false c
                     end
                 end
+            elseif head(ex[1]) === :symbol && syntax_name(ex[1]) == "generated" &&
+                    !isnothing(rettype(ctx)) && !getmeta(ex, :ignores_rett, false)
+                # Save the value, including lexical captures, at the end of the prologue.
+                # Also keep the current slot of every assigned argument. The
+                # generated body has to see writes made in the annotation.
+                info = SyntaxList(rettype(ctx))
+                for (arg, slot) in sort!(collect(ctx.argmap), by=first)
+                    get_binding(ctx, arg).kind === :argument || continue
+                    push!(info, binding_ex(ctx, arg))
+                    push!(info, binding_ex(ctx, slot))
+                    push!(info, @ast(ctx, ex, is_boxed(ctx, arg)::value))
+                end
+                # The resolver needs the original names even when a slot
+                # would normally have its compiler prefix stripped.
+                locals = getmeta(ex, :generated_locals, ())
+                ctx.meta[:generated_locals] = locals
+                for id in locals
+                    # The emitted body cannot see a private macro binding,
+                    # which may even share a name with a visible local.
+                    is_base_layer(get_binding(ctx, id).node_id.context) || continue
+                    push!(info, binding_ex(ctx, id))
+                    push!(info, binding_ex(ctx, id))
+                    push!(info, @ast(ctx, ex, is_boxed(ctx, id)::value))
+                end
+                # The emitted body reads and writes the unboxed copy of an argument, too.
+                for (arg, _) in sort!(collect(ctx.argmap), by=first)
+                    copy = get_binding(ctx, arg).copy_id
+                    copy == 0 && continue
+                    push!(info, binding_ex(ctx, copy))
+                    push!(info, binding_ex(ctx, copy))
+                    push!(info, @ast(ctx, ex, false::value))
+                end
+                emit(ctx, @ast(ctx, ex, [:meta children(ex)... [:meta "return_type"::symbol info...]]))
             else
                 emit(ctx, ex)
             end
@@ -1093,6 +1191,14 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             # TODO: also exclude deleted vars
             emit(ctx, ex)
         end
+    elseif k == :return_type
+        tmp = ssavar(ctx, ex, "rett")
+        compile(ctx, @ast(ctx, ex, [:(=) tmp ex[1]]), false, false)
+        # Each `return` compiled from here on converts its value.  One in the return type
+        # itself (`try ... finally` generates one too) doesn't, as the type may not be
+        # computed yet when it runs
+        ctx.rettype_ssa[] = tmp
+        nothing
     elseif k == :latestworld
         emit_latestworld(ctx, ex)
         if needs_value
@@ -1229,6 +1335,8 @@ function _renumber(ctx, ssa_rewrites, slot_rewrites, label_table, ex)
                 newleaf(ex, sk, new_id)
             else
                 if binfo.kind !== :global
+                    ctx.is_toplevel_thunk &&
+                        check_signature_variable(ctx.lambda_bindings, ex, binfo)
                     throw(LoweringError(ex, "Found unexpected binding of kind $(binfo.kind)"))
                 end
                 @mknode(ex; head=:globalref, value=binfo.name, mod=binfo.mod)
@@ -1316,15 +1424,16 @@ function compile_lambda(outer_ctx, ex)
     static_parameters = ex[3]
     ctx = LinearIRContext(
         outer_ctx, k === :toplevel_lambda, lbs)
-    if numchildren(ex) == 5
-        tmp = ssavar(ctx, ex[5], "rett")
-        ctx.rettype_ssa[] = tmp
-        compile(ctx, @ast(ctx, ex[5], [:(=) tmp ex[5]]), false, false)
-    end
     for arg in children(lambda_args)
         head(arg) == :placeholder && continue
         @jl_assert head(arg) == :bindingid ex
         binfo = get_binding(ctx, arg)
+        # The extra arguments stand for mutable locals. Copying them on
+        # entry would read an uninitialized slot after a conditional write.
+        if k === :generated_lambda && getmeta(binfo.node_id, :generated_local, false)
+            binfo.is_always_defined = false
+            continue
+        end
         if binfo.is_assigned
             @jl_assert !haskey(ctx.argmap, binfo.id) ex arg
             ctx.argmap[binfo.id] = syntax_id(new_local_binding(ctx, binding_ex(ctx, binfo), binfo.name))
@@ -1332,6 +1441,7 @@ function compile_lambda(outer_ctx, ex)
     end
     compile_body(ctx, ex[4])
     for (id, remapped) in pairs(ctx.argmap)
+        get_binding(ctx, id).kind === :argument || continue
         binding = binding_ex(ctx, id)
         local_slot = binding_ex(ctx, remapped)
         pushfirst!(ctx.code, @ast ctx binding [:(=) local_slot binding])
@@ -1356,12 +1466,14 @@ function compile_lambda(outer_ctx, ex)
             slot_rewrites[id] = length(slots)
         end
     end
+    generated_locals = pop!(ctx.meta, :generated_locals, ())::Union{Tuple{},Vector{IdTag}}
     # Sorting the lambda locals is required to remove dependence on Dict iteration order.
     for (id, is_capt) in sort(collect(pairs(lbs.locals_capt)), by=first)
         if !is_capt
             binfo = get_binding(ctx.bindings, id)
             if binfo.kind == :local
-                push!(slots, Slot(binfo.name, :local, false, false,
+                kind = id in generated_locals ? :generated_local : :local
+                push!(slots, Slot(binfo.name, kind, false, false,
                                   binfo.is_read, binfo.is_assigned_once,
                                   binfo.is_used_undef, binfo.is_called))
                 slot_rewrites[id] = length(slots)

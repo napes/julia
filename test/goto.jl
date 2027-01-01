@@ -271,6 +271,39 @@ end
 @test block_break_test5(5) == 10
 @test block_break_test5(-1) == -1
 
+# Block break that skips the assignment of a captured variable
+function block_break_test6(skip)
+    local x
+    @label myblock begin
+        skip && break myblock
+        x = 1
+    end
+    return () -> x
+end
+@test block_break_test6(false)() == 1
+@test_throws UndefVarError(:x, :local) block_break_test6(true)()
+
+function capture_after_label(v)
+    local x
+    @label L begin
+        x = v
+    end
+    return () -> x
+end
+@test capture_after_label(1).x === 1
+
+function capture_after_nested_break(skip)
+    local x
+    @label L begin
+        @label M begin
+            skip && break L
+        end
+        x = 1
+    end
+    return () -> x
+end
+@test_throws UndefVarError(:x, :local) capture_after_nested_break(true)()
+
 # Error: cannot use @goto to jump to @label block
 @test is_lowering_error("cannot use @goto to jump to @label block \"myblock\"",
     Meta.lower(@__MODULE__, quote
@@ -371,6 +404,46 @@ function labeled_break_value_test()
     end
 end
 @test labeled_break_value_test() == (6, 9, 54)
+
+# The value of a break can hold closures, assignments and macro variables
+function break_value_closure_test()
+    local x
+    f = @label myblock begin
+        break myblock (() -> x)
+    end
+    x = 1
+    f()
+end
+@test break_value_closure_test() == 1
+
+function break_value_captured_test(x)
+    f = () -> @label myblock begin
+        break myblock x
+    end
+    f()
+end
+@test break_value_captured_test(1) == 1
+
+function break_value_assignment_test()
+    x = @label myblock begin
+        break myblock (y = 3)
+    end
+    (x, y)
+end
+@test break_value_assignment_test() == (3, 3)
+
+macro break_value_hygiene_test()
+    quote
+        let x = 3
+            @label myblock begin
+                break myblock x
+            end
+        end
+    end
+end
+let x = 1
+    @test @break_value_hygiene_test() == 3
+end
 
 # While loop with labeled continue
 function while_labeled_continue()
@@ -636,6 +709,30 @@ end
         end
     end))
 
+# `continue` in the iterator or condition of an inner loop belongs to the outer loop
+function continue_in_iterator()
+    result = Int[]
+    for x in Any[[1, 2], nothing, [3]]
+        for y in @something(x, continue)
+            push!(result, y)
+        end
+    end
+    result
+end
+@test continue_in_iterator() == [1, 2, 3]
+
+function continue_in_while_condition()
+    result = Int[]
+    for i in 1:3
+        while (i == 2 && continue; true)
+            push!(result, i)
+            break
+        end
+    end
+    result
+end
+@test continue_in_while_condition() == [1, 3]
+
 # issue #61129 - @goto into a while loop with break should not error
 function goto_into_while_break()
     @goto foo
@@ -650,3 +747,147 @@ end
 @test Core.eval(@__MODULE__,
                 Expr(:symbolicblock, Symbol(""),
                      Expr(:break, Symbol(""), 1))) == 1
+
+# A single assignment in the source can run again after the capture.
+function capture_on_reentry(x)
+    fs = Function[]
+    @label again
+    @label body begin
+        x = length(fs)
+    end
+    push!(fs, () -> x)
+    length(fs) == 1 && @goto again
+    return fs[1](), fs[2](), x
+end
+@test capture_on_reentry(9) == (1, 1, 1)
+
+function capture_after_forward_jump(skip)
+    skip && @goto start
+    nothing
+    @label start
+    @label body begin
+        x = skip
+    end
+    () -> x
+end
+@test capture_after_forward_jump(true).x === true
+
+# A forward jump can skip the store and still reach an earlier capture
+# on the next loop iteration. Only reading the variable should fail.
+function capture_on_loop_entry(n)
+    local x
+    fs = Any[]
+    @goto inside
+    x = 1
+    while n > 0
+        n -= 1
+        push!(fs, () -> x)
+        @label inside
+    end
+    only(fs)
+end
+let f = capture_on_loop_entry(1)
+    @test_throws UndefVarError f()
+end
+
+# The first jump skips the initial box allocation in the inner scope.
+let fs = Any[]
+    @goto start
+    let
+        @label start
+        x = length(fs)
+        push!(fs, () -> x)
+        length(fs) == 1 && @goto start
+        @test first(fs)() == 1
+    end
+end
+
+# A local's type runs at the assignment, after the capture.
+let fs = Any[]
+    local y::(begin
+        length(fs) == 1 && @goto again
+        Int
+    end)
+    @label again
+    x = length(fs)
+    push!(fs, () -> x)
+    y = 1
+    @test first(fs)() == 1
+end
+
+# Jumping to the outside of a scope runs its declaration again.
+function capture_fresh_bindings()
+    fs = Any[]
+    @label again
+    let x = length(fs)
+        push!(fs, () -> x)
+        length(fs) < 2 && @goto again
+    end
+    for i in 2:3
+        push!(fs, () -> i)
+    end
+    for j in 2:3
+        iseven(j) && @goto next
+        nothing
+        @label next
+        local x = j
+        push!(fs, () -> x)
+    end
+    y = length(fs)
+    return fs, () -> y
+end
+let (fs, f) = capture_fresh_bindings()
+    @test map(g -> g(), fs) == [0, 1, 2, 3, 2, 3]
+    @test all(g -> getfield(g, 1) isa Int, fs)
+    @test fs[3].i === 2
+    @test f.y === 6
+end
+
+# A second jump can bypass the declaration on reentry.
+function capture_past_declaration()
+    fs = Any[]
+    @label outside
+    isempty(fs) || @goto inside
+    let
+        local x
+        @label inside
+        x = length(fs)
+        push!(fs, () -> x)
+        length(fs) < 2 && @goto outside
+    end
+    return first(fs)()
+end
+@test capture_past_declaration() == 1
+
+# Skipping both the declaration and the store skips the entire let.
+function capture_in_skipped_scope()
+    fs = Any[]
+    for i in 1:2
+        isodd(i) && @goto done
+        let x = i
+            push!(fs, () -> x)
+        end
+        @label done
+    end
+    return only(fs)
+end
+@test capture_in_skipped_scope().x === 2
+
+# One jump skips the store, another enters its loop after the capture.
+function capture_via_two_jumps(n)
+    fs = Any[]
+    local x
+    @goto after
+    x = 1
+    while n > 0
+        n -= 1
+        push!(fs, () -> x)
+        @label inside
+    end
+    return only(fs)
+    @label after
+    @goto inside
+end
+let f = capture_via_two_jumps(1)
+    @test_throws UndefVarError f()
+end

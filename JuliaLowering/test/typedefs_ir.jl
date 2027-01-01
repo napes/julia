@@ -1248,7 +1248,7 @@ end
 35  (call core.svec %₃₃ %₃₄)
 36  (call core.svec %₁₂ %₁₈)
 37  (call core.svec %₂₅ %₃₂)
-38  (call core.resolve_typegroup TestMod %₃₅ %₃₆ %₃₇)
+38  (call core.resolve_typegroup TestMod %₃₅ %₃₆ %₃₇ true)
 39  (= slot₁/A (call core.getfield %₃₈ 1))
 40  slot₁/A
 41  (call core.declare_const TestMod :A %₄₀)
@@ -1320,7 +1320,7 @@ end
 41  (call core.svec %₃₉ %₄₀)
 42  (call core.svec %₁₈ %₂₄)
 43  (call core.svec %₃₁ %₃₈)
-44  (call core.resolve_typegroup TestMod %₄₁ %₄₂ %₄₃)
+44  (call core.resolve_typegroup TestMod %₄₁ %₄₂ %₄₃ true)
 45  (= slot₁/A (call core.getfield %₄₄ 1))
 46  slot₁/A
 47  (call core.declare_const TestMod :A %₄₆)

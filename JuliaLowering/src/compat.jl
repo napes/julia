@@ -42,9 +42,11 @@ const expr_to_est = Base.expr_to_syntax
 
 Base.@kwdef struct SyntaxCompatContext <: AbstractLoweringContext
     toplevel::Bool=true
+    # Is `#self#` a name like any other here?
+    ordinary_self::Bool=false
 end
-function with(ctx::SyntaxCompatContext; toplevel=ctx.toplevel)
-    SyntaxCompatContext(toplevel)
+function with(ctx::SyntaxCompatContext; toplevel=ctx.toplevel, ordinary_self=ctx.ordinary_self)
+    SyntaxCompatContext(toplevel, ordinary_self)
 end
 
 # .op => (. op)
@@ -143,11 +145,15 @@ end
 
 _is_false(st::SyntaxTree) = head(st) === :value && st.value === false
 
-function _expand_literal_pow(st::SyntaxTree)
+# `f` is the function as it was written
+function _expand_literal_pow(st::SyntaxTree, f::SyntaxTree=st[1])
     k = head(st)
+    # an empty list of keywords, as in `^(x, 2;)`, changes nothing
+    n = numchildren(st)
+    n === 4 && head(st[4]) === :parameters && numchildren(st[4]) === 0 && (n = 3)
     ((k === :call || k === :dotcall) &&
-        numchildren(st) === 3 &&
-        head(st[1]) === :identifier && syntax_name(st[1]) === "^" &&
+        n === 3 &&
+        head(f) === :identifier && syntax_name(f) === "^" &&
         head(st[3]) === :value && st[3].value isa Int) || return st
     @ast _ st [k
         "literal_pow"::top
@@ -160,12 +166,67 @@ function est_to_dst_ident(ctx, st::SyntaxTree)
     s = syntax_name(st)
     if is_writeonly_est_name(s)
         @mknode(st; head=:placeholder)
+    elseif is_flisp_compat(st) && s === "#self#" && ctx.ordinary_self
+        setmeta(st, :ordinary_self, true)
     elseif is_flisp_compat(st) && s === "#self#" && !ctx.toplevel
         @mknode(st; head=:thisfunction, value=nothing, children=SyntaxList())
     else
         st
     end
 end
+
+# Mark the defaults in a signature that use `#self#`: they run in the function, not
+# where it is defined.
+mark_self_defaults(st::SyntaxTree) = names_receiver(st) ? st : @stm st begin
+    [:kw _ v] -> mentions_self(v) && !binds_self(v) ?
+        setmeta(st, :uses_self, true) : st
+    [:where l tvs...] -> @ast _ st [:where mark_self_defaults(l) tvs...]
+    [:(::) l t] -> @ast _ st [:(::) mark_self_defaults(l) t]
+    (_, when=head(st) in (:call, :tuple, :parameters)) ->
+        mapchildren(mark_self_defaults, st)
+    _ -> st
+end
+
+# In `(s::S)(args...)` the function has the name `s`, and `#self#` can be an argument.
+names_receiver(l::SyntaxTree) = @stm l begin
+    [:call [:(::) _ _] _...] -> true
+    [:where l2 _...] -> names_receiver(l2)
+    [:(::) l2 _] -> names_receiver(l2)
+    _ -> false
+end
+
+# For the signature and the body. The signature of an inner function can use the
+# argument `#self#` of the function around it, but not have one itself.
+function function_contexts(ctx, l::SyntaxTree)
+    binds = binds_self_argument(l)
+    ordinary = names_receiver(l) && binds
+    with(ctx; ordinary_self=ordinary || ctx.ordinary_self && !binds),
+        with(ctx; toplevel=false, ordinary_self=ordinary)
+end
+
+binds_self_argument(st::SyntaxTree) = is_leaf(st) ? mentions_self(st) : @stm st begin
+    [:call _ args...] -> any(binds_self_argument, args)
+    [:where l _...] -> binds_self_argument(l)
+    [:kw x _] -> binds_self_argument(x)
+    [:(::) x _] -> binds_self_argument(x)
+    [:... x] -> binds_self_argument(x)
+    (_, when=head(st) in (:tuple, :parameters)) -> any(binds_self_argument, children(st))
+    _ -> false
+end
+
+mentions_self(st::SyntaxTree) =
+    is_leaf(st) ? is_flisp_compat(st) && est_syntax_name(st, "") === "#self#" :
+    !is_quoted(st) && any(mentions_self, children(st))
+
+# Does something in `st` give `#self#` a meaning of its own?
+binds_self(st::SyntaxTree) = !is_leaf(st) && !is_quoted(st) && (
+    any(binds_self, children(st)) || let k = head(st), binders =
+            k in (:(=), :kw, :function, :->) ? (1:1) :
+            k === :try ? (2:2) :
+            k === :where ? (2:numchildren(st)) :
+            k in (:local, :global, :parameters) ? (1:numchildren(st)) : (1:0)
+        any(i -> mentions_self(st[i]), binders)
+    end)
 
 has_if_generated(st::SyntaxTree) = @stm st begin
     (_, when=is_leaf(st)||is_quoted(st)) -> false
@@ -520,34 +581,34 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         [:generator body iters...] ->
             @ast _ st [:generator rec(ctx, body) dst_iterspec(ctx, st, iters)]
         ([:(=) l r], when=(is_eventually_call(l))) -> let
-            f_ctx = with(ctx; toplevel=false)
+            sig_ctx, f_ctx = function_contexts(ctx, l)
             # no fix_arglist needed, since this func can't be anonymous
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(apply_arglist_meta(l, arg_meta))
             l = apply_32026_hack(l, st)
             @ast _ st [:function
-                rec(ctx, l)
+                rec(sig_ctx, mark_self_defaults(l))
                 _dst_function_body(f_ctx, st, r, method_metas)]
         end
         [:function [:identifier]] ->
             @ast _ st [:function apply_32026_hack(st[1], st)]
         [:function l r] -> let
-            f_ctx = with(ctx; toplevel=false)
+            sig_ctx, f_ctx = function_contexts(ctx, l)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(
                 apply_arglist_meta(_dst_fix_arglist(l), arg_meta))
             l = apply_32026_hack(l, st)
             @ast _ st [:function
-                rec(ctx, l)
+                rec(sig_ctx, mark_self_defaults(l))
                 _dst_function_body(f_ctx, st, r, method_metas)]
         end
         [:-> l r] -> let
-            f_ctx = with(ctx; toplevel=false)
+            sig_ctx, f_ctx = function_contexts(ctx, l)
             arg_meta, method_metas = collect_body_meta(r)
             l = force_readable_sparams(
                 apply_arglist_meta(_dst_fix_arglist(l), arg_meta))
             @ast _ st [:->
-                rec(ctx, l)
+                rec(sig_ctx, mark_self_defaults(l))
                 _dst_function_body(f_ctx, st, r, method_metas)]
         end
         [:macro l r] -> let
@@ -580,6 +641,8 @@ function est_to_dst(ctx::SyntaxCompatContext, st::SyntaxTree)
         end
         # flisp macro expansion treated const as local, so names got mangled
         # throughout the thunk.  JL uses locals for this, so strip const.
+        ([:kw l r], when=getmeta(st, :uses_self, false)) ->
+            @ast _ st [:kw rec(ctx, l) rec(with(ctx; toplevel=false, ordinary_self=false), r)]
         ([:const [:(=) l r]], when=ctx.toplevel && is_flisp_compat(l) &&
             !is_base_layer(l.context)) ->
             @ast _ st [:(=) rec(l) rec(r)]

@@ -1,3 +1,6 @@
+# The name of the slot for the unboxed copy of a boxed argument starts with this
+const ARGUMENT_COPY_PREFIX = "#copy#"
+
 """
 Metadata about a binding
 """
@@ -25,6 +28,8 @@ mutable struct BindingInfo
     is_captured::Bool
     is_always_defined::Bool
     is_used_undef::Bool
+    # An unboxed copy that the binding's own function reads instead of the box, or 0
+    copy_id::IdTag
 end
 
 """
@@ -59,13 +64,14 @@ function BindingInfo(bindings::Bindings,
                      is_assigned_once::Bool = false,
                      is_captured::Bool = false,
                      is_always_defined::Bool = is_ssa || kind === :argument,
-                     is_used_undef::Bool = false)
+                     is_used_undef::Bool = false,
+                     copy_id::IdTag = 0)
     bid = next_binding_id(bindings)
     b = BindingInfo(
         bid, name, kind, node_id, mod, type, lambda_id, is_const, is_ssa,
         is_internal, is_ambiguous_local, unboxed, is_nospecialize, is_specialize,
         is_read, is_called, is_assigned, is_assigned_once, is_captured,
-        is_always_defined, is_used_undef)
+        is_always_defined, is_used_undef, copy_id)
     add_binding(bindings, b)
     b
 end

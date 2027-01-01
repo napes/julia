@@ -97,8 +97,7 @@ function lower_init(ex::SyntaxTree)
     LoweringIterator([(ex, false, 0)])
 end
 
-function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
-                    softscope::Bool)
+function lower_step(iter::LoweringIterator, mod::Module, softscope::Bool)
     if isempty(iter.todo)
         return Core.svec(:done)
     end
@@ -111,12 +110,15 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
         elseif is_module_body
             return Core.svec(:end_module)
         else
-            return lower_step(iter, mod, world, softscope)
+            return lower_step(iter, mod, softscope)
         end
     else
         ex = top_ex
     end
 
+    # A macro can change the world and emit an empty toplevel. In that
+    # case we reach the next statement without returning to _eval.
+    world = Base.get_world_counter()
     k = head(ex)
     if k !== :toplevel && k !== :module
         ex = rebase_layers(ex, mod)
@@ -125,7 +127,7 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
     end
     if k == :toplevel
         push!(iter.todo, (ex, false, 1))
-        return lower_step(iter, mod, world, softscope)
+        return lower_step(iter, mod, softscope)
     elseif k == :module
         (notbare, mname, body) = @stm ex begin
             [:module nb_st mname body] -> (nb_st.value, mname, body)
@@ -229,8 +231,9 @@ struct SourceByteTable
         @assert allunique(line_starts)
         @assert length(line_starts) > 0
         for s in spans
-            @assert 0 < s[2] "linenode provenance; expected SourceCode"
-            @assert 0 < s[1] <= s[2]+1
+            # An empty span at the first byte is `(1, 0)`, so only `s[1]` tells
+            @assert 0 < s[1] "linenode provenance; expected SourceCode"
+            @assert s[1] <= s[2]+1
         end
         if !isempty(spans)
             @assert !isempty(line_starts)
@@ -258,7 +261,7 @@ function SourceByteTable(sf::SourceCode, spans::Vector{Tuple{Int32, Int32}})
         first_line += 1
     end
     max_byte = maximum(maximum, spans)
-    while !isempty(line_starts) && max_byte < line_starts[end]
+    while length(line_starts) >= 2 && max_byte < line_starts[end]
         pop!(line_starts)
     end
     SourceByteTable(Symbol(sf.filename), first_line, spans, line_starts)
@@ -594,10 +597,13 @@ function to_code_info(ex::SyntaxTree)
     slotflags = Vector{UInt8}(undef, length(slots))
     for (i, slot) in enumerate(slots)
         name = slot.name
-        if name !== UNUSED && startswith(name, ERASE_SLOTNAME_PREFIX)
-            name = ""
-        elseif i > 1 && startswith(name, "##")
-            name = name[3:end]
+        # The resolver uses a generated local's name to bind the emitted body.
+        if slot.kind !== :generated_local
+            if name !== UNUSED && startswith(name, ERASE_SLOTNAME_PREFIX)
+                name = ""
+            elseif i > 1 && startswith(name, "##")
+                name = name[3:end]
+            end
         end
         sname = Symbol(name)
         slotnames[i] = sname
@@ -851,8 +857,7 @@ function _eval(mod::Module, iter::LoweringIterator,
     while true
         thunk = try
             __script_exit_invoke_in_lowering_world(
-                ()->lower_step(iter, modules[end],
-                               Base.get_world_counter(), softscope))::Core.SimpleVector
+                ()->lower_step(iter, modules[end], softscope))::Core.SimpleVector
         catch exc
             error_compat ? rethrow(to_compatible_exception(exc)) : rethrow()
         end

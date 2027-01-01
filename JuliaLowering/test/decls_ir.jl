@@ -574,5 +574,5 @@ syntax: type declarations for global variables must be at top level, not inside 
 @ :2
 function f()
     global (x::Int, y) = 1,2
-#         └────────────────┘
+#           └────┘
 end

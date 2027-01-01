@@ -193,11 +193,12 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1_jump_label(vcx, lab)
     ([:break lab x], when=vcx.in_loop||vcx.in_symblock) ->
         vst1_jump_label(vcx, lab) & vst1(vcx, x)
+    # `break` in an iterator exits this loop, but `continue` needs an outer one
     [:for [:block is...] body] ->
-        allv(vst1_iter, vcx, is) &
+        allv(vst1_iter, with(vcx; in_symblock=true), is) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:for iter1 body] ->
-        vst1_iter(vcx, iter1) &
+        vst1_iter(with(vcx; in_symblock=true), iter1) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:while cond body] ->
         vst1(with(vcx; in_loop=true), cond) &
@@ -1083,27 +1084,33 @@ vst1_splat_or_val(vcx, st) = @stm st begin
 end
 
 vst1_generator(vcx, st) = let
-    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false,
-               in_loop=false, in_symblock=false)
+    vcx = with(vcx; return_ok=false, toplevel=false, in_gscope=false)
+    f_vcx = with(vcx; in_loop=false, in_symblock=false)
     @stm st begin
         [:generator _] -> @fail(st, "`generator` requires >=2 args")
         [:generator val [:filter cond is...]] ->
-            vst1(vcx, val) &
-            vst1(vcx, cond) &
-            allv(vst1_iter, vcx, is)
+            vst1(f_vcx, val) &
+            vst1(f_vcx, cond) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator val is...] ->
-            vst1(with(vcx; readable_underscore=true), val) &
-            allv(vst1_iter, vcx, is)
+            vst1(with(f_vcx; readable_underscore=true), val) &
+            allv(vst1_generator_iter, vcx, is)
         [:generator _...] -> @fail(st, "malformed `generator`")
         _ -> @fail(st, "expected `generator`")
     end
 end
 
-vst1_iter(vcx, st) = @stm st begin
-    [:(=) [:outer i] v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+# The iterated value is evaluated outside of the generator's functions, so `break`
+# and `continue` there belong to the surrounding code.  The iteration variable is
+# assigned inside of them.
+vst1_generator_iter(vcx, st) =
+    vst1_iter(vcx, st; lhs_vcx=with(vcx; in_loop=false, in_symblock=false))
+
+vst1_iter(vcx, st; lhs_vcx=vcx) = @stm st begin
+    [:(=) [:outer i] v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
     # rare, malformed, happens to work in desugaring
-    [:(=) i [:... v]] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
-    [:(=) i v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+    [:(=) i [:... v]] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
+    [:(=) i v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
     _ -> @fail(st, "expected one of `=`, `in`, `∈`")
 end
 
@@ -1257,6 +1264,8 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     [:&& xs...] -> allv(vst2, vcx, xs)
     [:|| xs...] -> allv(vst2, vcx, xs)
     [:symbolicblock [:symboliclabel] body] -> vst2(vcx, body)
+    # The symbol `loop` tells a loop from an anonymous `@label` block
+    [:symbolicblock [:symboliclabel] body [:symbol]] -> vst2(vcx, body)
     [:break [:symboliclabel]] -> pass()
     [:break [:symboliclabel] x] -> vst2(vcx, x)
     [:return x] -> vst2(vcx, x)
@@ -1323,13 +1332,16 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # Note to variable analysis that x is always defined before use
     [:always_defined x] -> vst2_ident(vcx, x)
     # Lowering-internal assertion
-    [:assert [:symbol] x] -> vst2(vcx, x)
+    [:assert [:symbol] xs...] -> allv(vst2, vcx, xs)
     # The contained block of code causes no side effects and can be removed by a
     # later lowering pass if its value isn't used
     [:removable x] -> vst2(vcx, x)
+    [:argument_copy x] -> vst2(vcx, x)
+    [:comparison_copy x] -> vst2(vcx, x)
     # `(relayered_global old::identifier)` is used to tell scope
-    # resolution that any declaration conflicting with `(global old)`
-    # should fail, even though `old` was never actually declared
+    # resolution that `old` names a global in this scope, and that any
+    # declaration conflicting with `(global old)` should fail, even though
+    # `old` itself was never declared
     [:relayered_global [:identifier]] -> pass()
 
     # Could be made stricter
@@ -1391,6 +1403,11 @@ vst2_lam(vcx, st) = @stm st begin
         allv(vst2_ident_lhs, vcx, args) &
         allv(vst2_ident_lhs, vcx, sps) &
         vst2(vcx, body)
+    [:generated_lambda [:block args...] [:block sps...] body rett] ->
+        allv(vst2_ident_lhs, vcx, args) &
+        allv(vst2_ident_lhs, vcx, sps) &
+        vst2(vcx, body) &
+        vst2(vcx, rett)
     _ -> @fail(st, "malformed lambda")
 end
 

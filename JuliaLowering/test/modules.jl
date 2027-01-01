@@ -102,3 +102,22 @@ end
     Top.f((; a=1))
     """; edition=JL_OLD_EDITION) == 1
 end
+
+# Expanding a macro can change the world even if it emits no statements.
+@testset "world after an empty toplevel" begin
+    m = JuliaLowering.include_string(Module(), """
+    module EmptyExpansion
+        pick() = 1
+        macro change()
+            Core.eval(__module__, :(pick() = 2))
+            esc(Expr(:toplevel))
+        end
+        macro readpick()
+            pick()
+        end
+        @change
+        const result = @readpick
+    end
+    """)
+    @test m.result == 2
+end

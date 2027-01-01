@@ -763,6 +763,11 @@ end
 @test :(x`s`flag) == :(@x_cmd "s" "flag")
 @test :(x`s\`"\x\$\\`) == :(@x_cmd "s`\"\\x\\\$\\")
 
+# Generated macro calls need not have a source file.
+let ex = Expr(:macrocall, GlobalRef(Core, Symbol("@cmd")), LineNumberNode(1), "example hello")
+    @test Core.eval(@__MODULE__, ex).exec == ["example", "hello"]
+end
+
 # Check multiline command literals
 @test Expr(:macrocall, GlobalRef(Core, Symbol("@cmd")), LineNumberNode(@__LINE__, Symbol(@__FILE__)), "multiline\ncommand\n") == :```
 multiline
@@ -2008,6 +2013,20 @@ function f_break_loop()
 end
 @test f_break_loop() == 3
 
+# Closures made in each iteration share a variable declared outside the loop, also when
+# captured right after the assignment. Check flisp too, since it may not be the active lowerer
+let ex = :(let x, fs = []
+               for i in 1:3
+                   x = i
+                   push!(fs, () -> x)
+               end
+               [f() for f in fs]
+           end)
+    @test Core.eval(@__MODULE__, ex) == [3, 3, 3]
+    flisp_ex = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+    @test Core.eval(@__MODULE__, flisp_ex) == [3, 3, 3]
+end
+
 # `_` should not create a global (or local)
 f30656(T) = (t, _)::Pair -> t >= T
 f30656(10)(11=>1)
@@ -2793,6 +2812,26 @@ import .Mod: x as x2
 
 @test x2 == 1
 @test !@isdefined(x)
+
+# A bare global declaration yields to either form of explicit import.
+module WeakImport
+global b, x
+import ..Mod: x as b
+using ..Mod: x
+end
+@test isdefined(WeakImport, :b) && WeakImport.b === Mod.x
+@test isdefined(WeakImport, :x) && WeakImport.x === Mod.x
+
+# Once assigned, even a weak declaration keeps its value.
+module AssignedImport
+global x, y
+setglobal!(AssignedImport, :x, 42)
+setglobal!(AssignedImport, :y, nothing)
+end
+@test_warn "conflicts with an existing identifier" Core.eval(AssignedImport, :(import ..Mod: x))
+@test_warn "conflicts with an existing identifier" Core.eval(AssignedImport, :(using ..Mod: x as y))
+@test AssignedImport.x === 42
+@test AssignedImport.y === nothing
 
 module_names = names(@__MODULE__; all=true, imported=true)
 @test :x2 ∈ module_names
@@ -4594,6 +4633,13 @@ end
         c = CallableStruct(5)
         @test c() === c
 
+        # An argument can't have the name that stands for the function itself.
+        # provisional, crutcher/verne#4462: 1.14.0-rc2 takes it, 1.13 doesn't
+        @test Meta.isexpr(Meta.lower(@__MODULE__, :(f(var"#self#") = 1)), :error)
+        # The same for `..'`, which is an error like `*'`.
+        @test_throws Meta.ParseError Meta.parse("..'")
+        @test_throws Meta.ParseError Meta.parse("*'")
+
         # In closures, var"#self#" should refer to the enclosing function,
         # NOT the enclosing struct instance
         struct CallableStruct2; end
@@ -4678,10 +4724,16 @@ end
 end
 
 let d = Dict(:a=>1)
-    # quoted symbols should not be recognized as argument uses
+    # The quoted key is independent of the argument named a.
+    lookup(a=d[:a], b=d[:a]) = (a,b)
+    @test lookup(:another) == (:another, 1)
+
+    # Independent defaults go straight to the two-argument method.
     foo(a=d[:a], b=d[:a]) = 1
     foo(a::Int) = 2
     @test foo() == 1
+    @test foo(1) == 2
+    @test foo(1.0) == foo(1,1) == 1
 end
 
 # Test new macroexpand functionality - define test module at top level
@@ -4830,4 +4882,614 @@ end
     @test (@macroexpand @ccall_esc_callee_20392()).args[3] === :cdecl
     # but only there: the names are ordinary variables elsewhere
     @test (@macroexpand @call_cdecl_20392()).args[2] == GlobalRef(@__MODULE__, :cdecl)
+end
+
+include("update_once.jl")
+
+@testset "index operands, bounds and splats" begin
+    a = [1 2; 3 4]
+    b = [5 6; 7 8]
+    x = a
+    # A read of a named array reads the name first, with a splat, too, as getindex(x, i...) does
+    @test x[(x=b; 1), (1,)...] == getindex(a, 1, 1) == 1
+    x = a
+    @test x[(1,)..., (x=b; 1)] == 1
+    x = a
+    @test (@view x[(1,)..., (x=b; 1)])[] == 1
+    x = a
+    @test x[(x=b; 1), end] == 2
+    x = a
+    @test x[(x=b; 1), (() -> end)()] == 2
+    i = 1
+    a[(i=2; 1), 1] = i
+    @test a[1,1] == 1
+    log = Symbol[]
+    arr() = (push!(log, :arr); a)
+    idx() = (push!(log, :idx); (1,))
+    rhs() = (push!(log, :rhs); 9)
+    arr()[idx()..., end] = rhs()
+    @test log == [:arr, :idx, :rhs]
+    @test a[1,2] == 9
+    empty!(log)
+    arr()[begin, idx()...] = rhs()
+    @test log == [:arr, :idx, :rhs]
+    @test a[1,1] == 9
+    empty!(log)
+    arr()[idx()..., 1] = rhs()
+    @test log == [:idx, :rhs, :arr]
+    empty!(log)
+    arr()[idx()..., 1] += 1
+    @test log == [:idx, :arr]
+    empty!(log)
+    arr()[idx()..., :] .= rhs()
+    @test log == [:idx, :arr, :rhs]
+    # An array that isn't a name comes after the splat
+    empty!(log)
+    arr()[idx()..., 1]
+    @test log == [:idx, :arr]
+end
+
+module PropertyOperandOrder
+using Test
+struct Setter{F}
+    f::F
+end
+Base.setproperty!(s::Setter, ::Symbol, v) = getfield(s, :f)(v)
+@testset "property receiver and assignment result" begin
+    a, b = Ref(1), Ref(2)
+    x = a
+    x.x = (x=b; 3)
+    @test (a[], b[]) == (1, 3)
+    x = a
+    identity(x).x = (x=b; 3)
+    @test (a[], b[]) == (3, 3)
+    n = 1
+    obj = Setter(v -> (n=2))
+    value = identity(begin obj.x = n end)
+    @test (value, n) == (1, 2)
+end
+end
+
+module ComparisonOperandOrder
+using Test
+struct Bump{F}
+    f::F
+end
+Base.:<(b::Bump, x::Int) = (b.f(); true)
+@testset "shared comparison operands" begin
+    a = 1
+    ok = a < (a=2) < 3
+    @test ok
+    x = 1
+    ok = Bump(() -> (x=3)) < x < 2
+    @test ok
+    @test x == 3
+    # Both comparisons refine a local, even if the loop reassigns it.
+    ex = :(function (v)
+               x = nothing
+               for y in v
+                   x = y
+                   if nothing !== x !== missing
+                       return x
+                   end
+               end
+               0
+           end)
+    lowered = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+    for f in (Core.eval(@__MODULE__, ex), Core.eval(@__MODULE__, lowered))
+        @test only(Base.return_types(f, (Vector{Union{Int,Nothing,Missing}},))) === Int
+    end
+    log = Int[]
+    v(i) = (push!(log, i); i)
+    ok = v(1) .< v(2) .< v(3)
+    @test ok
+    @test log == 1:3
+    empty!(log)
+    ok = v(1) < v(2) .< v(3)
+    @test ok
+    @test log == [2,1,3]
+    empty!(log)
+    ok = 1 < 0 < v(2) < v(3) .< 4
+    @test !ok
+    @test log == [3]
+    # A name before a dotted operator is read where it stands.
+    before(x) = (x = 2; 1) < x .< 4
+    @test before(1)
+    assigned() = (x = 2; 1) < x .< 4
+    @test assigned()
+    skipped(x) = 3 < 1 < x .< 4
+    @test !skipped(1)
+end
+end
+
+# Plain names on the left are read again after the right-hand side, as without the type.
+@testset "typed stores evaluate the calls in their location once" begin
+    a = [0,0]
+    i = 1
+    a[i]::Int = (i=2)
+    @test a == [0,2]
+    a = [0,0]
+    i = 1
+    a[i]::Int = (i=2; 2)
+    @test a == [0,2]
+    original = a
+    a[end]::Int = (a=[4]; 3)
+    @test original == [0,3]
+    @test a == [4]
+    x, y = Ref(1), Ref(2)
+    z = x
+    z.x::Int = (z=y; 3)
+    @test (x[], y[]) == (1,3)
+end
+
+@testset "captures in local type expressions" begin
+    for (ex, expected) in (
+        (:(let
+               function deferred(x)
+                   fs = Any[]
+                   y = 0
+                   x = 1
+                   local y::(push!(fs, () -> x); Int)
+                   only(fs)()
+               end
+               deferred(0)
+           end), 1),
+        (:(let
+               function nested_writer(x)
+                   fs = Any[]
+                   local y::(push!(fs, () -> x); Int)
+                   write_y() = (y = 3)
+                   write_y()
+                   x = 2
+                   only(fs)()
+               end
+               nested_writer(0)
+           end), 2),
+        (:(let
+               function before_declaration(x, z)
+                   fs = Any[]
+                   write_y() = (y = 3)
+                   write_y()
+                   x = 2
+                   z = 3
+                   local y::(push!(fs, () -> x); Int)
+                   (only(fs)(), fieldtypes(typeof(() -> z)))
+               end
+               before_declaration(0, 0)
+           end), (2, (Int,))),
+        (:(let
+               function alternate_stores(x)
+                   fs = Any[]
+                   local y::(push!(fs, () -> x); Int)
+                   if x == 1
+                       y = 1
+                   else
+                       y = 2
+                   end
+                   x = 3
+                   only(fs)()
+               end
+               (alternate_stores(0), alternate_stores(1))
+           end), (3, 3)),
+        (:(let
+               function alternate_reads(x)
+                   fs = Any[]
+                   local y::(push!(fs, () -> x); Int)
+                   store() = (y = 1)
+                   store()
+                   if x == 1
+                       z = y
+                   else
+                       z = y
+                   end
+                   x = 3
+                   (z, !isempty(fs) && all(f -> f() == 3, fs))
+               end
+               alternate_reads(0)
+           end), (1, true)),
+        (:(let
+               function repeated_stores()
+                   local f
+                   local x::(f = () -> 1; Vector{typeof(f)})
+                   x = []
+                   push!(x, f)
+                   x = x
+                   only(x)()
+               end
+               repeated_stores()
+           end), 1),
+        (:(let
+               function fresh_captures()
+                   fs = Any[]
+                   local x::(let n = length(fs)
+                                 push!(fs, () -> n)
+                                 Int
+                             end)
+                   x = 1
+                   x = 2
+                   (map(f -> f(), fs), allequal(map(typeof, fs)))
+               end
+               fresh_captures()
+           end), ([0, 1], true)),
+        (:(let
+               function nested_stores(n)
+                   fs = Any[]
+                   local x::(push!(fs, () -> n); Int)
+                   store() = (x = 1)
+                   store()
+                   x = 2
+                   n = 3
+                   y = x
+                   (y, map(f -> f(), fs), allequal(map(typeof, fs)))
+               end
+               nested_stores(0)
+           end), (2, [3, 3, 3], true)),
+        (:(let
+               fs = Any[]
+               local x::(push!(fs, () -> 1); Int)
+               if false
+                   x = 0
+               end
+               x = 1
+               x = 2
+               (map(f -> f(), fs), allequal(map(typeof, fs)))
+           end), ([1, 1], true)),
+        (:(let
+               function write_in_type(x)
+                   local y::(x = 2; Int)
+                   getx = () -> x
+                   y = 3
+                   getx()
+               end
+               write_in_type(0)
+           end), 2),
+        (:(let
+               fs = Any[]
+               local y::(push!(fs, () -> x); Int)
+               y = (x = 1)
+               (only(fs)(), fieldtypes(typeof(only(fs))))
+           end), (1, (Int,))),
+        (:(let
+               function unrelated(x, z)
+                   fs = Any[]
+                   y = 0
+                   x = 1
+                   z = 2
+                   local y::(push!(fs, () -> x); Int)
+                   fieldtypes(typeof(() -> z))
+               end
+               unrelated(0, 0)
+           end), (Int,)))
+        @test Core.eval(@__MODULE__, ex) == expected
+        lowered = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+        @test Core.eval(@__MODULE__, lowered) == expected
+    end
+end
+
+@testset "tuple RHS precedes destructuring" begin
+    for (ex, expected) in (
+        (:(let x=2
+               v = (local (a,b) = (x, (x=5; x)))
+               (v,a,b)
+           end), ((2,5),2,5)),
+        (:(let a=3
+               readit = () -> a
+               a,b = 1,readit()
+               (a,b)
+           end), (1,3)),
+        (:(let a=3
+               try
+                   a,b = 1,throw(:stop)
+               catch
+               end
+               a
+           end), 3),
+        (:(let x=2
+               v = (local (a,b...,c) = (x, 4, (x=5; x)))
+               (v,a,b,c)
+           end), ((2,4,5),2,(4,),5)))
+        @test Core.eval(@__MODULE__, ex) == expected
+        lowered = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+        @test Core.eval(@__MODULE__, lowered) == expected
+    end
+end
+
+@testset "slurped bindings have the scope of their siblings" begin
+    # Use fresh modules so neither the global nor the constant escapes the test.
+    for (ex, expected) in (
+        (:(let b = 0
+               v = let (a, b..., c) = (1, 2, 3)
+                   b
+               end
+               (v, b)
+           end), ((2,), 0)),
+        (:(let b = 0
+               v = let
+                   local (a, b::Tuple...) = (1, 2, 3)
+                   b
+               end
+               (v, b)
+           end), ((2, 3), 0)),
+        (:(let b = 0
+               fs = Any[]
+               for (a, b...) in ((1, 2), (1, 3))
+                   push!(fs, () -> b)
+               end
+               (fs[1](), fs[2](), b)
+           end), ((2,), (3,), 0)),
+        (:(let b = 0
+               v = [b for (a, (b..., c)) in ((1, (2, 3)),) if a == 1]
+               f((a, b...)) = b
+               (only(v), f((1, 4)), b)
+           end), ((2,), (4,), 0)),
+        (:(begin
+               b = 0
+               function store()
+                   global (a, b..., c) = (1, 2, 3)
+               end
+               store()
+               b
+           end), (2,)),
+        (:(begin
+               global const (a, b..., c) = (1, 2, 3)
+               b
+           end), (2,)),
+        (:(let b = 0
+               let
+                   (a, b...) = (1, 2, 3)
+               end
+               b
+           end), (2, 3)))
+        @test Core.eval(Module(), ex) == expected
+        m = Module()
+        lowered = Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+        @test Core.eval(m, lowered) == expected
+    end
+end
+
+# Evaluate with the default lowerer, whichever is active
+eval_default(m, ex) = Core.eval(m, Base.JuliaLowering.core_lowering_hook(
+    m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1])
+
+@testset "`for outer` with a slurped name" begin
+    # The older lowerer refuses these
+    @test eval_default(Module(), :(let a = 0, b = ()
+        for outer (a, b...) in ((1, 2), (1, 3)); end
+        (a, b)
+    end)) == (1, (3,))
+    @test eval_default(Module(), :(let a = 0, b = (), c = 0
+        for outer (a, (b..., c)) in ((1, (2, 3, 4)),); end
+        (a, b, c)
+    end)) == (1, (2, 3), 4)
+end
+
+@testset "a closure in a local declaration's type can use the variable" begin
+    for (ex, expected) in (
+        (:(let fs = Any[]
+               local a::(push!(fs, () -> a); Int)
+               a = 1
+               (a, fs[1]())
+           end), (1, 1)),
+        (:(let fs = Any[]
+               local a::(g() = a; push!(fs, g); Int)
+               a = 1
+               g2() = (a += 1)
+               g2()
+               (a, fs[1]())
+           end), (2, 2)))
+        m = Module()
+        lowered = Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+        @test Core.eval(m, lowered) == expected
+        @test Core.eval(Module(), ex) == expected
+    end
+    # The older lowerer refuses an opaque closure there
+    for type in (:(Base.Experimental.@opaque(() -> a); Int),
+                 :(Base.Experimental.@opaque(() -> (() -> a)); Int),
+                 :(g = () -> 1; Base.Experimental.@opaque(() -> a); Int))
+        m = Module()
+        ex = :(function f()
+            local a::$type
+            a = 1
+            a = 2
+            a
+        end)
+        @test_throws ErrorException Core.eval(m, Base.fl_lower(m, ex, Base.get_world_counter(),
+            false, LineNumberNode(0, :none))[1])
+    end
+    # At top level, a signature in the type can use the variables around it. In the
+    # older lowerer they have no value yet.
+    for ex in (:(let T = Int
+                     local y::(g(x::T) = x; g(1); Int)
+                     y = 2
+                     y
+                 end),
+               :(let
+                     T = Int
+                     local y::(g(x::S) where {S<:T} = x; g(1); Int)
+                     h = () -> (y = 2)
+                     h()
+                     y
+                 end))
+        @test eval_default(Module(), ex) == 2
+    end
+    # An assignment in its own type has no end. Both lowerers have to notice.
+    for flisp in (0, 1)
+        script = """
+            try
+                Core.eval(Main, :(function f(); local a::(if false; a = 1; end; Int); a = 2; a; end))
+                println(f())
+            catch e
+                println(typeof(e))
+            end
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, "JULIA_USE_FLISP_LOWERING" => "$flisp")
+        out = Pipe()
+        p = run(pipeline(ignorestatus(cmd); stdout=out, stderr=devnull); wait=false)
+        close(out.in)
+        ended = timedwait(() -> process_exited(p), 120) === :ok
+        ended || kill(p, Base.SIGKILL)
+        @test ended
+        @test occursin("StackOverflowError", read(out, String))
+    end
+end
+
+@testset "stores in a swap run in order" begin
+    for (ex, expected) in (
+        (:(let a = [0, 0], i = 1
+               a[i], i = (9, 2)
+               (a, i)
+           end), ([0, 9], 2)),
+        (:(let a = [0, 0], i = 1
+               i, a[i] = (2, 9)
+               (a, i)
+           end), ([0, 9], 2)))
+        @test Core.eval(Module(), ex) == expected
+        m = Module()
+        lowered = Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1]
+        @test Core.eval(m, lowered) == expected
+    end
+end
+
+@testset "`begin` and `end` belong to the array before the value is computed" begin
+    for (ex, expected) in (
+        (:(last(stack)[end] = sum(pop!(stack))), ([1, 2], [3, 7])),
+        (:(last(stack)[begin] = sum(pop!(stack))), ([1, 2], [7, 4])),
+        (:(last(stack)[min(1, end)] = sum(pop!(stack))), ([1, 2], [7, 4])),
+        (:(last(stack)[(() -> end)()] = sum(pop!(stack))), ([1, 2], [3, 7])),
+        (:(last(stack)[(1,)..., end] = sum(pop!(stack))), ([1, 2], [7, 4])),
+        # The bounds are those after it
+        (:(last(stack)[end] = pop!(last(stack))), ([1, 2], [4])),
+        # With a literal index and in a chain, the value comes first
+        (:(last(stack)[2] = sum(pop!(stack))), ([1, 7], [3, 4])),
+        (:(v = last(stack)[end] = sum(pop!(stack))), ([1, 7], [3, 4])))
+        for flisp in (false, true)
+            m = Module()
+            body = :(let a = [1, 2], b = [3, 4], stack = [a, b]
+                         $ex
+                         (a, b)
+                     end)
+            flisp && (body = Base.fl_lower(m, body, Base.get_world_counter(), false, LineNumberNode(0, :none))[1])
+            @test Core.eval(m, body) == expected
+        end
+    end
+    for flisp in (false, true)
+        m = Module()
+        body = :(let buffer = [3, 4], stack = [buffer]
+                     last(stack)[end] = sum(pop!(stack))
+                     buffer
+                 end)
+        flisp && (body = Base.fl_lower(m, body, Base.get_world_counter(), false, LineNumberNode(0, :none))[1])
+        @test Core.eval(m, body) == [3, 7]
+    end
+end
+
+module IndexOrder
+using Test
+import ..eval_default
+struct Keywords
+    data::Vector{Any}
+end
+Base.getindex(x::Keywords, i; k) = (x.data[i], k)
+Base.setindex!(x::Keywords, v, i; k) = (x.data[i] = (v, k); x)
+
+function eval_flisp(ex)
+    m = Module()
+    Core.eval(m, :(const Keywords = $Keywords))
+    Core.eval(m, Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1])
+end
+
+function eval_both(ex)
+    results = map((false, true)) do flisp
+        m = Module()
+        Core.eval(m, :(const Keywords = $Keywords))
+        body = flisp ? Base.fl_lower(m, ex, Base.get_world_counter(), false, LineNumberNode(0, :none))[1] : ex
+        Core.eval(m, body)
+    end
+    @test isequal(results[1], results[2])
+    return results[1]
+end
+
+@testset "order of the array, the indices and the stored value" begin
+    for (ex, order, flisp_order...) in (
+        # Splatted indices, and the ones beside them, come first
+        (:(a()[i()...]), "ia"),
+        (:(a()[i(), j()...]), "ija"),
+        (:(a()[i()...] = v()), "iva"),
+        (:(a()[i(), j()...] = v()), "ijva"),
+        (:(a()[i(), j()...] += v()), "ijav"),
+        (:(a()[i()...] .= v()), "iav"),
+        (:(a()[i()...] .+= v()), "iav"),
+        # `begin` and `end` need the array
+        (:(a()[i()..., end]), "ai"),
+        (:(a()[i()..., end] = v()), "aiv"),
+        (:(a()[begin, j()...] = v()), "ajv"),
+        (:(a()[i()..., end] += v()), "aiv"),
+        (:(a()[i(), end] = v()), "avi"),
+        (:(a()[i(), j()] = v()), "vaij"),
+        (:(a()[i(), j()] += v()), "aijv"),
+        # The value comes first in destructuring, chains and loops
+        (:((a()[i()...], x) = (v(), 1)), "via"),
+        (:(x = a()[i()...] = v()), "via"),
+        (:(a()[i()...] = a()[i(), j()...] = v()), "vijaia"),
+        (:(for a()[i()...] in (v(),); end), "via"),
+        (:(a()[i()...] = a()[j()...]), "ijaa"),
+        # In a typed target
+        (:(a()[i(), j()...]::Any = v()), "aijv"),
+        (:(a()[i(), j()...]::Any += v()), "ijav", "aijv"),
+        # A keyword's value stays beside the array, or in the older lowerer beside the indices
+        (:(b()[i()..., k=k()]), "ibk", "ikb"),
+        (:(b()[k=k(), i()...] = v()), "ivbk", "kivb"),
+        (:(b()[i()..., k=k()]::Any = v()), "bikv"),
+        # An inner `begin` belongs to another array
+        (:(a()[c()[begin]] = v()), "avc", "vac"))
+        ex = :(let log = String[], x = 0
+            f(s, x) = (push!(log, s); x)
+            array = reshape(Any[[1], [2], [3], [4]], 2, 2)
+            a() = f("a", array)
+            b() = f("b", $Keywords(Any[1, 2]))
+            i() = f("i", 1)
+            j() = f("j", 1)
+            k() = f("k", 1)
+            v() = f("v", [1])
+            c() = f("c", [1])
+            $ex
+            join(log)
+        end)
+        if isempty(flisp_order)
+            @test eval_both(ex) == order
+        else
+            @test eval_default(@__MODULE__, ex) == order
+            @test eval_flisp(ex) == only(flisp_order)
+        end
+    end
+end
+
+@testset "the order decides which value is stored where" begin
+    @test eval_both(:(let s = Any[10, (1,)], a = [0, 0]
+        a[pop!(s)...] = pop!(s)
+        a
+    end)) == [10, 0]
+    @test eval_both(:(let s = Any[10, (2,)], a = [0 0]
+        a[1, pop!(s)...] = pop!(s)
+        a
+    end)) == [0 10]
+    @test eval_both(:(let s = Any[10, (1,)], a = [5, 5]
+        a[pop!(s)...] += pop!(s)
+        a
+    end)) == [15, 5]
+    @test eval_both(:(let s = Any[[7, 8], (2,)]
+        pop!(s)[pop!(s)...]
+    end)) == 8
+    # The value of the expression is the stored one
+    @test eval_both(:(let a = [0, 0], c = 1
+        x = begin a[(c = 9; 1)] = c end
+        y = begin a[(c = 7; (2,))...] = c end
+        (x, a[1], y, a[2])
+    end)) == (1, 1, 7, 7)
+    # An update evaluates and iterates its indices once
+    @test eval_both(:(let a = [0, 0], n = 0
+        a[(n += 1; Iterators.Stateful((1,)))...] += 5
+        (a, n)
+    end)) == ([5, 0], 1)
+end
 end

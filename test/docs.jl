@@ -82,6 +82,8 @@ function break_me_docs end
 
 # `hasdoc` returns `true` on a name with a docstring.
 @test Docs.hasdoc(Base, :map)
+# The reduction order warning must also appear in the rendered help.
+@test occursin(r"(?i)floating-point[^.]*reorder", string(@doc reduce))
 # `hasdoc` returns `false` on a name without a docstring.
 @test !isdefined(Base, :_this_name_doesnt_exist_) && !Docs.hasdoc(Base, :_this_name_doesnt_exist_)
 @test isdefined(Base, :_typed_vcat) && !Docs.hasdoc(Base, :_typed_vcat)

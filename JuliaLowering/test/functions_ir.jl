@@ -623,11 +623,9 @@ end
 8   (call core.svec %₅ %₆ %₇)
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
-    slots: [slot₁/#self#(called) slot₂/x(single_assign)]
-    1   1
-    2   (= slot₂/x %₁)
-    3   (call slot₁/#self# slot₂/x slot₂/x)
-    4   (return %₃)
+    slots: [slot₁/#self#(called)]
+    1   (call slot₁/#self# 1)
+    2   (return %₁)
 10  latestworld
 11  TestMod.f
 12  (call core.TypeEqOf %₁₁)
@@ -994,12 +992,13 @@ end
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/#arg#destructured#3 slot₄/w(!read) slot₅/y(!read,single_assign) slot₆/z(!read,single_assign) slot₇/(single_assign)]
-    1   (call top.indexed_iterate slot₃/#arg#destructured#3 1)
-    2   (= slot₅/y (call core.getfield %₁ 1))
-    3   (= slot₇/ (call core.getfield %₁ 2))
-    4   (call top.indexed_iterate slot₃/#arg#destructured#3 2 slot₇/)
-    5   (= slot₆/z (call core.getfield %₄ 1))
-    6   (return core.nothing)
+    1   slot₃/#arg#destructured#3
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₅/y (call core.getfield %₂ 1))
+    4   (= slot₇/ (call core.getfield %₂ 2))
+    5   (call top.indexed_iterate %₁ 2 slot₇/)
+    6   (= slot₆/z (call core.getfield %₅ 1))
+    7   (return core.nothing)
 10  latestworld
 11  TestMod.f
 12  (return %₁₁)
@@ -1035,9 +1034,10 @@ end
 19  (call core.define_method TestMod TestMod.f %₁₈
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/#arg#destructured#2 slot₃/x(!read,single_assign)]
-    1   (call top.indexed_iterate slot₂/#arg#destructured#2 1)
-    2   (= slot₃/x (call core.getfield %₁ 1))
-    3   (return core.nothing)
+    1   slot₂/#arg#destructured#2
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (return core.nothing)
 20  latestworld
 21  TestMod.f
 22  (return %₂₁)
@@ -1273,11 +1273,13 @@ end
 9   (call core.define_method TestMod TestMod.f %₈
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/#arg#destructured#2 slot₃/#arg#destructured#3]
-    1   (call top.indexed_iterate slot₂/#arg#destructured#2 1)
-    2   (call core.getfield %₁ 1)
-    3   (call top.indexed_iterate slot₃/#arg#destructured#3 1)
-    4   (call core.getfield %₃ 1)
-    5   (return core.nothing)
+    1   slot₂/#arg#destructured#2
+    2   (call top.indexed_iterate %₁ 1)
+    3   (call core.getfield %₂ 1)
+    4   slot₃/#arg#destructured#3
+    5   (call top.indexed_iterate %₄ 1)
+    6   (call core.getfield %₅ 1)
+    7   (return core.nothing)
 10  latestworld
 11  TestMod.f
 12  (return %₁₁)

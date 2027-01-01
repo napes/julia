@@ -432,6 +432,44 @@ let
 end
 """) isa Core.Box
 
+# A labeled block with no break falls through - no Box
+@test jl_eval(test_mod, """
+let
+    local y
+    @label L begin
+        y = 1
+    end
+    f = ()->y
+    f.y
+end
+""") === 1
+
+# Labeled break can skip the assignment - needs Box
+@test jl_eval(test_mod, """
+let skip = true
+    local y
+    @label L begin
+        skip && break L
+        y = 1
+    end
+    f = ()->y
+    f.y
+end
+""") isa Core.Box
+
+# Assignment dominates the block and the captures in and after it - no Box
+@test jl_eval(test_mod, """
+let
+    y = 1
+    @label L begin
+        f = ()->y
+        break L
+    end
+    g = ()->y
+    g.y
+end
+""") === 1
+
 # Argument reassigned inside loop - needs Box (argument is implicitly declared outside loop) (issue #37690)
 @test JuliaLowering.include_string(test_mod, """
 begin
@@ -471,7 +509,8 @@ let x = JuliaLowering.include_string(test_mod, """
     @test x.contents == 3
 end
 
-# Variable in while-true loop with post-dominated capture (not captured in a branch) - no Box
+# Variable in while-true loop captured right after its assignment - needs Box,
+# since the next iteration assigns to it again
 let x = JuliaLowering.include_string(test_mod, """
     begin
         function f_break_loop2()
@@ -489,9 +528,81 @@ let x = JuliaLowering.include_string(test_mod, """
         f_break_loop2()
     end
     """)
-    @test x isa Int
-    @test x === 3
+    @test x isa Core.Box
+    @test x.contents == 3
 end
+
+# Straight-line captures in a loop share a variable declared outside of it
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_captures()
+        local x
+        fs = []
+        for i in 1:3
+            x = i
+            push!(fs, () -> x)
+        end
+        [f() for f in fs]
+    end
+    f_loop_captures()
+end
+""") == [3, 3, 3]
+
+# Argument, captured by a named function in the inner of two loops
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_nested_loop_captures(x)
+        fs = []
+        for i in 1:2
+            for j in 1:2
+                x = (i, j)
+                g() = x
+                push!(fs, g)
+            end
+        end
+        [f() for f in fs]
+    end
+    f_nested_loop_captures(0)
+end
+""") == fill((2, 2), 4)
+
+# The capture is skipped when the last assignment is followed by a throw (issue #37690)
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_try_capture()
+        local f
+        local x
+        for i in 1:2
+            try
+                x = i
+                i == 2 && error()
+                f = () -> x
+            catch
+            end
+        end
+        f()
+    end
+    f_loop_try_capture()
+end
+""") == 2
+
+# Assigned before the loop, or declared inside of it - no Box
+@test JuliaLowering.include_string(test_mod, """
+begin
+    function f_loop_no_box()
+        x = 1
+        fs = []
+        for i in 1:2
+            y = i
+            if i > 0
+                push!(fs, () -> (x, y))
+            end
+        end
+        [(f.x, f.y) for f in fs]
+    end
+    f_loop_no_box()
+end
+""") == [(1, 1), (1, 2)]
 
 let keep = JuliaLowering.include_string(test_mod, """
     begin
@@ -917,6 +1028,29 @@ func_in_own_sp(func_in_own_sp)
         g
     end
     """)
+    @testset "outer variable in signature: $sig" for sig in [
+            "g(y::T) = y"
+            "g(y::S) where {S<:T} = y"
+            "g(y::T = 1) = y"
+            "g(; y::T = 1) = y"
+            "(y::T) -> y"
+            "g(y::(T = Int)) = y"
+            "g(::Val{@isdefined(T)}) = 1"
+            "g(y::(() -> T)()) = y"
+            "g(y::(() -> (T = Int))()) = y"
+            "g(y::(Base.Experimental.@opaque () -> T)()) = y"
+            "g(y::(h(z::T) = z; Int)) = y"
+            "k = () -> (g(y::T) = y)"
+        ]
+        msg(var) = "$var `T` cannot be used in the signature of an inner function"
+        @test_throws msg("argument") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(T); $sig; end")
+        @test_throws msg("local variable") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(); T = Int; $sig; end")
+        # Reassigned in a closure, so boxed
+        @test_throws msg("argument") JuliaLowering.include_string(
+            test_mod, "function f_outer_in_sig(T); r() = (T = Any); $sig; end")
+    end
 
     # Global method definitions can't be nested inside functions (flisp errors
     # identically).
@@ -1079,11 +1213,11 @@ func_in_own_sp(func_in_own_sp)
     # Undetermined static parameter throws at closure creation (flisp parity)
     @test_throws UndefVarError JuliaLowering.include_string(test_mod, """
     begin
-        function f_undet_sp_creation(x::T, y::S) where {T, S>:T}
-            g(z::S) = z
+        function f_undet_sp_creation(x::Union{T,Nothing}) where {T}
+            g(z::T) = z
             g
         end
-        f_undet_sp_creation(1, 2.5)
+        f_undet_sp_creation(nothing)
     end
     """)
 
@@ -1700,3 +1834,15 @@ end
     @test fl_eval(Module(), ex_undef_inner_short) == 2
     @test_broken jl_eval(Module(), ex_undef_inner_short; edition=JL_NEW_EDITION) == 2
 end
+
+# Re-entering a fallthrough block must update the captured binding.
+@test jl_eval(test_mod, """
+let f=nothing
+    @label again
+    @label body begin
+        x = isnothing(f)
+    end
+    x && (f = () -> x; @goto again)
+    f()
+end
+""") === false

@@ -566,6 +566,12 @@ end
 end
 
 @testset "expr compat: #self# becomes `thisfunction`" begin
+    @test_throws "conflicts with an argument" jl_eval(test_mod, raw"""
+    shadow_nested(((var"#self#", b), c)) = var"#self#"
+    """; edition=JL_OLD_EDITION)
+    @test_throws "function argument name not unique" jl_eval(test_mod, raw"""
+    shadow_self(var"#self#"::Int) = var"#self#"
+    """; edition=JL_OLD_EDITION)
     @test jl_eval(test_mod, raw"""
     (function var_self()
         var"#self#"
@@ -658,6 +664,10 @@ end
         "p^-2"                                 => (:literal, -2)
         "p^(2)"                                => (:literal, 2)
         "^(p, 2)"                              => (:literal, 2)
+        "^(p, 2;)"                             => (:literal, 2)
+        "^(p, 1 + 1;)"                         => (:call, 2)
+        "let kw = (;); ^(p, 2; kw...) end"     => (:literal, 2)
+        "let kw = (;); ^(p, 1 + 1; kw...) end" => (:call, 2)
         "p^$(typemax(Int))"                    => (:literal, typemax(Int))
         "p^$(BigInt(typemax(Int)) + 1)"        => (:call, BigInt(typemax(Int)) + 1)
         "p^true"                               => (:call, true)
@@ -688,6 +698,8 @@ end
         @test (str, fl) == (str, expected) context=str
         @test (str, jl) == (str, fl) context=str
     end
+    # flisp makes an ordinary call of this one
+    @test jl_eval(pow_mod, "(^).(p, 2;)"; edition=JL_OLD_EDITION) == (:literal, 2)
 
     let ex = parsestmt(SyntaxTree, "let q = p; q ^= 2; q end")
         @test fl_eval(pow_mod, ex) == (:literal, 2)

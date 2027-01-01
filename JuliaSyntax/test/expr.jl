@@ -16,6 +16,9 @@
         @test parseatom(":(1+2)") == Expr(:quote, Expr(:call, :+, 1, 2))
         @test parseatom(":...") == QuoteNode(Symbol("..."))
         @test parseatom(":(...)") == QuoteNode(Symbol("..."))
+        @test parseall(":..'\nx=1") ==
+            Expr(:toplevel, LineNumberNode(1), Expr(Symbol("'"), QuoteNode(Symbol(".."))),
+                 LineNumberNode(2), :(x = 1))
         # Compatibility hack for VERSION >= v"1.4"
         # https://github.com/JuliaLang/julia/pull/34077
         @test parseatom(":true") == Expr(:quote, true)
@@ -119,6 +122,8 @@
                 Expr(:function, :f)
             @test parsestmt("macro f end") ==
                 Expr(:macro, :f)
+            @test parsestmt("function .. end") ==
+                Expr(:function, :..)
 
             # weird cases with extra parens
             @test parsestmt("function (f() where T) end") ==
@@ -848,6 +853,10 @@
 
     @testset "import" begin
         @test parsestmt("import A") == Expr(:import, Expr(:., :A))
+        for gap in (" ", "#=gap=#")
+            @test_throws JuliaSyntax.ParseError parsestmt("import A..$(gap).")
+        end
+        @test parsestmt("import A...") == parsestmt("import A. ..")
         @test parsestmt("import A.(:b).:c: x.:z", ignore_warnings=true) ==
             Expr(:import, Expr(Symbol(":"), Expr(:., :A, :b, :c), Expr(:., :x, :z)))
         # Stupid parens and quotes in import paths

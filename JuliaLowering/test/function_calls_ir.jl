@@ -12,32 +12,31 @@ f(x, y)
 # Keyword calls
 f(x; a=1, b=2)
 #---------------------
-1   (call core.tuple :a :b)
-2   (call core.apply_type core.NamedTuple %₁)
-3   (call core.tuple 1 2)
-4   (call %₂ %₃)
-5   TestMod.f
-6   TestMod.x
-7   (call core.kwcall %₄ %₅ %₆)
+1   TestMod.f
+2   TestMod.x
+3   (call core.tuple :a :b)
+4   (call core.apply_type core.NamedTuple %₃)
+5   (call core.tuple 1 2)
+6   (call %₄ %₅)
+7   (call core.kwcall %₆ %₁ %₂)
 8   (return %₇)
 
 ########################################
 # Keyword call with only splats for kws
 f(; ks1..., ks2...)
 #---------------------
-1   (call core.NamedTuple)
-2   TestMod.ks1
-3   (call top.merge %₁ %₂)
-4   TestMod.ks2
-5   (call top.merge %₃ %₄)
-6   (call top.isempty %₅)
-7   (gotoifnot %₆ label₁₁)
-8   TestMod.f
-9   (call %₈)
+1   TestMod.f
+2   (call core.NamedTuple)
+3   TestMod.ks1
+4   (call top.merge %₂ %₃)
+5   TestMod.ks2
+6   (call top.merge %₄ %₅)
+7   (call top.isempty %₆)
+8   (gotoifnot %₇ label₁₁)
+9   (call %₁)
 10  (return %₉)
-11  TestMod.f
-12  (call core.kwcall %₅ %₁₁)
-13  (return %₁₂)
+11  (call core.kwcall %₆ %₁)
+12  (return %₁₁)
 
 ########################################
 # Error: Call with repeated keywords
@@ -156,24 +155,22 @@ a < b < c(1) .< d .< e
 4   TestMod.a
 5   TestMod.b
 6   (call %₃ %₄ %₅)
-7   (gotoifnot %₆ label₁₂)
+7   (gotoifnot %₆ label₁₁)
 8   TestMod.<
-9   TestMod.b
-10  (= slot₁/ (call %₈ %₉ %₂))
-11  (goto label₁₃)
-12  (= slot₁/ false)
-13  slot₁/
-14  TestMod.<
-15  TestMod.d
-16  (call top.broadcasted %₁₄ %₂ %₁₅)
-17  (call top.broadcasted top.& %₁₃ %₁₆)
-18  TestMod.<
-19  TestMod.d
-20  TestMod.e
-21  (call top.broadcasted %₁₈ %₁₉ %₂₀)
-22  (call top.broadcasted top.& %₁₇ %₂₁)
-23  (call top.materialize %₂₂)
-24  (return %₂₃)
+9   (= slot₁/ (call %₈ %₅ %₂))
+10  (goto label₁₂)
+11  (= slot₁/ false)
+12  slot₁/
+13  TestMod.<
+14  TestMod.d
+15  (call top.broadcasted %₁₃ %₂ %₁₄)
+16  (call top.broadcasted top.& %₁₂ %₁₅)
+17  TestMod.<
+18  TestMod.e
+19  (call top.broadcasted %₁₇ %₁₄ %₁₈)
+20  (call top.broadcasted top.& %₁₆ %₁₉)
+21  (call top.materialize %₂₀)
+22  (return %₂₁)
 
 ########################################
 # Mixed scalar / broadcasted comparison chain
@@ -184,25 +181,22 @@ a .< b .< c < d < e
 3   TestMod.b
 4   (call top.broadcasted %₁ %₂ %₃)
 5   TestMod.<
-6   TestMod.b
-7   TestMod.c
-8   (call top.broadcasted %₅ %₆ %₇)
-9   (call top.broadcasted top.& %₄ %₈)
-10  TestMod.<
-11  TestMod.c
-12  TestMod.d
-13  (call %₁₀ %₁₁ %₁₂)
-14  (gotoifnot %₁₃ label₂₀)
-15  TestMod.<
-16  TestMod.d
-17  TestMod.e
-18  (= slot₁/ (call %₁₅ %₁₆ %₁₇))
-19  (goto label₂₁)
-20  (= slot₁/ false)
-21  slot₁/
-22  (call top.broadcasted top.& %₉ %₂₁)
-23  (call top.materialize %₂₂)
-24  (return %₂₃)
+6   TestMod.c
+7   (call top.broadcasted %₅ %₃ %₆)
+8   (call top.broadcasted top.& %₄ %₇)
+9   TestMod.<
+10  TestMod.d
+11  (call %₉ %₆ %₁₀)
+12  (gotoifnot %₁₁ label₁₇)
+13  TestMod.<
+14  TestMod.e
+15  (= slot₁/ (call %₁₃ %₁₀ %₁₄))
+16  (goto label₁₈)
+17  (= slot₁/ false)
+18  slot₁/
+19  (call top.broadcasted top.& %₈ %₁₈)
+20  (call top.materialize %₁₉)
+21  (return %₂₀)
 
 ########################################
 # Comparison chain fused with other broadcasting
@@ -215,13 +209,12 @@ x .+ (a .< b .< c)
 5   TestMod.b
 6   (call top.broadcasted %₃ %₄ %₅)
 7   TestMod.<
-8   TestMod.b
-9   TestMod.c
-10  (call top.broadcasted %₇ %₈ %₉)
-11  (call top.broadcasted top.& %₆ %₁₀)
-12  (call top.broadcasted %₁ %₂ %₁₁)
-13  (call top.materialize %₁₂)
-14  (return %₁₃)
+8   TestMod.c
+9   (call top.broadcasted %₇ %₅ %₈)
+10  (call top.broadcasted top.& %₆ %₉)
+11  (call top.broadcasted %₁ %₂ %₁₀)
+12  (call top.materialize %₁₁)
+13  (return %₁₂)
 
 ########################################
 # Dotted comparison chain after short circuiting scalar comparison (https://github.com/JuliaLang/julia/issues/62454)
@@ -262,14 +255,14 @@ x.^3
 # Broadcast with keywords
 f.(x, y, z = 1; w = 2)
 #---------------------
-1   (call core.tuple :z :w)
-2   (call core.apply_type core.NamedTuple %₁)
-3   (call core.tuple 1 2)
-4   (call %₂ %₃)
-5   TestMod.f
-6   TestMod.x
-7   TestMod.y
-8   (call core.kwcall %₄ top.broadcasted_kwsyntax %₅ %₆ %₇)
+1   TestMod.f
+2   TestMod.x
+3   TestMod.y
+4   (call core.tuple :z :w)
+5   (call core.apply_type core.NamedTuple %₄)
+6   (call core.tuple 1 2)
+7   (call %₅ %₆)
+8   (call core.kwcall %₇ top.broadcasted_kwsyntax %₁ %₂ %₃)
 9   (call top.materialize %₈)
 10  (return %₉)
 

@@ -346,6 +346,16 @@ end
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(); end") == (2,2,2)
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(0); end") == (0,2,2)
     @test JL.include_string(test_mod, "let y = 2; ((x=y,y=y,z=y)->(x,y,z))(0,0); end") == (0,0,0)
+
+    # The zero-argument wrapper needs none of the static parameters, even
+    # when tracking them takes more than one word of a BitVector.
+    let params = join(("T$i" for i in 1:65), ",")
+        @test_nowarn @test JL.include_string(test_mod, """
+            f_many_sparams(x::Tuple{$params}=ntuple(identity, 65)) where {$params} = T1
+            f_many_sparams()
+            """) === Int
+    end
+
     # defaults containing previous sparams
     @test JL.include_string(test_mod, "(((x::T=1,y=T) where T)->(x,y,T))()") == (1, Int, Int)
     @test JL.include_string(test_mod, "(((x::T=1,y=T) where T)->(x,y,T))(true)") == (true, Bool, Bool)
@@ -1019,6 +1029,26 @@ end
     """)
     @test values(test_mod.f_kw_sparams(1, 1.0; a="a", b='b')) === (Int, Float64, String, Char)
 
+    # Bound variables in a bound do not determine the keyword type.
+    JuliaLowering.include_string(test_mod, """
+    kw_upper(x::S; k::T) where {T, S<:(Vector{T} where T)} = k
+    kw_lower(x::S; k::T) where {T, S>:(Vector{T} where T)} = k
+    kw_let(x::S; k::T) where {T, S<:(let T=Int; Vector{T} end)} = k
+    kw_loop(x::S; k::T) where {T, S<:(begin for T in 1:1; nothing; end; Vector{Int} end)} = k
+    kw_both(x::S; k::T) where {T, S<:Tuple{T, Vector{T} where T}} = k
+    kw_ident(x::S; k::T) where {T, S<:NTuple{sum(T for T in 1:1),Int}} = k
+    kw_pos(x::(let T=Int; T end)=1; k::T) where T = k
+    kw_pos_where(x::(Vector{T} where T); k::T) where T = k
+    """)
+    @test test_mod.kw_upper([1]; k=2) == 2
+    @test test_mod.kw_lower(Any[]; k=2) == 2
+    @test test_mod.kw_let([1]; k=2) == 2
+    @test test_mod.kw_loop([1]; k=2) == 2
+    @test_throws TypeError test_mod.kw_both((1, [2]); k=1.5)
+    @test test_mod.kw_ident((1,); k=2) == 2
+    @test test_mod.kw_pos(k=2) == 2
+    @test test_mod.kw_pos_where([1]; k=2) == 2
+
     # Keywords with static parameters, where some keyword types can be inferred
     # based on the positional parameters and others cannot.
     JuliaLowering.include_string(test_mod, """
@@ -1341,6 +1371,17 @@ end
         @test test_mod.f_vararg_N_kwdefault(1, 2, 3) === (1, (2, 3), 2)
         @test test_mod.f_vararg_N_kwdefault(1, 2, 3; scale=10) === (1, (2, 3), 10)
 
+        # `Core.Vararg` and `Base.Vararg` are the same object as `Vararg`.
+        JuliaLowering.include_string(test_mod, """
+        begin
+            f_core_vararg_kws(x::Core.Vararg{Any}; k=0) = (x, k)
+            f_base_vararg_kws(y, x::Base.Vararg{Int,N}; k=N) where {N} = (y, x, k)
+        end
+        """)
+        @test test_mod.f_core_vararg_kws(1, 2) === ((1, 2), 0)
+        @test test_mod.f_core_vararg_kws(1, 2; k=3) === ((1, 2), 3)
+        @test test_mod.f_base_vararg_kws(1, 2, 3) === (1, (2, 3), 2)
+
         # `Vararg{T}` with no count, and a bare `Vararg`, plus `Vararg` on an
         # anonymous (unnamed) positional argument.
         JuliaLowering.include_string(test_mod, """
@@ -1599,6 +1640,22 @@ end
     @test JL.include_string(test_mod, "((x,rest...,y)::XYVec)(a1,a2) = (x,rest...,y,a1,a2)") === nothing
     Core.@latestworld
     @test xy(0,0) == (1,9,9,9,2,0,0)
+end
+
+@testset "static parameters shadowed inside argument types" begin
+    # Only references to the outer T can bind it at positional dispatch.
+    # A let initializer still sees the outer T, even if the body shadows it.
+    @test_nowarn @test JL.include_string(test_mod, """
+    begin
+        f_kw_let(x::(let T=Int; T end)=1; k::T) where T = (x, k, T)
+        f_kw_where(x::(Vector{T} where T)=[1]; k::T) where T = (x, k, T)
+        f_kw_rhs(x::(let T=T; T end); k::T) where T = (x, k, T)
+        f_kw_inner(; x::(Vector{T} where T), k::T) where T = (x, k, T)
+        (f_kw_let(k=2.0), f_kw_where(k=2.0), f_kw_rhs(1; k=2), f_kw_inner(x=[1], k=2.0))
+    end
+    """) == ((1, 2.0, Float64), ([1], 2.0, Float64), (1, 2, Int), ([1], 2.0, Float64))
+    @test_throws TypeError test_mod.f_kw_rhs(1; k=2.0)
+    @test_throws TypeError test_mod.f_kw_inner(x=1, k=2.0)
 end
 
 @testset "sparam in keyword default" begin
@@ -1868,6 +1925,20 @@ end
         ((@m_assigned_args 1 + 1), @m_assigned_args 1)
         """; edition) == (2, 1)
     end
+end
+
+@testset "return type: $def" for (def, call, result) in [
+        # The return type, the body and closures in them share the variables
+        ("f(x)::typeof(x) = (foreach(i -> x += i, 1:3); x)", "f(1)", 7),
+        ("f(x)::(x = 2; Any) = x", "f(1)", 2),
+        ("f(x)::(T = Any; (() -> T = Tuple)(); T) = (T, x)", "f(1)", (Tuple, 1)),
+        # An empty body returns `nothing`, also after an assignment in the return type
+        ("f(x)::(T = Nothing; T) = begin end", "f(1)", nothing),
+        # A `return` in the return type (`finally` generates one, too) isn't converted to it
+        ("f(x)::(try; x === 1 && return \"early\"; Int; finally; sin(1); end) = x",
+         "(f(1), f(2.0))", ("early", 2)),
+    ]
+    @test jl_eval(@newmod(), "$def; $call") === result
 end
 
 @testset "Generated functions" begin; for edition in (JL_NEW_EDITION, JL_OLD_EDITION)
@@ -2509,5 +2580,47 @@ end
     let ms = Base._methods_by_ftype(
         Tuple{typeof(identity), Int}, nothing, 1, Base.get_world_counter())
         @test only(ms).method.module === Base
+    end
+end
+
+@testset "shadowed static parameters in optional arguments" begin
+    for name in ("T", "U")
+        # Both defaults are supplied for either spelling of the local.
+        @test JuliaLowering.include_string(Module(), """
+            f(x::T=1, y=(let $name=1; $name end)) where T = y
+            f(::Int) = 2
+            (f(), f(1), f(1.0))
+        """) == (1, 2, 1)
+        @test JuliaLowering.include_string(Module(), """
+            f(x::(let $name=Int; $name end)=1; k::T) where T = k
+            f(k=1)
+        """) == 1
+    end
+    @test JuliaLowering.include_string(Module(), """
+        f(x::T=1, y=(let T=T; T end)) where T = y
+        f(::Int) = 2
+        f()
+    """) == 2
+    @test JuliaLowering.include_string(Module(), """
+        f(x::String=1, y=2) = 0
+        f(x, y) = 3
+        g(x=(t=1), y=t) = y
+        h(x::S=[1], y=T) where {T,S<:AbstractVector{T}} = y
+        (f(), g(), h())
+    """) === (3, 1, Int)
+end
+
+@testset "default assignments cannot change earlier argument values" begin
+    @test JuliaLowering.include_string(Module(), """
+        captured(x=1, y=()->(x=2)) = x
+        saved(x=1, y=()->(x+=1)) = (x, y(), y())
+        (only(Base.return_types(captured, Tuple{})), saved())
+    """) === (Int, (1, 2, 3))
+    for n in 0:3
+        extra = join((", d$i=0" for i in 1:n))
+        @test JuliaLowering.include_string(Module(), """
+            f(x, y=1, z=(x=y=2)$extra) = (x,y,z)
+            (f(5), f(5,6))
+        """) == ((5,1,2), (5,6,2))
     end
 end

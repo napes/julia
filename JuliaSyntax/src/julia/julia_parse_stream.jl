@@ -247,6 +247,16 @@ function validate_tokens(stream::ParseStream)
     sort!(stream.diagnostics, by=first_byte)
 end
 
+# Whether the next three tokens form `...`. The lexer emits every dot as a token
+# of its own, so whitespace is what tells `...` from the `..` and `.+` in `.. .+`.
+function peek_ellipsis(ps)
+    peek(ps) == K"." || return false
+    t2 = peek_token(ps, 2)
+    t3 = peek_token(ps, 3)
+    return kind(t2) == K"." && !preceding_whitespace(t2) &&
+           kind(t3) == K"." && !preceding_whitespace(t3)
+end
+
 function peek_dotted_op_token(ps)
     # Peek the next token, but if it is a dot, peek the next one as well
     t = peek_token(ps)
@@ -257,7 +267,7 @@ function peek_dotted_op_token(ps)
             isdotted = false
         elseif !is_operator(t2)
             isdotted = false
-        elseif kind(t2) == K"." && peek(ps, 3) == K"."
+        elseif peek_ellipsis(ps)
             # Treat `..` as dotted K".", unless there's another dot after
             isdotted = false
         else
@@ -288,8 +298,10 @@ function bump_dotted(ps, isdot, t, flags=EMPTY_FLAGS; emit_dot_node=false, remap
             # ambiguous and requires a space (the lexer used to glue these into
             # an invalid operator token). The quote/interpolation/char operators
             # `: :: $ '` begin an operand rather than continuing the operator,
-            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed.
-            if is_operator(nt) && !preceding_whitespace(nt) && !(kind(nt) in KSet": :: $ '")
+            # so `a..:b`, `a..$b` and `'a'..'b'` are allowed. The same goes for
+            # word operators, which are ordinary names here: `a..isa(b, T)`.
+            if is_operator(nt) && !is_word_operator(nt) && !preceding_whitespace(nt) &&
+                    !(kind(nt) in KSet": :: $ '")
                 # a..+b  => (call-i a .. (error-t) (call + b))
                 bump_invisible(ps, K"error", TRIVIA_FLAG,
                     error="`..` here is interpreted as a binary operator. A space is required if followed by another operator.")

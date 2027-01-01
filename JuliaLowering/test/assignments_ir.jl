@@ -70,11 +70,10 @@ let
     a.b = c
 end
 #---------------------
-1   TestMod.a
-2   TestMod.c
-3   (call top.setproperty! %₁ :b %₂)
-4   TestMod.c
-5   (return %₄)
+1   TestMod.c
+2   TestMod.a
+3   (call top.setproperty! %₂ :b %₁)
+4   (return %₁)
 
 ########################################
 # a.b.c = f() => setproperty! assignment, complex case

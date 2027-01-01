@@ -249,14 +249,16 @@ x = @label foo
     b
 end
 #---------------------
-1   TestMod.a
-2   (= slot₁/ 42)
-3   (goto label₆)
-4   TestMod.b
-5   (= slot₁/ %₄)
-6   (isdefined slot₁/)
-7   (gotoifnot %₆ label₉)
-8   (goto label₁₀)
-9   (= slot₁/ core.nothing)
-10  slot₁/
-11  (return %₁₀)
+1   (= slot₁/ core.nothing)
+2   TestMod.a
+3   (= slot₁/ 42)
+4   (goto label₇)
+5   TestMod.b
+6   (= slot₁/ %₅)
+7   (isdefined slot₁/)
+8   (gotoifnot %₇ label₁₀)
+9   (goto label₁₁)
+10  (= slot₁/ core.nothing)
+11  slot₁/
+12  (= slot₁/ core.nothing)
+13  (return %₁₁)

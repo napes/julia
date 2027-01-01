@@ -5,7 +5,12 @@ mutable struct DesugaringContext <: AbstractLoweringContext
     const bindings::Bindings
     const ssa_mapping::Dict{Int, IdTag}
     const world::UInt
+    # Expanding only to see which names an expression uses
+    const probing::Bool
 end
+
+DesugaringContext(layer, bindings, ssa_mapping, world) =
+    DesugaringContext(layer, bindings, ssa_mapping, world, false)
 
 # Translate a :ssavalue node from pre-lowered code into a normal SSA binding.
 # Uses ctx.ssa_mapping to ensure the same external SSA id maps to the same binding.
@@ -151,9 +156,7 @@ break_label(id) =
 # `_tuple_sides_match` returns true, so the following have already been
 # checked:
 #   * There's max one `...` on the left hand side
-#   * There's max one `...` on the right hand side, in the last place, or
-#     matched with an lhs... in the last place. (required so that
-#     pairwise-matching terms from the right is valid)
+#   * Any splat on the right hand side occurs in the last place.
 #   * Neither side has any key=val terms or parameter blocks
 #
 # Tuple elimination must act /as if/ the right hand side tuple was first
@@ -186,7 +189,9 @@ function tuple_to_assignments(ctx, ex, is_const)
     for i in 1:n_rhs
         rh = rhs[i]
         r = if head(rh) == :...
-            rh[1]
+            # Iterate before any target can mutate the input. Reuse this
+            # tuple for both unpacking and the assignment value.
+            @ast ctx rh [:tuple rh]
         else
             rh
         end
@@ -480,21 +485,21 @@ function expand_tuple_destruct(ctx, ex, is_const)
             throw(LoweringError(ex, "more variables on left hand side than right hand in tuple assignment"))
         end
 
+        # Ordinary destructuring writes simple names before deferred targets
+        # such as a[i]. Only eliminate the tuple if that order is preserved.
+        deferred(l) = !is_identifier_like(head(l) === :... ? l[1] : l)
         if !any_assignment(children(rhs)) && !has_parameters(rhs) &&
+                # A later expression can mutate a splatted input before iteration.
+                (num_splat == 0 || (num_splat == 1 && head(rhs[end]) === :...)) &&
+                issorted(children(lhs); by=deferred) &&
                 _tuple_sides_match(children(lhs), children(rhs))
             return expand_forms_2(ctx, tuple_to_assignments(ctx, ex, is_const))
         end
     end
 
     stmts = SyntaxList()
-    rhs1 = if is_ssa(ctx, rhs) ||
-            (is_identifier_like(rhs) &&
-             !any(is_same_identifier_like(head(l) == :... ? l[1] : l, rhs)
-                  for l in children(lhs)))
-        rhs
-    else
-        emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
-    end
+    # Even a nested or typed target can rebind the source.
+    rhs1 = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
     _destructure(ctx, ex, stmts, lhs, rhs1, is_const)
     push!(stmts, @ast ctx rhs1 [:removable rhs1])
     @mknode(;source=ex, context=ex.context, head=:block, children=stmts)
@@ -515,6 +520,28 @@ is_dotted(x) = head(x) === :. && numchildren(x) == 1
 # a .< b .< c   ==>  (a .< b) .& (b .< c)
 # a < b < c .< d .< e   ==>  (a < b && b < c) .& (c .< d) .& (d .< e)
 # a .< b .< c < d < e   ==>  (a .< b) .& (b .< c) .& (c < d && d < e)
+# Save a shared middle operand at its first evaluation, even if the
+# comparison itself might rebind the name.
+function comparison_operand(ctx, terms, i)
+    arg = terms[i]
+    i == length(terms) && return arg
+    # A dotted comparison reads a name again: the scalar one before it may
+    # be skipped, and saving the name earlier would miss an assignment.
+    name_before_dot(terms, i) && return arg
+    stmts = SyntaxList()
+    # Only the comparison call separates the two reads in a scalar chain.
+    # An operator supplied by a macro can itself be an expression.
+    scalar = !is_dotted(terms[i-1]) && is_identifier_like(terms[i+1])
+    tmp = save_operand(ctx, stmts, arg, scalar)
+    isempty(stmts) && return arg
+    terms[i] = tmp
+    @ast ctx arg [:block stmts... tmp]
+end
+
+function name_before_dot(terms, i)
+    !is_dotted(terms[i-1]) && is_dotted(terms[i+1]) && is_identifier_like(terms[i])
+end
+
 function expand_compare_chain(ctx, ex)
     @jl_assert head(ex) === :comparison ex
     terms = copy(children(ex))
@@ -528,18 +555,7 @@ function expand_compare_chain(ctx, ex)
         subcomparison = if is_dotted(terms[i+1])
             lhs = terms[i]
             op = terms[i+1]
-            rhs = terms[i+2]
-
-            rhs = if i + 2 < length(terms) && !is_effect_free(rhs)
-                rhs_ident = ssavar(ctx, rhs, "rhs_ident")
-                terms[i+2] = rhs_ident
-                @ast ctx rhs [:block
-                    [:(=) rhs_ident rhs]
-                    rhs_ident
-                ]
-            else
-                rhs
-            end
+            rhs = comparison_operand(ctx, terms, i+2)
 
             i += 2
 
@@ -553,13 +569,10 @@ function expand_compare_chain(ctx, ex)
             # move the first evaluation of a following dot-chain to the top
             # in order to avoid it getting skipped by short circuiting
             next_dotop = findnext(is_dotted, terms, i+3)
-            if !isnothing(next_dotop)
-                dotop_lhs = terms[next_dotop-1]
-                if !is_effect_free(dotop_lhs)
-                    dotop_lhs_ident = ssavar(ctx, dotop_lhs, "dotop_lhs_ident")
-                    terms[next_dotop-1] = dotop_lhs_ident
-                    dotchain_head = @ast ctx dotop_lhs [:(=) dotop_lhs_ident dotop_lhs]
-                end
+            if !isnothing(next_dotop) && !name_before_dot(terms, next_dotop-1)
+                stmts = SyntaxList()
+                terms[next_dotop-1] = save_operand(ctx, stmts, terms[next_dotop-1])
+                isempty(stmts) || (dotchain_head = stmts[1])
             end
 
             (scalar_chain, i) = expand_scalar_compare_chain(ctx, ex, terms, i)
@@ -597,20 +610,8 @@ function expand_scalar_compare_chain(ctx, srcref, terms, i)
     while i+2 <= length(terms)
         lhs = terms[i]
         op = terms[i+1]
-        rhs = terms[i+2]
-
         is_dotted(op) && break
-
-        rhs = if i + 2 < length(terms) && !is_effect_free(rhs)
-            rhs_ident = ssavar(ctx, rhs, "rhs_ident")
-            terms[i+2] = rhs_ident
-            @ast ctx rhs [:block
-                @ast ctx rhs [:(=) rhs_ident rhs]
-                rhs_ident
-            ]
-        else
-            rhs
-        end
+        rhs = comparison_operand(ctx, terms, i+2)
 
         comp = @ast ctx op [:call
             op
@@ -631,16 +632,40 @@ function expand_scalar_compare_chain(ctx, srcref, terms, i)
     (comparisons, i)
 end
 
+# Save operands before desugaring moves them past other expressions. A call
+# (including iteration of keyword arguments) can change a captured variable
+# or global. Wait for binding analysis before eliding copies of stable names.
+function save_operand(ctx, stmts, ex, comparison=false)
+    if is_identifier_like(ex) && !is_ssa(ctx, ex)
+        tmp, asgn = assign_tmp(ctx, ex)
+        if comparison
+            push!(stmts, @ast ctx ex [:comparison_copy asgn])
+        else
+            push!(stmts, @ast ctx ex [:argument_copy asgn])
+        end
+        tmp
+    elseif is_effect_free(ex)
+        ex
+    else
+        emit_assign_tmp(stmts, ctx, ex)
+    end
+end
+
 #-------------------------------------------------------------------------------
 # Expansion of array indexing
-function _arg_to_temp(ctx, stmts, ex)
+# For an update, `freeze_splats` also evaluates what is splatted just once. A plain name is
+# read again for the store.
+function _arg_to_temp(ctx, stmts, ex, freeze_splats=false)
     k = head(ex)
     if is_effect_free(ex)
         ex
     elseif k == :...
-        @ast ctx ex [k _arg_to_temp(ctx, stmts, ex[1])]
+        # An update uses the arguments twice. A mutable or stateful
+        # iterator can give different indices even if its name is stable.
+        val = freeze_splats ? @ast(ctx, ex, [:call "tuple"::core ex]) : ex[1]
+        @ast ctx ex [k _arg_to_temp(ctx, stmts, val)]
     elseif k == :kw
-        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2])]
+        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2], freeze_splats)]
     elseif k === :parameters
         ex
     else
@@ -715,12 +740,43 @@ function replace_beginend(ctx, ex, arr, n, splats, is_last)
     end
 end
 
+# An index may refer to the array and to the lengths of earlier splats in
+# a closure. A false positive (e.g. a generator's iterator) only costs a slot.
+function ref_usage(ex)
+    k = head(ex)
+    if k === :identifier
+        return syntax_name(ex) in ("begin", "end") ? :direct : :none
+    elseif is_leaf(ex) || is_quoted(ex)
+        return :none
+    elseif k in (:function, :->, :generator)
+        return contains_identifier(ex, "begin", "end") ? :capture : :none
+    end
+    usage = :none
+    for child in children(ex)
+        u = ref_usage(child)
+        u === :capture && return u
+        u === :direct && (usage = u)
+    end
+    return usage
+end
+
+# Closures cannot capture an SSA value. Use a fresh local for temporaries
+# that the expansion of `begin` or `end` may refer to in a closure.
+function emit_ref_tmp(sctx::StatementListCtx, ex, is_captured)
+    is_captured || return save_operand(sctx.ctx, sctx.stmts, ex)
+    tmp = newsym(sctx, ex, "")
+    emit(sctx, @ast sctx ex [:local tmp])
+    emit(sctx, @ast sctx ex [:(=) tmp ex])
+    return tmp
+end
+
 # Go through indices and replace the `begin` or `end` symbol
 # `arr` - array being indexed
 # `idxs` - list of indices
 # returns the expanded indices. Any statements that need to execute first are
-# added to ctx.stmts.
-function process_indices(sctx::StatementListCtx, arr, idxs)
+# added to ctx.stmts. Beside a splat, keyword values stay in the call, after the
+# array, unless `save_kws`.
+function process_indices(sctx::StatementListCtx, arr, idxs, last_capture, save_kws=false)
     has_splats = any(head(i) == :... for i in idxs)
     idxs_out = SyntaxList()
     splats = SyntaxList()
@@ -728,8 +784,13 @@ function process_indices(sctx::StatementListCtx, arr, idxs)
         is_splat = head(idx0) == :...
         val = replace_beginend(sctx, is_splat ? idx0[1] : idx0,
                                arr, n, splats, n == length(idxs))
-        idx = head(val) === :kw || !has_splats || is_simple_atom(sctx, val) ?
-            val : emit_assign_tmp(sctx, val)
+        idx = if !has_splats || is_simple_atom(sctx, val)
+            val
+        elseif head(val) === :kw
+            save_kws ? @ast(sctx, val, [:kw val[1] emit_ref_tmp(sctx, val[2], false)]) : val
+        else
+            emit_ref_tmp(sctx, val, is_splat && n < last_capture)
+        end
         if is_splat
             push!(splats, idx)
         end
@@ -740,35 +801,83 @@ end
 
 # Expand things like `f()[i,end]`, add to `sctx.stmts` (temporaries for
 # computing indices) and return
-# * `arr` -  The array (may be a temporary ssa value)
+# * `arr` -  The array (may be a temporary ssa value or local)
 # * `idxs` - List of indices
-function expand_ref_components(sctx::StatementListCtx, ex)
+# If given, `rhs` is saved too, and returned as a third value.
+#
+# The order is Julia's: `begin` and `end` need the array first, and splatted
+# indices are evaluated ahead of an array that isn't needed for them:
+# * `a[i, j] = v` - v, a, i, j
+# * `a[i, end] = v` - a, v, i
+# * `a[i, j...] = v` - i, j, v, a
+# * `a[i..., end] = v` - a, i, v
+# * `a[i, j...] += v` - i, j, a, v
+# * `a[i, j...]::T = v` - a, i, j, v (this one has `array_first`)
+# In a `read` of a named array the name is read first, as in the call of `getindex`. An
+# index can assign to it. Another array comes after splatted indices, as in a store:
+# * `a[i, j...]` - a, i, j
+# * `f()[i, j...]` - i, j, f()
+# For an update, an array that is a plain name is only saved if an index needs it.
+function expand_ref_components(sctx::StatementListCtx, ex; update=false, array_first=false,
+                               read=false, rhs=nothing)
     check_no_parameters(ex, "unexpected semicolon in array expression")
     @jl_assert head(ex) == :ref ex
     @jl_assert numchildren(ex) >= 1 ex
     arr = ex[1]
     idxs = ex[2:end]
-    if any(contains_identifier(e, "begin", "end") for e in idxs)
-        arr = emit_assign_tmp(sctx, arr)
+    has_splats = any(i -> head(i) === :..., idxs)
+    # Find the last possible capture once, without scanning the suffix
+    # of the index list again for each splat.
+    has_bounds = false
+    last_capture = 0
+    for n in reverse(eachindex(idxs))
+        usage = ref_usage(idxs[n])
+        usage === :none && continue
+        has_bounds = true
+        if usage === :capture
+            last_capture = n
+            break
+        end
     end
-    new_idxs = process_indices(sctx, arr, idxs)
-    return (arr, new_idxs)
+    save(x) = isnothing(x) ? nothing : save_operand(sctx.ctx, sctx.stmts, x)
+    if !has_bounds && !has_splats
+        rhs = save(rhs)
+    end
+    save_kws = array_first
+    name_first = read && has_splats && is_identifier_like(arr)
+    array_first |= has_bounds || (update && !has_splats) || name_first
+    save_arr = has_bounds || name_first || !is_identifier_like(arr)
+    if array_first && save_arr
+        arr = emit_ref_tmp(sctx, arr, last_capture > 0)
+    end
+    if has_bounds && !has_splats
+        rhs = save(rhs)
+    end
+    new_idxs = process_indices(sctx, arr, idxs, last_capture, save_kws)
+    if has_splats
+        rhs = save(rhs)
+        if update && !array_first && save_arr
+            arr = save(arr)
+        end
+    end
+    return (arr, new_idxs, rhs)
 end
 
 function expand_setindex(ctx, ex)
     @jl_assert head(ex) == :(=) && numchildren(ex) == 2 ex
     lhs = ex[1]
     sctx = with_stmts(ctx)
-    (arr, idxs) = expand_ref_components(sctx, lhs)
-    rhs = emit_assign_tmp(sctx, ex[2])
+    # Each part is evaluated once. The value of the expression is the stored one,
+    # even if an index assigns to a variable in the RHS.
+    (arr, idxs, rhs) = expand_ref_components(sctx, lhs; rhs=ex[2])
     @ast ctx ex [:block
         sctx.stmts...
-        expand_forms_2(ctx, [:call
+        [:call
             "setindex!"::top
             arr
             rhs
             idxs...
-        ])
+        ]
         [:removable rhs]
     ]
 end
@@ -781,18 +890,12 @@ function expand_dotcall(ctx, ex)
     if k == :dotcall
         @jl_assert numchildren(ex) >= 1 ex
         farg = setmeta(ex[1], :is_called, true)
-        args = SyntaxList()
-        append!(args, ex[2:end])
-        kws = remove_kw_args!(ctx, args)
+        # Preserve inline keyword positions until expand_kw_call saves them.
+        args = ex[2:end]
         @ast ctx ex [:call
-            (isnothing(kws) ? "broadcasted" : "broadcasted_kwsyntax")::top
+            (has_kwargs(args) ? "broadcasted_kwsyntax" : "broadcasted")::top
             farg    # todo: What about (z=f).(x,y) ?
             (expand_dotcall(ctx, arg) for arg in args)...
-            if !isnothing(kws)
-                [:parameters
-                    kws...
-                ]
-            end
         ]
     elseif k == :comparison
         expand_dotcall(ctx, expand_compare_chain(ctx, ex))
@@ -910,6 +1013,79 @@ function func_for_generator(ctx, body, iter_value_destructuring)
     end
 end
 
+# An annotation like x::(T=Int) can initialize names besides the targets.
+# Look for assignments in its own scope, excluding nested functions and lets.
+# A name that has its type from an annotation too is `preconverted`.
+function generator_type_locals(ctx, bindings)
+    types = SyntaxList()
+    for b in bindings
+        if head(b) === :(::) && contains_unquoted(e -> head(e) in (:(=), :function), b[2])
+            push!(types, b[2])
+        end
+    end
+    isempty(types) && return types
+    probe = DesugaringContext(ctx.layer, Bindings(), Dict{Int,IdTag}(), ctx.world)
+    expanded = expand_forms_2(probe, @ast(probe, types[1], [:block types...]))
+    # The `x` of `for outer x` is a variable outside of the types.
+    outer = SyntaxList()
+    contains_unquoted(expanded) do e
+        head(e) === :assert && extension_type(e) == "require_existing_locals" &&
+            append!(outer, e[2:end])
+        false
+    end
+    decls = mapsyntax(n -> @ast(probe, n, [:local n]), outer)
+    resolved, types = resolve_scopes(probe,
+        @ast(probe, types[1], [:lambda [:block] [:block] [:block decls... expanded]]), false, false)
+    scope = first(resolved.scopes)
+    names = SyntaxList()
+    for (key, v) in sort!(collect(scope.assignments); by=x->scope.vars[x[1]])
+        b = get_binding(resolved, scope.vars[key])
+        if b.kind === :local && !b.is_internal &&
+                !any(x -> is_same_identifier_like(decl_var(x), v), bindings)
+            typed = contains_unquoted(types) do e
+                head(e) === :decl && head(e[1]) === :bindingid && syntax_id(e[1]) == b.id
+            end
+            push!(names, setmeta(v, :preconverted, typed))
+        end
+    end
+    names
+end
+
+# Restore a name introduced by a conversion only when the consumer has no live
+# binding for it. The value is converted already if the annotation declares the
+# name's type, but the consumer can be the one that declares it.
+function restore_generator_local(ctx, v, saved)
+    @ast ctx v [:if [:isdefined v] (::nothing)
+        [:block
+            item := [:call saved]
+            [:if [:call "isdefined"::core item 1::value]
+                [:block
+                    value := [:call "getfield"::core item 1::value]
+                    [:(=) v setmeta(value, :preconverted, getmeta(v, :preconverted, false))]
+                ]]]]
+end
+
+# A closure in a type can use the variables of the pattern, or others assigned in a
+# type. Then the predicate and the body each need variables of their own, and have
+# to convert the element separately. So they do if one of them declares a variable
+# used in a type to be global.
+function separate_generator_types(ctx, pattern, consumers)
+    bindings = SyntaxList()
+    foreach_lhs_name(b -> push!(bindings, b), pattern, true)
+    names = generator_type_locals(ctx, bindings)
+    globals = SyntaxList()
+    for c in consumers
+        contains_unquoted(c) do e
+            head(e) === :global && foreach(children(e)) do n
+                foreach_lhs_name(v -> push!(globals, v), head(n) === :(=) ? n[1] : n)
+            end
+            false
+        end
+    end
+    any(b -> head(b) === :(::) && (contains_identifier(b[2], globals) ||
+        closure_uses(b[2], [map(decl_var, bindings); names])), bindings)
+end
+
 function expand_generator(ctx, ex)
     @jl_assert numchildren(ex) >= 2 ex
     body = ex[1]
@@ -957,10 +1133,6 @@ function expand_generator(ctx, ex)
         iter_value_destructuring = if numchildren(iterspecs) == 1
             iterspecs[1][1]
         else
-            iter_lhss = SyntaxList()
-            for iterspec in children(iterspecs)
-                push!(iter_lhss, iterspec[1])
-            end
             @ast ctx iterspecs [:tuple iter_lhss...]
         end
         iter = if length(iter_ranges) > 1
@@ -972,6 +1144,65 @@ function expand_generator(ctx, ex)
             iter_ranges[1]
         end
         if !isnothing(filter_test)
+            # Destructuring can consume a stateful iterator, and type
+            # declarations can have effects. Bind once before filtering.
+            # For plain names, product already supplies the required tuple.
+            if head(iter_value_destructuring) === :tuple &&
+                    length(iter_lhss) == 1 && all(is_identifier_like, children(iter_value_destructuring))
+                # Flat records can be passed through unchanged. Keep the
+                # positions of ignored fields in the fallback tuple too.
+                fields = mapchildren(iter_value_destructuring) do v
+                    head(v) === :placeholder ? @ast(ctx, v, (::nothing)) : v
+                end
+                # JuliaLowering can also run as a package on a runtime
+                # without the fast path. Always pack in that case.
+                factory = if isdefinedglobal(Core, :_unpack)
+                    @ast ctx ex "_unpack"::core
+                else
+                    @ast ctx ex "Generator"::top
+                end
+                iter = @ast ctx ex [:call
+                    factory
+                    func_for_generator(ctx, fields, iter_value_destructuring)
+                    iter
+                ]
+            elseif !all(is_identifier_like, iter_lhss) &&
+                    !separate_generator_types(ctx, iter_value_destructuring, (filter_test, body))
+                bindings = SyntaxList()
+                typed = SyntaxList()
+                foreach_lhs_name(iter_value_destructuring, true) do decl
+                    if head(decl) === :(::)
+                        push!(typed, decl[1])
+                        decl = setmeta(decl, :preconverted, true)
+                    end
+                    push!(bindings, decl)
+                end
+                # In (x, x::T), both writes have already run. Copying the
+                # plain x as well would cause another conversion in each consumer.
+                if !isempty(typed)
+                    filter!(b -> !any(t -> is_same_identifier_like(b, t), typed), bindings)
+                end
+                fields = map(decl_var, bindings)
+                for v in generator_type_locals(ctx, bindings)
+                    # Assignments may be conditional. Keep an existing outer
+                    # binding live instead of overwriting it with a snapshot.
+                    saved = newsym(ctx, v, "saved")
+                    push!(bindings, saved)
+                    push!(fields, @ast(ctx, v, [:-> [:tuple]
+                        [:block [:if [:isdefined v] [:tuple v] [:tuple]]]]))
+                    filter_test = @ast ctx filter_test [:block
+                        restore_generator_local(ctx, v, saved)
+                        filter_test]
+                    body = @ast ctx body [:block restore_generator_local(ctx, v, saved) body]
+                end
+                packed = @ast ctx iterspecs [:tuple fields...]
+                iter = @ast ctx ex [:call
+                    "Generator"::top
+                    func_for_generator(ctx, packed, iter_value_destructuring)
+                    iter
+                ]
+                iter_value_destructuring = @ast ctx iterspecs [:tuple bindings...]
+            end
             iter = @ast ctx ex [:call
                 "Filter"::top
                 func_for_generator(ctx, filter_test, iter_value_destructuring)
@@ -1024,22 +1255,21 @@ function expand_comprehension_to_loops(ctx, ex)
                 iters...
             ]
         end
-        iter_size := [:call "IteratorSize"::top full_iter]
+        iter_size := [:call "_collect_size"::top full_iter]
         size_unknown := [:call "isa"::core iter_size "SizeUnknown"::top]
         result    := [:call "_array_for"::top element_type full_iter iter_size]
         [:(=) idx [:call "first"::top [:call "LinearIndices"::top result]]]
         [:for [:iteration Iterators.reverse(new_iterspecs)...]
             [:block
                 val := body
-                # TODO: inbounds setindex
                 [:if size_unknown
                     [:call "push!"::top result val]
-                    [:call "setindex!"::top result val idx]
+                    [:call "_comprehension_setindex!"::top result val idx]
                 ]
                 [:(=) idx [:call "add_int"::top idx 1::value]]
             ]
         ]
-        result
+        [:call "_finish_collection"::top result idx full_iter]
     ]
 end
 
@@ -1377,13 +1607,9 @@ function expand_assignment(ctx, ex, is_const=false)
         rhs_end = rhs; while head(rhs_end) === :(=)
             rhs_end = rhs_end[2]
         end
-        if !is_identifier_like(rhs_end)
-            rr = ssavar(ctx, rhs_end, "rhs")
-            assign_rr = @ast ctx rhs_end [:(=) rr rhs_end]
-        else
-            rr = rhs_end
-            assign_rr = nothing
-        end
+        # An inner assignment can overwrite an identifier on the right.
+        rr = ssavar(ctx, rhs_end, "rhs")
+        assign_rr = @ast ctx rhs_end [:(=) rr rhs_end]
         ex_i = ex; while head(ex_i) === :(=)
             push!(stmts, @ast ctx ex_i [:(=) ex_i[1] rr])
             ex_i = ex_i[2]
@@ -1413,16 +1639,13 @@ function expand_assignment(ctx, ex, is_const=false)
         a = lhs[1]
         b = lhs[2]
         stmts = SyntaxList()
-        # TODO: Do we need these first two temporaries?
+        # A bare receiver is read by setproperty! after the RHS.
+        # Compute other receivers first and preserve the RHS across the setter.
         if !is_identifier_like(a)
-            a = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, a), "a_tmp")
+            a = save_operand(ctx, stmts, expand_forms_2(ctx, a))
         end
-        if head(b) != :symbol
-            b = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, b), "b_tmp")
-        end
-        if !is_identifier_like(rhs) && !(head(rhs) === :value)
-            rhs = emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs), "rhs_tmp")
-        end
+        b = save_operand(ctx, stmts, expand_forms_2(ctx, b))
+        rhs = save_operand(ctx, stmts, expand_forms_2(ctx, rhs))
         @ast ctx ex [:block
             stmts...
             [:call "setproperty!"::top a b rhs]
@@ -1461,6 +1684,11 @@ function expand_assignment(ctx, ex, is_const=false)
         elseif is_identifier_like(x)
             # Identifier in lhs[1] is a variable type declaration, eg
             # x::T = rhs
+            # A filtered generator has already converted the initial value.
+            # Keep the declaration for subsequent assignments.
+            if getmeta(lhs, :preconverted, false)
+                rhs = setmeta(rhs, :preconverted, true)
+            end
             @ast ctx ex [:block
                 if head(x) !== :placeholder
                      [:decl x T]
@@ -1472,7 +1700,7 @@ function expand_assignment(ctx, ex, is_const=false)
             # a[i]::T = rhs  ==>  (a[i]::T; a[i] = rhs)
             # a[f(x)]::T = rhs  ==>  (tmp = f(x); a[tmp]::T; a[tmp] = rhs)
             stmts = SyntaxList()
-            l1 = remove_argument_side_effects(ctx, stmts, lhs[1])
+            l1 = prepare_update_lhs(ctx, stmts, lhs[1]; array_first=true)
             # TODO: What about (f(z),y)::T = rhs? That's broken syntax and
             # needs to be detected somewhere but won't be detected here. Maybe
             # it shows that remove_argument_side_effects() is not the ideal
@@ -1498,6 +1726,19 @@ function expand_assignment(ctx, ex, is_const=false)
     end
 end
 
+# Typed stores and updating assignments evaluate the calls in their location once. A
+# plain name is read again for the store, as in `v[i] = v[i] + x`: the RHS can change it.
+function prepare_update_lhs(ctx, stmts, lhs; array_first=false)
+    if head(lhs) == :ref
+        sctx = with_stmts(ctx, stmts)
+        (arr, idxs) = expand_ref_components(sctx, lhs; update=true, array_first)
+        idxs = map(i -> _arg_to_temp(ctx, stmts, i, true), idxs)
+        @ast ctx lhs [:ref arr idxs...]
+    else
+        remove_argument_side_effects(ctx, stmts, lhs)
+    end
+end
+
 function expand_update_operator(ctx, ex)
     k = head(ex)
     dotted = k == :var".op="
@@ -1517,14 +1758,7 @@ function expand_update_operator(ctx, ex)
         lhs = lhs[1]
     end
 
-    if head(lhs) == :ref
-        # eg `a[end] = rhs`
-        sctx = with_stmts(ctx, stmts)
-        (arr, idxs) = expand_ref_components(sctx, lhs)
-        lhs = @ast ctx lhs [:ref arr idxs...]
-    end
-
-    lhs = remove_argument_side_effects(ctx, stmts, lhs)
+    lhs = prepare_update_lhs(ctx, stmts, lhs)
 
     if dotted
         if !(head(lhs) == :ref || (head(lhs) == :. && numchildren(lhs) == 2))
@@ -1765,10 +1999,24 @@ end
 # Call expansion
 
 function expand_kw_call(ctx, st)
-    stmts = Syntax[]
-    st = remove_argument_side_effects(ctx, stmts, st)
-    args = copy(st[2:end])
-    func = setmeta(st[1], :is_called, true)
+    stmts = SyntaxList()
+    func = save_operand(ctx, stmts, setmeta(st[1], :is_called, true))
+    # Keep inline keywords interleaved. The parameters after a semicolon
+    # are evaluated last, by expand_named_tuple. Save the splat operand,
+    # not the result of iterating it.
+    args = SyntaxList()
+    for a in st[2:end]
+        k = head(a)
+        push!(args, if k === :parameters
+            a
+        elseif k === :kw
+            @ast ctx a [:kw a[1] save_operand(ctx, stmts, a[2])]
+        elseif k === :...
+            @ast ctx a [:... save_operand(ctx, stmts, a[1])]
+        else
+            save_operand(ctx, stmts, a)
+        end)
+    end
     kws = remove_kw_args!(ctx, args)
     @ast ctx st [:block
         stmts...
@@ -1779,7 +2027,7 @@ function expand_kw_call(ctx, st)
             # In this case need to check kws nonempty at runtime
             [:if
                 [:call "isempty"::top kw_container]
-                [:call func args...]
+                _expand_literal_pow(@ast(ctx, st, [:call func args...]), st[1])
                 [:call "kwcall"::core kw_container func args...]
             ]
         else
@@ -1897,7 +2145,8 @@ function expand_ccall(ctx, ex)
         end
         exarg = expand_forms_2(ctx, arg)
         if is_core_Any(raw_argt)
-            push!(unsafe_args, exarg)
+            # Any skips cconvert, but still participates in operand order.
+            push!(unsafe_args, save_operand(ctx, sctx.stmts, exarg))
         else
             cconverted_arg = emit_assign_tmp(sctx,
                 @ast ctx argt [:call
@@ -2157,7 +2406,7 @@ function expand_for(ctx, ex)
         ]
     end
 
-    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop]
+    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop "loop"::symbol]
 end
 
 #-------------------------------------------------------------------------------
@@ -2187,45 +2436,8 @@ function match_try(ex)
     (try_, catch_, else_, finally_)
 end
 
-function _symboliclabel_defs(st, labels=Set{NameKey}())
-    if head(st) === :symboliclabel
-        push!(labels, NameKey(st))
-    elseif !(is_leaf(st) || is_quoted(st))
-        for c in children(st)
-            _symboliclabel_defs(c, labels)
-        end
-    end
-    labels
-end
-function _symboliclabel_refs(st, labels=Vector{SyntaxTree}())
-    if head(st) === :symbolicgoto
-        push!(labels, st)
-    elseif !(is_leaf(st) || is_quoted(st))
-        for c in children(st)
-            _symboliclabel_refs(c, labels)
-        end
-    end
-    labels
-end
-function error_if_unmatched_symbolicgoto(ctx, st, hint)
-    refs = _symboliclabel_refs(st)
-    isempty(refs) && return nothing
-    defs = _symboliclabel_defs(st)
-    unmatched = nothing
-    for r in refs
-        NameKey(r) in defs || (unmatched = r)
-    end
-    isnothing(unmatched) || throw(LoweringError(
-        unmatched, "`goto` out of $hint block is not permitted with `finally`"))
-end
-
 function expand_try(ctx, ex)
     (try_, catch_, else_, finally_) = match_try(ex)
-    if !isnothing(finally_)
-        error_if_unmatched_symbolicgoto(ctx, try_, "a `try`")
-        !isnothing(catch_) && error_if_unmatched_symbolicgoto(ctx, catch_, "a `catch`")
-        !isnothing(else_) && error_if_unmatched_symbolicgoto(ctx, else_, "an `else`")
-    end
     try_body = @ast ctx try_ [:scope_block [:neutral_scope] try_]
     if isnothing(catch_)
         try_block = try_body
@@ -2299,7 +2511,7 @@ function make_lhs_decls(ctx, stmts, declkind, declmeta, ex, type_decls=true)
         [:parameters xs...] -> for x in xs
             make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         end
-        [:... x] -> nothing # from recursion above
+        [:... x] -> make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         [:ref _ _...] -> nothing # decl is ignored; syntax TODO
         [:. _ _] -> nothing # decl is ignored; syntax TODO
     end
@@ -2351,17 +2563,19 @@ end
 
 # Iterate over the variable names assigned to from a "fancy assignment left hand
 # side" such as nested tuple destructuring, curlies, and calls.
-function foreach_lhs_name(f::Function, ex)
+function foreach_lhs_name(f::Function, ex, generator_decls=false)
     k = head(ex)
     if k == :placeholder
         # Ignored
     elseif is_identifier_like(ex)
         f(ex)
+    elseif generator_decls && k === :(::) && numchildren(ex) == 2 && is_identifier_like(ex[1])
+        head(ex[1]) == :placeholder || f(ex)
     elseif (k === :(::) && numchildren(ex) === 2) || k in (:call, :curly, :where)
         foreach_lhs_name(f, ex[1])
-    elseif k === :tuple || k === :parameters
+    elseif k in (:tuple, :parameters, :...)
         for c in children(ex)
-            foreach_lhs_name(f, c)
+            foreach_lhs_name(f, c, generator_decls)
         end
     end
     return nothing
@@ -2410,6 +2624,26 @@ function flatten_wheres(ex::SyntaxTree)
     return ex, tvs
 end
 
+# Bounds and annotations can locally bind a static parameter name.
+# Resolve such an expression with a private set of bindings, as the signature
+# itself still needs to be lowered separately for each wrapper.
+function bound_uses(ctx, bound, name)
+    contains_identifier(bound, name) || return false
+    is_leaf(bound) && return true
+    local_ctx = DesugaringContext(ctx.layer, Bindings(), Dict{Int,IdTag}(), ctx.world)
+    expanded = expand_forms_2(local_ctx, bound)
+    # Expansion can erase an apparent use, as in (T for T in xs).
+    contains_unquoted(e->head(e) in (:scope_block, :method_defs), expanded) ||
+        return contains_identifier(expanded, name)
+    probe = @ast local_ctx bound [:method_defs (::nothing)
+        [:block [:typevar name (::nothing)]]
+        [:block expanded]]
+    resolved, _ = resolve_scopes(local_ctx, probe, false, false)
+    # The thunk and the method signature.
+    scope = resolved.scopes[2]
+    get_binding(resolved, scope.vars[NameKey(name)]).is_read
+end
+
 # Select static parameters which are used in function arguments `arg_types`, or
 # transitively used.
 #
@@ -2417,12 +2651,12 @@ end
 # inferable during dispatch as they may only be part of the bounds of another
 # type. Thus we might get false positives here but we shouldn't get false
 # negatives.
-function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxTree})
-    used = BitVector(undef, length(typevars))
+function select_used_typevars(ctx, uses::AbstractVector{SyntaxTree}, typevars::Vector{SyntaxTree})
+    used = falses(length(typevars))
     for (i, tv) in enumerate(typevars)
         @jl_assert head(tv) === :_typevar tv
         for u in uses
-            contains_identifier(u, tv[1]) && (used[i] = true)
+            bound_uses(ctx, u[2], tv[1]) && (used[i] = true)
         end
     end
     # now find transitive uses
@@ -2435,8 +2669,8 @@ function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxT
         for prev_i in 1:tv_i-1
             used[prev_i] && continue
             prevname = typevars[prev_i][1]
-            if contains_identifier(tv[2], prevname) ||
-                    contains_identifier(tv[3], prevname)
+            if bound_uses(ctx, tv[2], prevname) ||
+                    bound_uses(ctx, tv[3], prevname)
                 used[prev_i] = true
                 push!(todo, prev_i)
             end
@@ -2445,16 +2679,10 @@ function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxT
     return used
 end
 
-used_typevars(uses::Vector{SyntaxTree}, tvs::Vector{SyntaxTree}) =
-    tvs[select_used_typevars(uses, tvs)]
-
-unused_typevars(uses::Vector{SyntaxTree}, tvs::Vector{SyntaxTree}) =
-    tvs[map(!, select_used_typevars(uses, tvs))]
-
 function make_assigns(ctx, ls::Vector{SyntaxTree}, rs::Vector{SyntaxTree})
     out = SyntaxList()
     for (l, r) in zip(ls, rs)
-        push!(out, @ast ctx r [:(=) l r])
+        push!(out, @ast ctx r [:(=) l default_value(ctx, r)])
     end
     out
 end
@@ -2507,7 +2735,9 @@ function method_def_sparams(ctx, src, tvs)
     out = SyntaxList()
     for tv in tvs
         @jl_assert head(tv) === :_typevar tv
-        push!(out, @ast ctx tv [:typevar tv[1] bounds_to_typevar(ctx, tv)])
+        # Needs to be done per method, not per function (may create ssavalues)
+        rhs = expand_forms_2(ctx, bounds_to_typevar(ctx, tv))
+        push!(out, @ast ctx tv [:typevar tv[1] rhs])
     end
     @ast ctx src [:block out...]
 end
@@ -2631,7 +2861,11 @@ function generated_method_defs(ctx, src, mtable, sparams, argl, body, rett)
                         @ast(ctx, src, "Any"::core))
     end
     nongen_mdef = let
-        nongen_body = @ast ctx body[2] [:block [:meta "generated"::symbol
+        # Destructured arguments aren't defined yet where the annotation runs.
+        # The generated code did without an annotation that reads one of them,
+        # and has to go on without it.
+        meta = getmeta(rett, :reads_destructured_arg, false) ? SyntaxMeta(:ignores_rett, true) : nothing
+        nongen_body = @ast ctx body[2] [:block [:meta(;meta) "generated"::symbol
             [:new
                 Base.SyntaxGeneratedFunctionStub::value
                 SyntaxContext(ctx.layer.mod, sc.edition)::value
@@ -2656,72 +2890,197 @@ function generated_method_defs(ctx, src, mtable, sparams, argl, body, rett)
         nongen_mdef]
 end
 
-# Semantically, we want each wrapper method's body to call the method with one
-# additional default (on top of its args, `passed`) until we reach the body
-# method with all args filled.  As an optimization, a wrapper can fill all
-# remaining default values as long as we can rule out any of the additional
-# default values depending on the values of non-`passed` arguments.
-#
-# flisp checks dependencies by searching each additional default for every
-# subexpression of `arg::type` for every non-`passed` `arg` before it.  We only
-# check that static params in `::type` are not referenced in later defaults, and
-# use `(let (= arg default) body)` to handle references to `arg`. (flisp likely
-# does this search to accomplish what we do with scope_nest)
+# Supply one argument at a time as long as a later default needs one of those that
+# are missing, by its name or for a static parameter: a method for fewer arguments
+# can step in there, as in g(x=nothing, y=length(x)) with g(::Nothing).
+# Bounds can introduce dependencies too, as in
+# f(x::S=[1], y=T) where {T, S<:AbstractVector{T}}.
+# Defaults which share a variable stay together, as in f(x=(t=1), y=t, z=x).
+function last_default_dependency(ctx, required, decls, defaults, sparams)
+    ctx.probing && return 0
+    needed = falses(length(sparams))
+    for i in length(defaults)-1:-1:1
+        d = defaults[i+1]
+        for j in eachindex(sparams)
+            needed[j] || (needed[j] = default_uses(ctx, d, sparams[j][1]))
+        end
+        # provisional, crutcher/verne#3142
+        any(d -> default_uses(ctx, d, decls[i][1]), defaults[i+1:end]) &&
+            !shares_variable(ctx, required, decls, defaults, i) && return i
+        if any(needed) && any(needed .& select_used_typevars(ctx, decls[i:i], sparams))
+            return i
+        end
+    end
+    return 0
+end
+
+# Calls can mutate their arguments, but a tree of calls and leaves cannot
+# rebind a local. Keep one binding per default in chains like y=x+1, z=y+1.
+function simple_default(d)
+    is_leaf(d) || (head(d) === :call && all(simple_default, children(d)))
+end
+
+# The types in a ccall can't use a local variable, but here an argument stands for
+# what may be a static parameter.
+without_static_eval(ctx, ex) =
+    is_leaf(ex) ? ex :
+    head(ex) in (:static_eval, :foreignsymbol) ? @ast(ctx, ex, [:block ex[1]]) :
+    mapchildren(e -> without_static_eval(ctx, e), ex)
+
+# Resolve a default on its own, in a scope where `args` are local. Returns which
+# `args` it uses, which of them a closure in it captures, and which names it makes
+# local or global in the scope where it runs.
+function resolve_default(ctx, d, args)
+    head(d) === :... && (d = d[1])
+    local_ctx = DesugaringContext(ctx.layer, Bindings(), Dict{Int,IdTag}(), ctx.world, true)
+    expanded = without_static_eval(
+        local_ctx, expand_forms_2(local_ctx, @ast local_ctx d [:let [:block] d]))
+    decls = copy(args)
+    contains_unquoted(expanded) do e
+        # The `x` of `for outer x` needs an outer variable, here too.
+        head(e) === :assert && extension_type(e) == "require_existing_locals" &&
+            append!(decls, e[2:end])
+        false
+    end
+    probe = @ast local_ctx d [:lambda
+        [:block newsym(local_ctx, d, "#self#")]
+        [:block]
+        [:block mapsyntax(n -> @ast(local_ctx, n, [:local n]), decls)... expanded]]
+    resolved, _ = resolve_scopes(local_ctx, probe, false, false)
+    outer, inner = resolved.scopes
+    bindings = [get_binding(resolved, outer.vars[NameKey(a)]) for a in args]
+    names(kind) = Set{NameKey}(
+        k for (k, id) in inner.vars if get_binding(resolved, id).kind === kind)
+    (; used=[b.is_read || b.is_assigned || b.is_captured for b in bindings],
+       captured=[b.is_captured for b in bindings],
+       locals=names(:local), globals=names(:global))
+end
+
+# Does a default refer to this argument or static parameter?
+default_uses(ctx, d, name) = contains_identifier(d, name) &&
+    (simple_default(d) || only(resolve_default(ctx, d, SyntaxList(name)).used))
+
+# Does one of the first `n` defaults make a variable that a later default uses? The
+# arguments before it aren't such variables: an assignment to one stays in its default.
+function shares_variable(ctx, required, decls, defaults, n)
+    any(1:n) do i
+        eager_default(defaults[i]) && return false
+        (; locals, globals) = resolve_default(ctx, defaults[i], SyntaxList())
+        given = SyntaxList(mapindex(required, 1)..., mapindex(decls[1:i-1], 1)...)
+        names = SyntaxList()
+        contains_unquoted(defaults[i]) do e
+            if head(e) === :identifier && (NameKey(e) in locals || NameKey(e) in globals) &&
+                    !any(a -> is_same_identifier_like(a, e), given) &&
+                    !any(a -> is_same_identifier_like(a, e), names)
+                push!(names, e)
+            end
+            false
+        end
+        any(defaults[i+1:end]) do d
+            !isempty(names) && contains_identifier(d, names) &&
+                any(resolve_default(ctx, d, names).used)
+        end
+    end
+end
+
+# Is this evaluated as a whole, without binding a name?
+function eager_default(d)
+    is_leaf(d) || head(d) in (:quote, :inert, :syntaxinert) ||
+        head(d) in (:call, :tuple, :ref, :vect, :hcat, :vcat, :row, :string, :curly,
+                    :., :..., :kw, :parameters, :comparison, :block) &&
+        all(eager_default, children(d))
+end
+
+# Does a default declare one of `args` in the scope where it runs? That is an error, as
+# in the body, so no other scope may hide the conflict.
+function declares_arg(ctx, d, args)
+    idents = filter(a -> head(a) === :identifier, args)
+    contains_unquoted(e -> head(e) in (:local, :global), d) &&
+        contains_identifier(d, idents) || return false
+    (; locals, globals) = resolve_default(ctx, d, idents)
+    any(a -> NameKey(a) in locals || NameKey(a) in globals, idents)
+end
+
+# `y=(a.x=b)` as a default is not the chain `y=a.x=b`, which computes `b` first.
+default_value(ctx, d) = head(d) === :(=) ? @ast(ctx, d, [:block d]) : d
+
+# The call receives the original value of each argument, and the later defaults
+# share its live binding, including any closures they construct. Give an argument
+# another binding if a closure can use it: only that one can then need a box. It
+# would hide an argument from a declaration in a default, though.
+function default_bindings(ctx, passed, names, vals, defaults)
+    saves = SyntaxList()
+    assigns = SyntaxList()
+    args = copy(passed)
+    forwarded = copy(names)
+    complex = findall(d -> !simple_default(d), defaults)
+    declares = any(defaults) do d
+        contains_unquoted(e -> head(e) in (:local, :global) || defines_method(e, passed), d)
+    end
+    for (i, name) in enumerate(passed)
+        any(j -> contains_identifier(defaults[j], name), complex) || continue
+        tmp = ssavar(ctx, name, "passed")
+        push!(saves, @ast ctx name [:(=) tmp name])
+        if !declares && any(j -> closure_uses(defaults[j], name), complex)
+            # Not an assignment by the user, so a type declared for the name in
+            # a default doesn't convert it.
+            push!(assigns, @ast ctx name [:(=) name setmeta(tmp, :preconverted, true)])
+        end
+        args[i] = tmp
+    end
+    for (i, name) in enumerate(names)
+        val = default_value(ctx, vals[i])
+        if any(j -> i < j && contains_identifier(defaults[j], name), complex)
+            tmp = newsym(ctx, name, "#passed#")
+            push!(assigns, @ast ctx val [:(=) tmp val])
+            push!(assigns, @ast ctx name [:(=) name tmp])
+            forwarded[i] = tmp
+        else
+            push!(assigns, @ast ctx name [:(=) name val])
+        end
+    end
+    saves, assigns, args, forwarded
+end
+
+# Is `e` a method for one of the functions `names`?
+function defines_method(e, names)
+    head(e) === :function || return false
+    call = signature_call(e[1])
+    f = head(call) === :call ? call[1] : call # `function f end`
+    any(n -> is_same_identifier_like(f, n), names)
+end
+signature_call(sig) = head(sig) in (:where, :(::)) ? signature_call(sig[1]) : sig
+
+# Is there a closure in `ex` which mentions one of `names`?
+closure_uses(ex, names) = contains_unquoted(ex) do e
+    head(e) in (:->, :function, :generator, :opaque_closure) && contains_identifier(e, names)
+end
+
 function optional_positional_defs(ctx, src, mtable, sparams, argl, body, rett)
     opt = pos_opt_args(argl)
     opt_decls = mapindex(opt, 1)
     opt_names = mapindex(opt_decls, 1)
     opt_defaults = mapindex(opt, 2)
-
-    # the final optarg (index into `opt`) that might reference `sp` in its type
-    sp_known_by = zeros(Int, length(sparams))
-    for sp_i in eachindex(sparams)
-        for (i, arg) in Iterators.reverse(enumerate(opt_decls))
-            if contains_identifier(arg[2], sparams[sp_i][1])
-                sp_known_by[sp_i] = i
-                break
-            end
-        end
-    end
-    # `deps[i] = j` is the largest `j<i` such that `opt_decls[j]` may affect the
-    # value of `opt_defaults[i]`
-    deps = zeros(Int, length(opt))
-    for i in eachindex(opt)
-        for sp_i in eachindex(sparams)
-            if contains_identifier(opt_defaults[i], sparams[sp_i][1])
-                deps[i] = max(deps[i], sp_known_by[sp_i])
-            end
-        end
-    end
-    req = pos_req_args(argl)
-    passed = copy(req)
+    passed = pos_req_args(argl)
+    last_dep = last_default_dependency(ctx, passed, opt_decls, opt_defaults, sparams)
     prop_metas = getmeta(body, :method_metas, nothing)
     methods = SyntaxList()
     for i in eachindex(opt)
-        @jl_assert i == length(passed)-length(req)+1 src
-        wrapper_body = if all((<)(i), deps[i+1:end])
-            # fill-all-defaults case.  note that the final default may be a
-            # splat, and doesn't have further args referring to it by name, so
-            # we put it directly in the call (see #50563 for some notes)
-            scope_nest(
-                ctx,
-                make_assigns(ctx, opt_names[i:end-1], opt_defaults[i:end-1]),
-                @ast ctx src [:call mapindex(passed, 1)...
-                    opt_names[i:end-1]... opt_defaults[end]])
-        else
-            @ast ctx src [:block
-                [:call mapindex(passed, 1)... opt_defaults[i]]]
-        end
+        # Only the last default can be a splat. Leave it in the call.
+        last = i <= last_dep ? i : length(opt)
+        saves, assigns, args, forwarded = default_bindings(ctx, mapindex(passed, 1),
+            opt_names[i:last-1], opt_defaults[i:last-1], opt_defaults[i:last])
+        call = @ast ctx src [:call args... forwarded... opt_defaults[last]]
+        wrapper_body = @ast ctx src [:block saves... scope_nest(ctx, assigns, call)]
         wrapper_body = prepend_method_metas(ctx, src, wrapper_body, prop_metas)
-        # this function and method_def_expr need sp bounds because of this
         push!(methods, method_def_expr(
-            ctx, src, mtable, used_typevars(passed, sparams),
+            ctx, src, mtable, sparams[select_used_typevars(ctx, passed, sparams)],
             passed, wrapper_body))
         push!(passed, opt_decls[i])
     end
-    if length(opt) + length(req) < length(argl)
+    if length(passed) < length(argl)
         # positional vararg
-        @jl_assert length(passed) == length(opt) + length(req) == length(argl) - 1 src
+        @jl_assert length(passed) == length(argl) - 1 src
         push!(passed, argl[end])
     end
     push!(methods, method_def_expr(ctx, src, mtable, sparams, passed, body, rett))
@@ -2760,10 +3119,16 @@ function expand_kw_args(ctx, kws)
 end
 
 # Assumes `expand_function_arg` has run.  Note that user-supplied
-# "Vararg"::identifier is assumed to resolve to Core.Vararg
+# "Vararg"::identifier is assumed to resolve to Core.Vararg, and so are `Core.Vararg` and
+# `Base.Vararg`
 is_vararg_type_expr(st) = @stm st begin
     [:curly x _...] -> is_vararg_type_expr(x)
     [:where x _...] -> is_vararg_type_expr(x)
+    [:. m x] -> begin
+        x = numchildren(x) == 1 ? x[1] : x
+        is_identifier_like(m) && head(m) !== :placeholder && syntax_name(m) in ("Core", "Base") &&
+            head(x) in (:identifier, :symbol) && syntax_name(x) == "Vararg"
+    end
     _ -> (head(st) === :core || head(st) === :identifier) && syntax_name(st) == "Vararg"
 end
 
@@ -2790,9 +3155,20 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         pos_va && (l[end] = @ast ctx l[end] [:... l[end]])
         l
     end
-    (kw_decls, kw_names, kw_syms, kw_defaults, restkw) = expand_kw_args(ctx, kws)
-    ordered_defaults = any(val->contains_identifier(val, kw_names), kw_defaults)
-    pos_sparams = used_typevars(pargl, sparams)
+    (kw_decls, given_names, kw_syms, kw_defaults, restkw) = expand_kw_args(ctx, kws)
+    used = select_used_typevars(ctx, pos_decls, sparams)
+    pos_sparams = sparams[used]
+    args = [mapindex(pos_decls, 1); mapindex(pos_sparams, 1)]
+    declared_arg = any(d -> declares_arg(ctx, d, args), kw_defaults)
+    ordered_defaults = any(d -> contains_identifier(d, given_names), kw_defaults)
+    kw_names = mapsyntax(n -> fix_argname(ctx, n, true), given_names)
+    # Defaults which name no other keyword run in one scope, so a closure can use a
+    # variable that a later default assigns. The first of them can't use one: they
+    # would only find it undefined.
+    n_nested = ordered_defaults ? length(kw_defaults) : declared_arg ? 0 :
+        something(findfirst(!eager_default, kw_defaults), 1) - 1
+    nested_names = ordered_defaults ? kw_names :
+        mapsyntax(n -> newsym(ctx, n, syntax_name(n)), kw_names[1:n_nested])
     prop_metas = getmeta(body, :method_metas, nothing)
 
     m1_name = let n = head(mtable) !== :identifier ? "_" : syntax_name(mtable),
@@ -2819,12 +3195,9 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
     mdefs2 = let rkw = isempty(restkw) ? nothing :
             @ast ctx restkw[1] [:call
                 "pairs"::top [:call "NamedTuple"::core]]
-        body2 = if !ordered_defaults
-            @ast ctx src [:call m1_name kw_defaults... rkw forward_pargl...]
-        else
-            scope_nest(ctx, make_assigns(ctx, kw_names, kw_defaults),
-                @ast ctx src [:call m1_name kw_names... rkw forward_pargl...])
-        end
+        body2 = scope_nest(ctx, make_assigns(ctx, nested_names, kw_defaults[1:n_nested]),
+            @ast ctx src [:call m1_name nested_names... kw_defaults[n_nested+1:end]...
+                rkw forward_pargl...])
         nokw_body = prepend_method_metas(
             ctx, src, @ast(ctx, src, [:block [:return body2]]), prop_metas)
         method_def_expr(
@@ -2841,20 +3214,20 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         # The type of `kws` includes the type of every keyword
         any(d->getmeta(d[1], :nospecialize, false), [kw_decls; restkw]) &&
             setmeta!(arg2_name, :nospecialize, true)
-            # If kwargs don't depend on each other, and their defaults don't contain
-            # assignments, then we can use ssavalues instead of slots
-            use_ssa_kw_temps = !ordered_defaults &&
-                !any(val->contains_unquoted(e->head(e) == :(=), val), kw_defaults)
-        kw_temps = use_ssa_kw_temps ?
-            mapsyntax(x->ssavar(ctx, x, syntax_name(x)), kw_names) : kw_names
+        # If kwargs don't depend on each other, and their defaults don't contain
+        # assignments, then we can use ssavalues instead of slots
+        use_ssa_kw_temps = !ordered_defaults &&
+            !any(d -> contains_unquoted(e -> head(e) === :(=), d), kw_defaults)
+        kw_temps = !use_ssa_kw_temps ? kw_names : SyntaxList(nested_names...,
+            mapsyntax(n -> ssavar(ctx, n, syntax_name(n)), kw_names[n_nested+1:end])...)
         tempslot = newsym(ctx, kws, "#kwtmp#")
-        keyword_only_spnames = mapindex(unused_typevars(pargl, sparams), 1)
+        keyword_only_spnames = mapindex(sparams[map(!, used)], 1)
 
         kw_assigns = SyntaxList()
         for (tmp, sym, decl, default) in zip(kw_temps, kw_syms, kw_decls, kw_defaults)
             get_kw = @ast ctx decl [:call "getfield"::core arg2_name sym]
             if !is_core_Any(decl[2]) &&
-                    !contains_identifier(decl[2], keyword_only_spnames)
+                    !any(n -> bound_uses(ctx, decl[2], n), keyword_only_spnames)
                 # static parameters don't have values yet, so don't assert the
                 # declared kw type here if it contains any static params.  bad
                 # types will trigger a MethodError when calling body instead.
@@ -2871,7 +3244,7 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
             push!(kw_assigns, @ast ctx decl [:(=) tmp [:block
                 [:if [:call "isdefined"::core arg2_name sym]
                     [:(=) tempslot get_kw]
-                    [:(=) tempslot default]]
+                    [:(=) tempslot default_value(ctx, default)]]
                 tempslot]])
         end
 
@@ -2901,15 +3274,15 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
             isempty(restkw) ? nothing : excess_kw
             forward_pargl...]
         kwcall_body = if use_ssa_kw_temps
-            for n in kw_names
-                # If not using slots for the keyword argument values, still
-                # declare them for reflection purposes
-                push!(kw_assigns, @ast ctx n [:local setmeta(n, :is_internal, true)])
-            end
-            @ast(ctx, src, [:block kw_assigns... handle_excess final_call])
+            # If not using slots for the keyword argument values, still
+            # declare them for reflection purposes. Nested values have slots.
+            decls = mapsyntax(n -> @ast(ctx, n, [:local setmeta(n, :is_internal, true)]),
+                              kw_names[n_nested+1:end])
+            scope_nest(ctx, kw_assigns[1:n_nested], @ast ctx src [:block
+                kw_assigns[n_nested+1:end]... decls... handle_excess final_call])
         else
             scope_nest(ctx, kw_assigns,
-                       @ast ctx src [:block handle_excess final_call])
+                @ast ctx src [:block handle_excess final_call])
         end
         kwcall_body = prepend_method_metas(ctx, src, kwcall_body, prop_metas)
         # Core.kwcall method has its own first argument.  Ensure closure
@@ -2950,6 +3323,11 @@ end
 _lower_destructuring_arg(stmts, ctx, i, ex) = @stm ex begin
     [:tuple _...] -> let arg2 = newsym(
             ctx, ex, ERASE_SLOTNAME_PREFIX*"destructured#" * string(i))
+        # Destructured parameters become locals before fix_argname sees them.
+        # Validation limits these tuples to names, splats and nested tuples.
+        if contains_unquoted(x -> head(x) === :identifier && is_reserved_self(x), ex)
+            throw(LoweringError(ex, "local variable name \"#self#\" conflicts with an argument"))
+        end
         ldecl = @ast(ctx, ex, [:local [:(=) ex arg2]])
         push!(stmts, setmeta!(ldecl, :is_destructured_arg, true))
         arg2
@@ -2997,7 +3375,13 @@ function expand_function_arg1(ctx, arg)
     return false, mt, @ast ctx arg [:(::) aname atype]
 end
 
+# Would the body read the function itself by this name?
+is_reserved_self(x) = syntax_name(x) === "#self#" && is_flisp_compat(x) &&
+    !getmeta(x, :ordinary_self, false)
+
 fix_argname(ctx, arg, used) = @stm arg begin
+    ([:identifier], when=is_reserved_self(arg)) ->
+        throw(LoweringError(arg, "function argument name not unique: #self#"))
     [:identifier] -> arg
     # Lowering should be able to use placeholder args as rvalues internally,
     # e.g. for kw method dispatch.
@@ -3027,12 +3411,42 @@ expand_function_arg(ctx, arg, used) = @stm arg begin
     _ -> @ast ctx arg [:(::) fix_argname(ctx, arg, used) "Any"::core]
 end
 
+# Can `ex` read one of `names` before a statement of `ex` assigns it?
+function reads_before_assignment(ex, names)
+    if is_identifier_like(ex)
+        return any(n -> is_same_identifier_like(n, ex), names)
+    elseif is_leaf(ex) || head(ex) in (:quote, :inert, :syntaxinert, :meta)
+        return false
+    elseif head(ex) === :(=) && is_identifier_like(ex[1])
+        return reads_before_assignment(ex[2], names)
+    elseif head(ex) === :block
+        rest = names
+        # A jump can skip an assignment
+        jumps = contains_unquoted(e -> head(e) === :symboliclabel, ex)
+        for stmt in children(ex)
+            reads_before_assignment(stmt, rest) && return true
+            if head(stmt) === :(=) && !jumps
+                rest = filter(n -> !is_same_identifier_like(n, stmt[1]), rest)
+            end
+        end
+        return false
+    end
+    any(e -> reads_before_assignment(e, names), children(ex))
+end
+
 # Normalize and expand all positional arguments to (:: identifier t), then call
 # a helper to create the method(s).
 function expand_function_def(ctx, src, raw_args, wheres, body, rett)
     @jl_assert length(raw_args) >= 1 (body, "expected a self arg")
     let arg_stmts = lower_destructuring_args!(ctx, raw_args)
         if !isempty(arg_stmts)
+            names = SyntaxList()
+            for stmt in arg_stmts
+                head(stmt) === :local && foreach_lhs_name(n -> push!(names, n), stmt[1][1])
+            end
+            if reads_before_assignment(rett, names)
+                rett = setmeta(rett, :reads_destructured_arg, true)
+            end
             blk = @ast ctx src [:block arg_stmts...]
             body = prepend_function_body(ctx, body, blk)
         end
@@ -3197,7 +3611,7 @@ end
 #-------------------------------------------------------------------------------
 # Expand type definitions
 
-# argument to where expression -> (_typevar name expanded_lb expanded_ub)
+# argument to where expression -> (_typevar name lb ub)
 # used, e.g. in all `sparams`, where flisp generally uses a list (name, lb, ub)
 function typevar_bounds(ex)
     any = @ast _ ex "Any"::core
@@ -3217,17 +3631,17 @@ function bounds_to_typevar(ctx, ex)
     _bounds_to_typevar(ctx, ex, ex[1], ex[2], ex[3])
 end
 
-# Generate call to `TypeVar(name[, lb, ub])`.  Note the resulting expression may
-# contain SSA assignments, so can't be copied.
+# Generate call to `TypeVar(name[, lb, ub])`.  The bounds are not desugared here;
+# callers must do it, and only once, as desugared code isn't always valid input.
 function _bounds_to_typevar(ctx, srcref, name, lb, ub)
     @ast ctx srcref [:call
         "TypeVar"::core
         name=>:symbol
         if !is_core_Any(lb)
-            expand_forms_2(ctx, lb)
+            lb
         end
         if !is_core_Any(lb) || !is_core_Any(ub)
-            expand_forms_2(ctx, ub)
+            ub
         end
     ]
 end
@@ -3488,6 +3902,8 @@ function rewrite_ctor_sig(ctx, sig, tname, global_tname, struct_typevars, wheres
                 sig2 = @ast ctx sig [:call
                     [:(::) ctor_self [:curly "Type"::core global_tname]]
                     args...]
+                # A bare parametric type is not a concrete allocation target.
+                isempty(struct_typevars) || (ctor_self = nothing)
             end
         end
         # anonymous function
@@ -3532,9 +3948,8 @@ end
 #     (t::Type{X{A,B}})() = new()
 function rewrite_ctor(ctx, ex, tname, global_tname, struct_typevars::Vector{SyntaxTree},
                       field_types::Vector{SyntaxTree})
-    is_leaf(ex) && return ex
+    (is_leaf(ex) || is_quoted(ex)) && return ex
     @stm ex begin
-        [:inert _] -> ex
         [:function call body] -> let (sig, wheres) = flatten_wheres(call)
             call2, ctor_self =
                 rewrite_ctor_sig(ctx, sig, tname, global_tname, struct_typevars, wheres)
@@ -3560,7 +3975,7 @@ end
 function _rewrite_ctor_new_calls(ctx, ex0, global_struct_name, ctor_sparams::Vector{SyntaxTree},
                                  struct_typevars::Vector{SyntaxTree}, ctor_self,
                                  field_types::Vector{SyntaxTree})
-    if is_leaf(ex0)
+    if is_leaf(ex0) || is_quoted(ex0)
         return ex0
     elseif !_is_new_call(ex0)
         return mapchildren(
@@ -3574,12 +3989,24 @@ function _rewrite_ctor_new_calls(ctx, ex0, global_struct_name, ctor_sparams::Vec
     kw_arg_i = findfirst(e->(k = head(e); k == :kw), e0args)
     ex = if !isnothing(kw_arg_i)
         throw(LoweringError(e0args[kw_arg_i], "`new` does not accept keyword arguments"))
-    elseif head(e0args[end]) === :parameters # flisp oversight
-        if is_flisp_compat(ex0)
-            @mknode(ex0; children=e0args[1:end-1])
-        else
-            throw(LoweringError(e0args[end], "`new` does not accept keyword arguments"))
+    elseif head(e0args[end]) === :parameters
+        kws = e0args[end]
+        # flisp oversight: `new(args...; kws...)` works if `kws` is empty at runtime
+        if !is_flisp_compat(ex0) || any(e->head(e) !== :..., children(kws))
+            throw(LoweringError(kws, "`new` does not accept keyword arguments"))
         end
+        ex1 = @mknode(ex0; children=e0args[1:end-1])
+        if numchildren(kws) > 0
+            checked = @ast ctx ex0 [:block
+                obj := ex1
+                # MethodError if there are any keywords
+                [:call "tuple"::core kws]
+                obj
+            ]
+            return _rewrite_ctor_new_calls(ctx, checked, global_struct_name, ctor_sparams,
+                                           struct_typevars, ctor_self, field_types)
+        end
+        ex1
     else
         ex0
     end
@@ -3681,10 +4108,10 @@ function _constructor_min_initialized(ex::SyntaxTree)
             # or in the case of splatnew this is enforced by the runtime.
             typemax(Int)
         else
-            numchildren(ex) - 1
+            count(e->head(e) !== :parameters, ex[2:end])
         end
         min(n, minimum(_constructor_min_initialized, ex[2:end], init=typemax(Int)))
-    elseif !is_leaf(ex)
+    elseif !(is_leaf(ex) || is_quoted(ex))
         minimum((_constructor_min_initialized(e) for e in children(ex)), init=typemax(Int))
     else
         typemax(Int)
@@ -3886,7 +4313,9 @@ function expand_typegroup_def(ctx, ex)
         ])
         push!(old_type_vars, old_var)
     end
-    # 2e. Call resolve_typegroup
+    # 2e. Call resolve_typegroup, which also declares the names, all of them or none, if they are
+    # in one module. The declarations below then only repeat this.
+    declare = all(n->syntax_module(n) === typegroup_mod, global_names)
     resolve_tmp = ssavar(ctx, ex)
     push!(stmts, @ast ctx ex [:(=) resolve_tmp
         [:call "resolve_typegroup"::core
@@ -3894,6 +4323,7 @@ function expand_typegroup_def(ctx, ex)
             [:call "svec"::core struct_names...]
             [:call "svec"::core info_vars...]
             [:call "svec"::core old_type_vars...]
+            declare::value
         ]
     ])
 
@@ -4496,7 +4926,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
         expand_typegroup_def(ctx, ex)
     elseif k == :ref
         sctx = with_stmts(ctx)
-        (arr, idxs) = expand_ref_components(sctx, ex)
+        (arr, idxs) = expand_ref_components(sctx, ex; read=true)
         expand_forms_2(ctx,
             @ast ctx ex [:block
                 sctx.stmts...
@@ -4552,6 +4982,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
                     ]
                 ]
             ]
+            "loop"::symbol
         ]
     elseif k == :inert || k == :syntaxinert || k == :foreignsymbol
         ex

@@ -514,3 +514,10 @@ end
      end)()
     """; edition=JL_NEW_EDITION) == [(0, 2), (1, 3), (2, 4)]
 end
+
+@testset "quoted loop end locations" begin
+    for src in ("for i in 1:2\n i\nend", "while true\n break\n\nend", "while false\nend")
+        loop = JuliaLowering.include_string(test_mod, ":(" * src * ")", "loop.jl")
+        @test loop.args[2].args[end] == LineNumberNode(count('\n', src) + 1, Symbol("loop.jl"))
+    end
+end

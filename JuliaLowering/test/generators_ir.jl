@@ -45,14 +45,15 @@
 13  (call core.define_method TestMod core.nothing %₁₂
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/ slot₃/x(single_assign) slot₄/y(single_assign) slot₅/(single_assign)]
-    1   (call top.indexed_iterate slot₂/ 1)
-    2   (= slot₃/x (call core.getfield %₁ 1))
-    3   (= slot₅/ (call core.getfield %₁ 2))
-    4   (call top.indexed_iterate slot₂/ 2 slot₅/)
-    5   (= slot₄/y (call core.getfield %₄ 1))
-    6   TestMod.+
-    7   (call %₆ slot₃/x slot₄/y)
-    8   (return %₇)
+    1   slot₂/
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (= slot₅/ (call core.getfield %₂ 2))
+    5   (call top.indexed_iterate %₁ 2 slot₅/)
+    6   (= slot₄/y (call core.getfield %₅ 1))
+    7   TestMod.+
+    8   (call %₇ slot₃/x slot₄/y)
+    9   (return %₈)
 14  latestworld
 15  (= slot₁/#-># %₇)
 16  TestMod.xs
@@ -80,13 +81,14 @@
 13  (call core.define_method TestMod core.nothing %₁₂
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/ slot₃/x(single_assign) slot₄/y(single_assign) slot₅/(single_assign)]
-    1   (call top.indexed_iterate slot₂/ 1)
-    2   (= slot₃/x (call core.getfield %₁ 1))
-    3   (= slot₅/ (call core.getfield %₁ 2))
-    4   (call top.indexed_iterate slot₂/ 2 slot₅/)
-    5   (= slot₄/y (call core.getfield %₄ 1))
-    6   (call core.tuple slot₃/x slot₄/y)
-    7   (return %₆)
+    1   slot₂/
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (= slot₅/ (call core.getfield %₂ 2))
+    5   (call top.indexed_iterate %₁ 2 slot₅/)
+    6   (= slot₄/y (call core.getfield %₅ 1))
+    7   (call core.tuple slot₃/x slot₄/y)
+    8   (return %₇)
 14  latestworld
 15  (= slot₁/#-># %₇)
 16  (call core.svec)
@@ -104,20 +106,47 @@
 28  (call core.define_method TestMod core.nothing %₂₇
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/ slot₃/x(single_assign) slot₄/y(!read,single_assign) slot₅/(single_assign)]
-    1   (call top.indexed_iterate slot₂/ 1)
-    2   (= slot₃/x (call core.getfield %₁ 1))
-    3   (= slot₅/ (call core.getfield %₁ 2))
-    4   (call top.indexed_iterate slot₂/ 2 slot₅/)
-    5   (= slot₄/y (call core.getfield %₄ 1))
-    6   TestMod.f
-    7   (call %₆ slot₃/x)
-    8   (return %₇)
+    1   slot₂/
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (= slot₅/ (call core.getfield %₂ 2))
+    5   (call top.indexed_iterate %₁ 2 slot₅/)
+    6   (= slot₄/y (call core.getfield %₅ 1))
+    7   TestMod.f
+    8   (call %₇ slot₃/x)
+    9   (return %₈)
 29  latestworld
 30  (= slot₂/#-># %₂₂)
-31  TestMod.iter
-32  (call top.Filter slot₂/#-># %₃₁)
-33  (call top.Generator slot₁/#-># %₃₂)
-34  (return %₃₃)
+31  (call core.svec)
+32  (call core.svec)
+33  (call core.svec)
+34  (call JuliaLowering.eval_closure_type TestMod :#9#10 %₃₁ %₃₂ %₃₃)
+35  latestworld
+36  TestMod.#9#10
+37  (new %₃₆)
+38  TestMod.#9#10
+39  (call core.svec %₃₈ core.Any)
+40  (call core.svec)
+41  SourceLocation:1
+42  (call core.svec %₃₉ %₄₀ %₄₁)
+43  (call core.define_method TestMod core.nothing %₄₂
+    --- code_info
+    slots: [slot₁/#self#(!read) slot₂/ slot₃/x(single_assign) slot₄/y(single_assign) slot₅/(single_assign)]
+    1   slot₂/
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (= slot₅/ (call core.getfield %₂ 2))
+    5   (call top.indexed_iterate %₁ 2 slot₅/)
+    6   (= slot₄/y (call core.getfield %₅ 1))
+    7   (call core.tuple slot₃/x slot₄/y)
+    8   (return %₇)
+44  latestworld
+45  (= slot₃/#-># %₃₇)
+46  TestMod.iter
+47  (call core._unpack slot₃/#-># %₄₆)
+48  (call top.Filter slot₂/#-># %₄₇)
+49  (call top.Generator slot₁/#-># %₄₈)
+50  (return %₄₉)
 
 ########################################
 # Use of placeholders in iteration vars
@@ -126,11 +155,11 @@
 1   (call core.svec)
 2   (call core.svec)
 3   (call core.svec)
-4   (call JuliaLowering.eval_closure_type TestMod :#9#10 %₁ %₂ %₃)
+4   (call JuliaLowering.eval_closure_type TestMod :#11#12 %₁ %₂ %₃)
 5   latestworld
-6   TestMod.#9#10
+6   TestMod.#11#12
 7   (new %₆)
-8   TestMod.#9#10
+8   TestMod.#11#12
 9   (call core.svec %₈ core.Any)
 10  (call core.svec)
 11  SourceLocation:1
@@ -161,11 +190,11 @@ syntax: all-underscore identifiers are write-only and their values cannot be use
 1   (call core.svec)
 2   (call core.svec)
 3   (call core.svec)
-4   (call JuliaLowering.eval_closure_type TestMod :#11#12 %₁ %₂ %₃)
+4   (call JuliaLowering.eval_closure_type TestMod :#13#14 %₁ %₂ %₃)
 5   latestworld
-6   TestMod.#11#12
+6   TestMod.#13#14
 7   (new %₆)
-8   TestMod.#11#12
+8   TestMod.#13#14
 9   (call core.svec %₈ core.Any)
 10  (call core.svec)
 11  SourceLocation:1
@@ -173,18 +202,19 @@ syntax: all-underscore identifiers are write-only and their values cannot be use
 13  (call core.define_method TestMod core.nothing %₁₂
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/ slot₃/x(!read,single_assign) slot₄/y(!read,single_assign) slot₅/]
-    1   (call top.indexed_iterate slot₂/ 1)
-    2   (= slot₃/x (call core.getfield %₁ 1))
-    3   (= slot₅/ (call core.getfield %₁ 2))
-    4   slot₅/
-    5   (call top.indexed_iterate slot₂/ 2 %₄)
-    6   (call core.getfield %₅ 1)
-    7   (= slot₅/ (call core.getfield %₅ 2))
-    8   slot₅/
-    9   (call top.indexed_iterate slot₂/ 3 %₈)
-    10  (= slot₄/y (call core.getfield %₉ 1))
-    11  TestMod.body
-    12  (return %₁₁)
+    1   slot₂/
+    2   (call top.indexed_iterate %₁ 1)
+    3   (= slot₃/x (call core.getfield %₂ 1))
+    4   (= slot₅/ (call core.getfield %₂ 2))
+    5   slot₅/
+    6   (call top.indexed_iterate %₁ 2 %₅)
+    7   (call core.getfield %₆ 1)
+    8   (= slot₅/ (call core.getfield %₆ 2))
+    9   slot₅/
+    10  (call top.indexed_iterate %₁ 3 %₉)
+    11  (= slot₄/y (call core.getfield %₁₀ 1))
+    12  TestMod.body
+    13  (return %₁₂)
 14  latestworld
 15  (= slot₁/#-># %₇)
 16  TestMod.iter
@@ -198,11 +228,11 @@ syntax: all-underscore identifiers are write-only and their values cannot be use
 1   (call core.svec)
 2   (call core.svec)
 3   (call core.svec)
-4   (call JuliaLowering.eval_closure_type TestMod :#13#14 %₁ %₂ %₃)
+4   (call JuliaLowering.eval_closure_type TestMod :#15#16 %₁ %₂ %₃)
 5   latestworld
-6   TestMod.#13#14
+6   TestMod.#15#16
 7   (new %₆)
-8   TestMod.#13#14
+8   TestMod.#15#16
 9   (call core.svec %₈ core.Any)
 10  (call core.svec)
 11  SourceLocation:1
@@ -247,16 +277,16 @@ end
 1   (call core.svec)
 2   (call core.svec)
 3   (call core.svec)
-4   (call JuliaLowering.eval_closure_type TestMod :#15#16 %₁ %₂ %₃)
+4   (call JuliaLowering.eval_closure_type TestMod :#17#18 %₁ %₂ %₃)
 5   latestworld
-6   TestMod.#15#16
+6   TestMod.#17#18
 7   (new %₆)
 8   (call core.svec)
 9   (call core.svec)
 10  (call core.svec)
-11  (call JuliaLowering.eval_closure_type TestMod :#17#18 %₈ %₉ %₁₀)
+11  (call JuliaLowering.eval_closure_type TestMod :#19#20 %₈ %₉ %₁₀)
 12  latestworld
-13  TestMod.#17#18
+13  TestMod.#19#20
 14  (call core.svec %₁₃ core.Any)
 15  (call core.svec)
 16  SourceLocation:1
@@ -269,7 +299,7 @@ end
     3   slot₃/x
     4   (return %₃)
 19  latestworld
-20  TestMod.#15#16
+20  TestMod.#17#18
 21  (call core.svec %₂₀ core.Any)
 22  (call core.svec)
 23  SourceLocation:1
@@ -277,7 +307,7 @@ end
 25  (call core.define_method TestMod core.nothing %₂₄
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/x(!read) slot₃/#->#(single_assign)]
-    1   TestMod.#17#18
+    1   TestMod.#19#20
     2   (new %₁)
     3   (= slot₃/#-># %₂)
     4   TestMod.:
@@ -308,7 +338,7 @@ T[(x,y) for x in xs, y in ys]
 1   TestMod.xs
 2   TestMod.ys
 3   (call top.product %₁ %₂)
-4   (call top.IteratorSize %₃)
+4   (call top._collect_size %₃)
 5   (call core.isa %₄ top.SizeUnknown)
 6   TestMod.T
 7   (call top._array_for %₆ %₃ %₄)
@@ -337,7 +367,7 @@ T[(x,y) for x in xs, y in ys]
 30  (call top.push! %₇ %₂₈)
 31  (goto label₃₄)
 32  slot₁/
-33  (call top.setindex! %₇ %₂₈ %₃₂)
+33  (call top._comprehension_setindex! %₇ %₂₈ %₃₂)
 34  slot₁/
 35  (= slot₁/ (call top.add_int %₃₄ 1))
 36  (= slot₄/ (call top.iterate %₁ %₂₇))
@@ -352,4 +382,6 @@ T[(x,y) for x in xs, y in ys]
 45  (call top.not_int %₄₄)
 46  (gotoifnot %₄₅ label₄₈)
 47  (goto label₁₅)
-48  (return %₇)
+48  slot₁/
+49  (call top._finish_collection %₇ %₄₈ %₃)
+50  (return %₄₉)

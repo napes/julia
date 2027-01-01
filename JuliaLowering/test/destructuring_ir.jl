@@ -8,11 +8,9 @@ end
 2   (call top.indexed_iterate %₁ 1)
 3   (= slot₂/x (call core.getfield %₂ 1))
 4   (= slot₁/ (call core.getfield %₂ 2))
-5   TestMod.as
-6   (call top.indexed_iterate %₅ 2 slot₁/)
-7   (= slot₃/y (call core.getfield %₆ 1))
-8   TestMod.as
-9   (return %₈)
+5   (call top.indexed_iterate %₁ 2 slot₁/)
+6   (= slot₃/y (call core.getfield %₅ 1))
+7   (return %₁)
 
 ########################################
 # Trivial slurping
@@ -22,8 +20,7 @@ end
 #---------------------
 1   TestMod.as
 2   (= slot₁/xs (call top.rest %₁))
-3   TestMod.as
-4   (return %₃)
+3   (return %₁)
 
 ########################################
 # Slurping last arg
@@ -35,10 +32,8 @@ end
 2   (call top.indexed_iterate %₁ 1)
 3   (= slot₂/x (call core.getfield %₂ 1))
 4   (= slot₁/ (call core.getfield %₂ 2))
-5   TestMod.as
-6   (= slot₃/ys (call top.rest %₅ slot₁/))
-7   TestMod.as
-8   (return %₇)
+5   (= slot₃/ys (call top.rest %₁ slot₁/))
+6   (return %₁)
 
 ########################################
 # Slurping, first arg
@@ -55,8 +50,7 @@ end
 7   (= slot₁/ (call core.getfield %₅ 2))
 8   (call top.indexed_iterate %₄ 2 slot₁/)
 9   (= slot₄/z (call core.getfield %₈ 1))
-10  TestMod.as
-11  (return %₁₀)
+10  (return %₁)
 
 ########################################
 # Slurping, middle arg
@@ -68,14 +62,12 @@ end
 2   (call top.indexed_iterate %₁ 1)
 3   (= slot₂/x (call core.getfield %₂ 1))
 4   (= slot₁/ (call core.getfield %₂ 2))
-5   TestMod.as
-6   (call top.split_rest %₅ 1 slot₁/)
-7   (= slot₃/ys (call core.getfield %₆ 1))
-8   (call core.getfield %₆ 2)
-9   (call top.indexed_iterate %₈ 1)
-10  (= slot₄/z (call core.getfield %₉ 1))
-11  TestMod.as
-12  (return %₁₁)
+5   (call top.split_rest %₁ 1 slot₁/)
+6   (= slot₃/ys (call core.getfield %₅ 1))
+7   (call core.getfield %₅ 2)
+8   (call top.indexed_iterate %₇ 1)
+9   (= slot₄/z (call core.getfield %₈ 1))
+10  (return %₁)
 
 ########################################
 # Error: Slurping multiple args
@@ -96,21 +88,19 @@ end
 2   (call top.indexed_iterate %₁ 1)
 3   (call core.getfield %₂ 1)
 4   (= slot₁/ (call core.getfield %₂ 2))
-5   TestMod.as
-6   (call top.indexed_iterate %₅ 2 slot₁/)
-7   (call core.getfield %₆ 1)
-8   (call top.indexed_iterate %₃ 1)
-9   (= slot₅/x (call core.getfield %₈ 1))
-10  (= slot₂/ (call core.getfield %₈ 2))
-11  (call top.indexed_iterate %₃ 2 slot₂/)
-12  (= slot₆/y (call core.getfield %₁₁ 1))
-13  (call top.indexed_iterate %₇ 1)
-14  (= slot₇/z (call core.getfield %₁₃ 1))
-15  (= slot₃/ (call core.getfield %₁₃ 2))
-16  (call top.indexed_iterate %₇ 2 slot₃/)
-17  (= slot₄/w (call core.getfield %₁₆ 1))
-18  TestMod.as
-19  (return %₁₈)
+5   (call top.indexed_iterate %₁ 2 slot₁/)
+6   (call core.getfield %₅ 1)
+7   (call top.indexed_iterate %₃ 1)
+8   (= slot₅/x (call core.getfield %₇ 1))
+9   (= slot₂/ (call core.getfield %₇ 2))
+10  (call top.indexed_iterate %₃ 2 slot₂/)
+11  (= slot₆/y (call core.getfield %₁₀ 1))
+12  (call top.indexed_iterate %₆ 1)
+13  (= slot₇/z (call core.getfield %₁₂ 1))
+14  (= slot₃/ (call core.getfield %₁₂ 2))
+15  (call top.indexed_iterate %₆ 2 slot₃/)
+16  (= slot₄/w (call core.getfield %₁₅ 1))
+17  (return %₁)
 
 ########################################
 # Recursive destructuring with slurping
@@ -122,15 +112,13 @@ end
 2   (call top.indexed_iterate %₁ 1)
 3   (call core.getfield %₂ 1)
 4   (= slot₁/ (call core.getfield %₂ 2))
-5   TestMod.as
-6   (call top.indexed_iterate %₅ 2 slot₁/)
-7   (= slot₅/z (call core.getfield %₆ 1))
-8   (call top.indexed_iterate %₃ 1)
-9   (= slot₃/x (call core.getfield %₈ 1))
-10  (= slot₂/ (call core.getfield %₈ 2))
-11  (= slot₄/ys (call top.rest %₃ slot₂/))
-12  TestMod.as
-13  (return %₁₂)
+5   (call top.indexed_iterate %₁ 2 slot₁/)
+6   (= slot₅/z (call core.getfield %₅ 1))
+7   (call top.indexed_iterate %₃ 1)
+8   (= slot₃/x (call core.getfield %₇ 1))
+9   (= slot₂/ (call core.getfield %₇ 2))
+10  (= slot₄/ys (call top.rest %₃ slot₂/))
+11  (return %₁)
 
 ########################################
 # Destructuring with simple tuple elimination
@@ -180,29 +168,28 @@ let
     (x[10], y[20]) = (1,2)
 end
 #---------------------
-1   1
-2   TestMod.x
-3   (call top.setindex! %₂ %₁ 10)
-4   2
-5   TestMod.y
-6   (call top.setindex! %₅ %₄ 20)
-7   (call core.tuple 1 2)
-8   (return %₇)
+1   TestMod.x
+2   (call top.setindex! %₁ 1 10)
+3   TestMod.y
+4   (call top.setindex! %₃ 2 20)
+5   (call core.tuple 1 2)
+6   (return %₅)
 
 ########################################
-# Destructuring with tuple elimination and trailing rhs ...
+# Destructuring materializes a trailing rhs splat
 let
     (x, y) = (a, rhs...)
 end
 #---------------------
 1   TestMod.a
 2   TestMod.rhs
-3   (= slot₁/x %₁)
-4   (call top.indexed_iterate %₂ 1)
-5   (= slot₂/y (call core.getfield %₄ 1))
-6   (call core.tuple %₁)
-7   (call core._apply_iterate top.iterate core.tuple %₆ %₂)
-8   (return %₇)
+3   (call core._apply_iterate top.iterate core.tuple %₂)
+4   (= slot₁/x %₁)
+5   (call top.indexed_iterate %₃ 1)
+6   (= slot₂/y (call core.getfield %₅ 1))
+7   (call core.tuple %₁)
+8   (call core._apply_iterate top.iterate core.tuple %₇ %₃)
+9   (return %₈)
 
 ########################################
 # Destructuring with non-trailing rhs `...` does not use tuple elimination

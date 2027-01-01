@@ -230,6 +230,10 @@ roundtrip(str) = join(untokenize.(collect(tokenize(str)), str))
 
 @testset "lexing anon functions '->' " begin
     @test tok("a->b", 2).kind==K"->"
+    @test toks(":...->b")[5:6] == ["->"=>K"->", "b"=>K"Identifier"]
+    # There is no `.->`
+    @test toks("a.->b")[3:4] == ["-"=>K"-", ">"=>K">"]
+    @test toks(":....->b")[6:7] == ["-"=>K"-", ">"=>K">"]
 end
 
 @testset "comments" begin
@@ -309,11 +313,27 @@ end
     @test tok("()'", 3).kind == K"'"
     @test tok("{}'", 3).kind == K"'"
     @test tok("[]'", 3).kind == K"'"
+    # A closing quote ends a value as well
+    for str in ["\"a\"", "\"\"\"a\"\"\"", "`a`", "```a```"]
+        @test kind.(collect(tokenize(str * "'b'")))[4:end] ==
+            [K"'", K"Identifier", K"'", K"EndMarker"]
+    end
     @test tok("outer'", 2).kind == K"'"
     @test tok("mutable'", 2).kind == K"'"
     @test tok("as'", 2).kind == K"'"
     @test tok("isa'", 2).kind == K"'"
+
+    # A character literal can only follow `..`, not `.` or `...`
+    @test toks("a..'\\n'")[4:6] == ["'"=>K"'", "\\n"=>K"Char", "'"=>K"'"]
+    @test toks("'a'..' '")[6:8] == ["'"=>K"'", " "=>K"Char", "'"=>K"'"]
+    @test toks("a.')")[3:4] == ["'"=>K"'", ")"=>K")"]
+    @test toks(":..'\nx")[4:6] == ["'"=>K"'", "\n"=>K"NewlineWs", "x"=>K"Identifier"]
+    @test toks(":...')")[5:6] == ["'"=>K"'", ")"=>K")"]
     @test untokenize.(collect(tokenize("a'ᵀ")), "a'ᵀ") == ["a", "'ᵀ", ""]
+    # A suffixed adjoint ends a value, so the next ' is not the start of a character
+    @test untokenize.(collect(tokenize("a'ᵀ'b'")), "a'ᵀ'b'") == ["a", "'ᵀ", "'", "b", "'", ""]
+    @test kind.(collect(tokenize("a'ᵀ'b'"))) ==
+        [K"Identifier", K"Operator", K"'", K"Identifier", K"'", K"EndMarker"]
 end
 
 @testset "keywords" begin

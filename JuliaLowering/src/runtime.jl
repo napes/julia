@@ -272,14 +272,54 @@ function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Meth
     @jl_assert base_layer(sc).mod == __module__ ex0
     ex0 = fill_context(ex0, sc)
     ctx1 = MacroExpansionContext(ex0, world, true)
+    argnames = source.generator isa Core.GeneratedWithReturnType ?
+        Base._generated_argnames(g.argnames, source.generator) : g.argnames
     ex0 = @ast _ ex0 [:generated_lambda
-        [:block _gen_args_from_syms(ctx1, ex0, g.argnames, sc)...]
+        [:block _gen_args_from_syms(ctx1, ex0, argnames, sc)...]
         [:block _gen_args_from_syms(ctx1, ex0, g.spnames, sc)...]
         ex0
     ]
     ex1 = expand_forms_1(ctx1, ex0)
     ctx2, ex2 = expand_forms_2(ex1, world)
+    if source.generator isa Core.GeneratedWithReturnType
+        # These are arguments only for slot allocation. A local declaration
+        # in the emitted code still declares the same local binding.
+        for i in length(g.argnames)+1:length(argnames)
+            setmeta!(ex2[1][i], :generated_local, true)
+        end
+        # A marker for the value computed in the defining method.
+        ex2 = @ast _ ex2 [:generated_lambda children(ex2)... source.generator::value]
+    end
     ctx3, ex3 = resolve_scopes(ctx2, ex2, false, false)
+    if source.generator isa Core.GeneratedWithReturnType
+        info = source.generator.value.args
+        n = length(g.argnames)
+        for i in 3:3:length(info)
+            id = info[i].id
+            if id > length(g.argnames)
+                n += 1
+                id = n
+            end
+            if info[i+2]
+                b = get_binding(ctx3, ex3[2][id])
+                b.is_captured = b.is_assigned = true
+                b.unboxed = false
+            end
+        end
+        # The unboxed copy of an argument holds as long as no function in the emitted
+        # body can see the argument.
+        for i in length(g.argnames)+1:length(argnames)
+            name = string(argnames[i])
+            startswith(name, ARGUMENT_COPY_PREFIX) || continue
+            j = findlast(==(Symbol(chopprefix(name, ARGUMENT_COPY_PREFIX))), collect(Any, g.argnames))
+            isnothing(j) && continue
+            id = syntax_id(ex3[2][j])
+            captured_within(ex3[4], id) && continue
+            copy = get_binding(ctx3, ex3[2][i])
+            copy.is_read = copy.is_assigned = true
+            get_binding(ctx3, id).copy_id = copy.id
+        end
+    end
     ctx4, ex4 = convert_closures(ctx3, ex3)
     _ctx5, ex5 = linearize_ir(ctx4, ex4)
     ci = to_lowered_expr(ex5)
