@@ -54,6 +54,12 @@ end
     @test isnan(median([NaN,0.0,1.0]))
     @test isnan(median(Any[NaN,0.0,1.0]))
     @test isequal(median([NaN 0.0; 1.2 4.5], dims=2), reshape([NaN; 2.85], 2, 1))
+    # slices that can't be written (Verne #3787)
+    for r in (1:3, 1.0:3, LinRange(1, 3, 3), Base.OneTo(3), view(0:4, 2:4))
+        @test median(r; dims=1) == [2.0]
+    end
+    @test median(reshape(1:4, 2, 2); dims=1) == [1.5 3.5]
+    @test median(reshape(1:4, 2, 2); dims=(1, 2)) == [2.5;;]
 
     # the specific NaN value is propagated from the input
     @test median([NaN]) === NaN
@@ -91,7 +97,37 @@ end
     @test median(Any[A(1), A(2)]) === A(1.5)
 end
 
+struct LoggedColumn <: AbstractVector{Union{Missing,Int}}
+    indices::Vector{Int}
+end
+Base.size(::LoggedColumn) = (3,)
+Base.getindex(a::LoggedColumn, i::Int) = (push!(a.indices, i); i)
+@testset "Dimensional means avoid a scan for missing values (#3587)" begin
+    a = LoggedColumn(Int[])
+    @test mean(a; dims=1) == [2.0]
+    @test a.indices == [1, 1, 2, 3]
+end
+
 @testset "mean" begin
+    # missing in the first element (Verne #3799)
+    @test isequal(mean([missing 2; 3 5]; dims=1), [missing 3.5])
+    @test isequal(mean([missing 2; 3 5]; dims=2), [missing; 4.0;;])
+    @test isequal(mean(fill(missing, 2, 2); dims=1), [missing missing])
+    # the function is called once for each element, and for the first one and a start
+    calls = Ref(0)
+    @test isequal(mean(x -> (calls[] += 1; x), Union{Missing,Float64}[fill(missing, 100) ones(100)]; dims=1), [missing 1])
+    @test calls[] <= 202
+    # and the type of one slice is not that of another
+    @test isequal(mean(Union{Missing,Real}[missing Float16(1) 65536]; dims=1), [missing 1 65536])
+    @test isequal(mean([missing 2^55; missing 2-2^55]; dims=1), [missing 1])
+    # arrays as elements (Verne #3789)
+    @test mean(eachcol([1 2; 3 4]); dims=1)::Vector{Vector{Float64}} == [[1.5, 3.5]]
+    @test mean([[1 2; 3 4]', [2 2; 2 3]']; dims=1) == [[1.5 2.5; 2 3.5]]
+    @test mean([[1, 3], view([2, 4], :)]; dims=1) == [[1.5, 3.5]]
+    @test mean(x -> 2x, [1:2, 2:3]; dims=1) == [[3, 5]]
+    # their sum is exact, as for other integers
+    @test mean(eachcol([2^55 2-2^55]); dims=1) == [[1]]
+    @test mean(eachcol(Int8[100 100]); dims=1) == [[100]]
     @test mean((1,2,3)) === 2.
     @test mean([0]) === 0.
     @test mean([1.]) === 1.
@@ -132,6 +168,12 @@ end
     @test ismissing(mean([NaN, missing]))
     @test ismissing(mean([missing, NaN]))
     @test isequal(mean([missing 1.0; 2.0 3.0], dims=1), [missing 2.0])
+    A = Matrix{Union{Missing,Int}}(fill(typemax(Int), 17, 3))
+    @test mean(A; dims=1)::Matrix{Float64} == fill(Float64(typemax(Int)), 1, 3)
+    # A whole mean has the type of any other mean, also when the first value is missing.
+    @test mean(Union{Missing,Int}[missing 2; 3 4]; dims=1) isa Matrix{Union{Missing,Float64}}
+    # A mapping that handles missing itself keeps its own result type.
+    @test mean(x -> coalesce(x, 0), Union{Missing,Int}[1 missing]; dims=1)::Matrix{Float64} == [1 0]
     @test mean(skipmissing([1, missing, 2])) === 1.5
     @test isequal(mean(Complex{Float64}[]), NaN+NaN*im)
     @test mean(Complex{Float64}[]) isa Complex{Float64}
@@ -643,6 +685,19 @@ end
     @test Statistics.corzm([true]) === 1.0
     @test_throws Exception Statistics.corzm(Any[0.0, 1.0])
 
+    @testset "fractions" begin
+        X = [0//1 1; 1 2; 2 4]
+        @test @inferred(cor(X)) isa Matrix{Float64}
+        @test cor(X) ≈ cor(float(X))
+        @test cor(X, dims=2) ≈ cor(float(X), dims=2)
+        @test @inferred(cor(X, copy(X))) ≈ cor(float(X))
+        @test @inferred(cor(X[:, 1], X)) ≈ cor(float(X[:, 1]), float(X))
+        @test @inferred(cor(X, X[:, 2])) ≈ cor(float(X), float(X[:, 2]))
+        @test cor([0//1; 1;;], [0//1; 1;;]) ≈ [1.0;;]
+        @test cor(X .+ im) ≈ cor(float(X) .+ im)
+        @test cor(big.(X)) isa Matrix{BigFloat}
+    end
+
     @testset "cor with missing" begin
         @test cor([missing]) === missing
         @test cor([1, missing]) == 1
@@ -664,6 +719,56 @@ end
     @test quantile(100f0:-1f0:0.0, 0.0:0.1:1.0) ≈ 0f0:10f0:100f0
     @test quantile([Inf,Inf],0.5) == Inf
     @test quantile([-Inf,1],0.5) == -Inf
+
+    @testset "integer probabilities with fractional parameters" begin
+        @test @inferred(quantile([1, 2], 0; alpha=0.5)) === 1
+        @test quantile([1, 2], UInt(0); alpha=0.5) == 1
+        @test quantile([1, 2], 1; beta=0.25) === 2
+        @test quantile!([3, 1, 2], [1, 0]; alpha=1//3, beta=1//4) == [3, 1]
+        @test quantile([1.0, Inf], (0, 1); alpha=0.5) === (1.0, Inf)
+        @test_throws ArgumentError quantile([1, 2], 0; alpha=-0.5)
+    end
+
+    @testset "infinite observations at interpolation points" begin
+        @test quantile([0, 1, Inf], 0.5) === 1.0
+        @test quantile([0, 1, Inf, Inf], 1//3) === 1.0
+        @test quantile([-Inf, 1], 1.0) === 1.0
+        @test quantile([1, Inf], 0.0) === 1.0
+        @test quantile([Inf], (0.0, 1.0)) == (Inf, Inf)
+        @test quantile!([Inf, -Inf], [0.0, 1.0]) == [-Inf, Inf]
+        @test isnan(quantile([-Inf, Inf], 0.5))
+    end
+
+    @testset "ranks with low precision probabilities" begin
+        @test quantile([zeros(2048); 1], Float16(1)) === 1.0
+        @test quantile(4097.0:-1:1, Float16(0.5)) === 2049.0
+        @test quantile(1.0:4096, Float16(0.5); sorted=true) === 2048.5
+        @test quantile!(zeros(1), [ones(32768); zeros(32768)], Float16[0.5]) == [0.5]
+        @test quantile(-(2^24):0, 1f0; sorted=true) === 0f0
+        @test quantile(Float16[-Inf; zeros(4095)], Float16(2^-12)) === -Inf16
+    end
+
+    @testset "custom observations with matching weight types" begin
+        struct Sample{T}
+            x::T
+        end
+        Base.isfinite(a::Sample) = isfinite(a.x)
+        Base.isless(a::Sample, b::Sample) = isless(a.x, b.x)
+        Base.:-(a::Sample, b::Sample) = Sample(a.x - b.x)
+        Base.:+(a::Sample, b::Sample) = Sample(a.x + b.x)
+        Base.:*(w::T, a::Sample{T}) where T = Sample(w * a.x)
+        for T in (Float16, Float32)
+            v = Sample.(T[3, 1])
+            @test quantile(v, T(0.5)) === Sample(T(2))
+            @test quantile!(v, T[0.25, 0.75]) == Sample.(T[1.5, 2.5])
+            @test quantile(Sample.(T[1, Inf]), zero(T)) === Sample(one(T))
+        end
+        v = Sample.([zeros(Float16, 2048); ones(Float16, 2048)])
+        @test quantile(v, Float16(0.5)) === Sample(Float16(0.5))
+        v[1] = Sample(-Inf16)
+        @test quantile(v, Float16(2^-12)) === Sample(-Inf16)
+    end
+
     # here it is required to introduce an absolute tolerance because the calculated value is 0
     @test quantile([0,1],1e-18) ≈ 1e-18 atol=1e-18
     @test quantile([1, 2, 3, 4],[]) == []
@@ -1081,6 +1186,26 @@ end
     end
 end
 
+@testset "covariance of a sparse matrix of integers or fractions" begin
+    A = [1 0 5; 0 2 7; 0 0 3; 4 0 0]
+    @testset "$T" for T in (Bool, Int8, UInt8, Int, UInt, BigInt, Rational{Int}, Rational{BigInt},
+                            BigFloat, Complex{Int}, Complex{Rational{Int}})
+        X = T == Bool ? A .!= 0 : T <: Complex ? T.(A .+ im .* reverse(A)) : T.(A)
+        for dims in (1, 2), corrected in (true, false)
+            C = cov(sparse(X); dims, corrected)
+            D = cov(X; dims, corrected)
+            @test eltype(C) == eltype(D)
+            if T <: Union{Rational, Complex{<:Rational}}
+                @test C == D
+            else
+                @test C ≈ D
+            end
+        end
+    end
+    @test cov(sparse(Int8[-9; 9;;])) == [162;;]
+    @test cov(sparse([0//1; 1; 1; 0;;])) == [1//3;;]
+end
+
 @testset "var, std, cov and cor on empty inputs" begin
     @test isnan(var(Int[]))
     @test isnan(std(Int[]))
@@ -1107,4 +1232,446 @@ end
     @test isequal(cor(mx, Int[]), fill(NaN, 2, 1))
     @test isequal(cov(Int[], my), fill(-0.0, 1, 3))
     @test isequal(cor(Int[], my), fill(NaN, 1, 3))
+end
+
+@testset "variance with a reduction dimension" begin
+    for v in (1:5, 0x00:0x10:0x10, 1.0:0.5:3.0)
+        @test var(v; dims=1) ≈ [var(v)]
+        @test std(v; dims=1) ≈ [std(v)]
+        @test varm(v, [1.0]; dims=1) ≈ [varm(v, 1.0)]
+        @test stdm(v, [1.0]; dims=1) ≈ [stdm(v, 1.0)]
+    end
+end
+
+@testset "integer range variance without integer products" begin
+    for r in (0x00:0x10:0x10, Int8(-1):Int8(126):Int8(127), 90000:-50000:-90000),
+        corrected in (true, false)
+        v = Float64.(collect(r))
+        @test var(r; corrected) ≈ var(v; corrected)
+        @test std(r; corrected) ≈ std(v; corrected)
+        m = float(last(r))
+        @test varm(r, m; corrected) ≈ varm(v, m; corrected)
+        @test stdm(r, m; corrected) ≈ stdm(v, m; corrected)
+    end
+    if Int === Int64
+        n = 10^10
+        expected = n * (n + 1.0) / 12
+        @test @inferred(var(1:n)) ≈ expected
+        @test std(1:n) ≈ sqrt(expected)
+        @test var(1:n; mean=mean(1:n)) ≈ expected
+        @test var(1:n; mean=0.0, corrected=false) ≈ (n + 1.0) * (2n + 1.0) / 6
+    end
+    h = typemax(Int)
+    @test var(h-1:h) == 0.5
+    h64 = typemax(Int64)
+    @test varm(h64-1:h64, Float64(h64)) == 5
+    @test varm(typemax(UInt64)-1:typemax(UInt64), 2.0^64) == 5
+end
+
+@testset "integer ranges about a supplied integer mean" begin
+    # Keep the rounding of the direct formula when its products fit.
+    @test @inferred(varm(Int32(1):Int32(4097), Int64(0))) === 5.598551500244141e6
+    r = Int64(32767):Int64(98302)
+    @test varm(r, Int64(-32768)) === 1.0021448362666666e10
+    @test varm(r, Int64(-32768); corrected=false) === 1.00212954475e10
+    for corrected in (false, true)
+        r = 0x00:0x10:0x10
+        @test varm(r, 0; corrected) == 256 / (2 - corrected)
+        @test stdm(r, 8; corrected) == sqrt(128 / (2 - corrected))
+        n = Int64(10)^10
+        expected = n * (n + 1.0) * (2n + 1.0) / (6 * (n - corrected))
+        @test @inferred(var(1:n; mean=0, corrected)) ≈ expected
+    end
+    @test varm(StepRangeLen(1, 1, UInt(3)), 2) == 1
+    # Subtract before rounding even when the endpoints straddle a large mean.
+    h = typemax(UInt128)
+    @test varm(h-2:h, h-1) == 1
+    @test varm(h-1:h, -1) ≈ 2.0^257
+end
+
+@testset "correlation across different units" begin
+    for (a, b) in ((1e100, 1e-100), (1f10, 1f-20), (Float16(128), Float16(1/128)))
+        x, y = [a, -a, zero(a)], [zero(b), b, -b]
+        @test cor(x, y) ≈ -0.5
+        @test cor(y, x) ≈ -0.5
+        @test cor(x, -y) ≈ 0.5
+        @test cor(x, [b, b, -2b]) ≈ 0 atol=eps(typeof(b))
+        z, w = complex(x), complex(y)
+        for (u, v) in ((z, w), (w, z), (z, y), (x, w))
+            c = cor(u, v)
+            @test c isa Complex{typeof(b)}
+            @test c ≈ -0.5
+            @test c ≈ cor(reshape(u, :, 1), v)[1]
+        end
+        @test cor(z, im * w) ≈ 0.5im
+        @test cor(im * z, w) ≈ -0.5im
+        # the ratio of the sums of squares can also be subnormal
+        s = sqrt(sqrt(floatmin(b)))
+        @test cor(z / a / (s / 2), w / b * (s / 2)) ≈ -0.5
+    end
+    # deviations that aren't floating point
+    @test cor([1//1, -1//1], [2.0^-514, -2.0^-514]) ≈ 1
+    @test cor([1, -1], [2.0^-514, -2.0^-514]) ≈ 1
+    # a good result keeps its last bit, and different precisions don't lose digits
+    @test cor([1.0im, -1.0im], [2.0^-514, -2.0^-514]) === 0.0 + 1.0im
+    @test cor([4, 3, 0, 4] * 2.0^-514, Float16[4, 0, 4, 4]) ≈ -0.08804509063256238
+    @test cor([1, 3], [2, 1] * 1f-23) == -1
+    # and a result that is right for the less precise vector stays as it is
+    for (x, y) in ((Float32[4, 1, 3, 0, 0], [4, 4, 0, 1, 1] * 2.0^-514), (Float16[1, 2, 4], [1, 3, 3] * 2.0^-514))
+        @test cor(x, y) === first(Statistics._corm(x, mean(x), y, mean(y)))
+        @test cor(y, x) === first(Statistics._corm(y, mean(y), x, mean(x)))
+    end
+end
+
+struct ShiftedVector{T} <: AbstractVector{T}
+    data::Vector{T}
+    shift::Int
+end
+Base.size(v::ShiftedVector) = size(v.data)
+Base.axes(v::ShiftedVector) = (Base.IdentityUnitRange(axes(v.data, 1) .+ v.shift),)
+Base.getindex(v::ShiftedVector, i::Int) = v.data[i - v.shift]
+Base.setindex!(v::ShiftedVector, x, i::Int) = (v.data[i - v.shift] = x; v)
+
+@testset "median! on offset axes" begin
+    for shift in (-10, -3, -1, 0, 10, typemax(Int) - 10), n in (3, 4)
+        data = collect(n:-1:1)
+        @test median!(ShiftedVector(data, shift)) == (n + 1) / 2
+    end
+end
+
+@testset "middle at the limits of precision" begin
+    for T in (Float16, Float32, Float64)
+        x = nextfloat(zero(T))
+        @test @inferred(middle(x, x)) === x
+        @test middle(-x, -x) === -x
+        @test middle(x, 3x) === 2x
+        @test median(T[x, x]) === x
+        @test middle(floatmax(T), floatmax(T)) === floatmax(T)
+        @test middle(-floatmax(T), floatmax(T)) === zero(T)
+    end
+    a = Int64(1) << 53
+    @test middle(a + 1, -a) == 0.5
+    @test middle(a+1, -Int128(a)) == 0.5
+    @test middle(UInt64(a+1), -a) == 0.5
+    @test middle(typemin(Int128), UInt128(1)<<127) == 0.0
+    @test middle(typemax(Int), typemin(Int)) == -0.5
+end
+
+@testset "middle of 128-bit integers of two types" begin
+    # The exact sum, rounded once
+    vals(T) = unique(T[typemin(T), typemin(T)+1, 0, 1, 2, 3, 10, typemax(T)>>1,
+                       typemax(T)-1, typemax(T), (T(1) << 54)+1, (T(1) << 54)+3])
+    wide = (Int128, UInt128)
+    for T in (Int64, UInt64, wide...), S in (Int64, UInt64, wide...)
+        T === S || (T in wide || S in wide) || continue
+        T === S && continue
+        for x in vals(T), y in vals(S)
+            @test middle(x, y) === Float64(big(x) + big(y))/2
+        end
+    end
+    @test middle(typemax(UInt128), typemax(Int128)) === 0x1.8p127
+    @test middle(typemin(Int128), typemin(Int64)) === -0x1p126
+end
+
+middle_allocated(args...) = (middle(args...); @allocated middle(args...))
+
+@testset "middle doesn't allocate for $T" for T in (Bool, Base.BitInteger_types..., Float16, Float32, Float64)
+    x = T(1)
+    @test middle_allocated(x) == 0
+    for S in (Bool, Base.BitInteger_types..., Float16, Float32, Float64)
+        @test middle_allocated(x, S(1)) == 0
+    end
+    T === Bool || @test middle_allocated(T(1):T(3)) == 0
+    @test middle_allocated(T[1, 0, 1]) == 0
+end
+
+@testset "middle when the integer sum overflows" begin
+    for T in (Int64, UInt64, Int128, UInt128)
+        x = typemax(T)
+        # One Float64 spacing below the next power of two.
+        step = T(eps(prevfloat(Float64(x))))
+        for n in (1, 3), d in 1:3
+            # Straddle two ties so rounding to even goes both ways.
+            y = x - T(n)*step + T(d)
+            ref = Float64(big(x) + big(y))/2
+            @test @inferred(middle(x, y)) === ref
+            T <: Signed && @test middle(-x, -y) === -ref
+        end
+        @test middle(typemin(T), typemin(T)) === Float64(typemin(T))
+    end
+end
+
+@testset "middle of mixed 128-bit integers" begin
+    # The sum is 2^128 + 2^75 + 1. The last bit breaks a rounding tie.
+    h = UInt128(1) << 127
+    step = Int128(1) << 74
+    x, y = h + 3step + 1, Int128(h - step)
+    @test middle(x, y) === nextfloat(2.0^127)
+    @test middle(typemin(Int128), Int64(-1)) === -2.0^126
+    cost(x, y) = @allocated middle(x, y)
+    for (a, b) in ((Int128(10), Int64(20)), (UInt128(10), Int128(20)), (y, x))
+        cost(a, b)
+        @test cost(a, b) == 0
+    end
+end
+
+# A range of integers whose variance is a fraction.
+struct ExactRange <: AbstractUnitRange{Int}
+    data::UnitRange{Int}
+end
+Base.first(r::ExactRange) = first(r.data)
+Base.last(r::ExactRange) = last(r.data)
+Statistics.varm(r::ExactRange, m; corrected::Bool=true) =
+    sum(x -> abs2(x - rationalize(m)), r.data) // (length(r) - corrected)
+
+@testset "integer ranges keep the answers that were right" begin
+    # Around a mean of 2: for 1:3 the squares add up to 2.
+    for T in (Int8, UInt8, Int32, Int64, UInt64, Int128)
+        r = T(1):T(3)
+        @test var(r) === varm(r, 2.0) === 1.0
+        T <: Signed && @test varm(r, T(2)) === 1.0
+        @test varm(r, 0.1f0) === abs2(T(1) - 0.1f0) * 3 / 2 + (T(1) - 0.1f0) * 3 + 1 * 3 * 5 / 6
+    end
+    @test varm(1:3, BigFloat(2)) isa BigFloat
+    @test varm(1:1, 1//3; corrected=false) === 4//9
+    @test varm(1:1, Float16(3); corrected=false) === Float16(4)
+    @test isnan(varm(1:3, Inf))
+    @test var(ExactRange(1:4)) === 5//3
+    # Entries and means that no Float64 represents
+    h = Int64(2)^54
+    for m in ((h + 1)//1, big(h + 1), complex(h + 1), BigFloat(h + 1), h + 1)
+        @test varm(h:h+2, m) == 1
+    end
+    @test setprecision(() -> varm(Int128(h):h+3, Int128(h)), BigFloat, 8) == 14/3
+    @test var(h:h+2) === 1.0
+    r = range(h + 1, length=16)
+    about(r, m) = @allocated varm(r, m)
+    about(r, mean(r))
+    @test about(r, mean(r)) == 0
+    # A Float64 mean next to entries that need more bits
+    for T in (Int64, UInt64, Int128, UInt128)
+        x = T(2)^60 + T(3)
+        @test varm(x:x+T(2), 2.0^60) ≈ (9 + 16 + 25) / 2
+        @test varm(typemax(T)-T(1):typemax(T), float(typemax(T))) == 5
+    end
+    @test varm(typemin(Int128):typemin(Int128)+1, -2.0^127) == 1
+    @test varm(typemin(Int64):typemax(Int64), 0.0) ≈ 2.0^126 / 3
+    @test varm(1:Int64(10)^10, 0.5) ≈ (Int64(10)^10 + 0.5)^2 / 3
+    @test_throws ArgumentError varm(1:1, missing)
+end
+
+@testset "correlation keeps small and mixed precision" begin
+    for T in (Float16, Float32, Float64)
+        k = sqrt(nextfloat(zero(T)))
+        x, y = T[k, -k, 0, 0], T[k, 0, k, -2k]
+        @test cor(x, y) ≈ inv(sqrt(T(12)))
+        @test cor(y, x) ≈ inv(sqrt(T(12)))
+        for n in 3:12
+            @test cor(T.(1:n), Float64.(1:n)) ≈ 1
+            @test cor(Float64.(1:n), T.(1:n)) ≈ 1
+        end
+    end
+    @test cor(Float16.(1:4), Float64.(1:4)) == 1
+    @test isnan(cor([1e160, -1e160, 0], [0, 1, -1]))
+    @test cor(Float32[1f-15, -1f-15, 0], [0, 1e150, -1e150]) ≈ -0.5
+end
+
+# Numbers with the methods that `cor` has always needed, and without `eps`
+struct BareFloat <: AbstractFloat
+    v::Float64
+end
+Base.:+(a::BareFloat, b::BareFloat) = BareFloat(a.v + b.v)
+Base.:-(a::BareFloat, b::BareFloat) = BareFloat(a.v - b.v)
+Base.:*(a::BareFloat, b::BareFloat) = BareFloat(a.v * b.v)
+Base.:/(a::BareFloat, b::Integer) = BareFloat(a.v / b)
+Base.:/(a::BareFloat, b::Float64) = a.v / b
+Base.abs2(a::BareFloat) = a.v * a.v
+Base.one(::Type{BareFloat}) = BareFloat(1.0)
+Base.zero(::Type{BareFloat}) = BareFloat(0.0)
+Base.promote_rule(::Type{BareFloat}, ::Type{Float64}) = Float64
+Base.Float64(a::BareFloat) = a.v
+
+# Not a real number, and without `abs`
+struct BareGaussian <: Number
+    re::Float64
+    im::Float64
+end
+Base.:+(a::BareGaussian, b::BareGaussian) = BareGaussian(a.re + b.re, a.im + b.im)
+Base.:-(a::BareGaussian, b::BareGaussian) = BareGaussian(a.re - b.re, a.im - b.im)
+Base.:*(a::BareGaussian, b::BareGaussian) =
+    BareGaussian(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+Base.:/(a::BareGaussian, b::Real) = BareGaussian(a.re / b, a.im / b)
+Base.adjoint(a::BareGaussian) = BareGaussian(a.re, -a.im)
+Base.abs2(a::BareGaussian) = a.re^2 + a.im^2
+Base.convert(::Type{BareGaussian}, x::Real) = BareGaussian(x, 0)
+
+struct BareCount <: Integer
+    n::Int
+end
+BareCount(a::BareCount) = a
+Base.Int(a::BareCount) = a.n
+Base.Int64(a::BareCount) = a.n
+Base.Float64(a::BareCount) = Float64(a.n)
+Base.promote_rule(::Type{BareCount}, ::Type{Int}) = Int
+Base.promote_rule(::Type{BareCount}, ::Type{Float64}) = Float64
+Base.:+(a::BareCount, b::BareCount) = BareCount(a.n + b.n)
+Base.:-(a::BareCount, b::BareCount) = BareCount(a.n - b.n)
+Base.:*(a::BareCount, b::BareCount) = BareCount(a.n * b.n)
+Base.:<(a::BareCount, b::BareCount) = a.n < b.n
+Base.:<=(a::BareCount, b::BareCount) = a.n <= b.n
+
+@testset "types with few methods" begin
+    x, y = [1e150, -1e150, 0.0], [0.0, 1e-5, -1e-5]
+    for (a, b) in ((BareFloat.(x), y), (y, BareFloat.(x)), (x, BareFloat.(y)))
+        @test cor(a, b) isa Float64
+        @test cor(a, b) ≈ -0.5 atol=1e-14
+        @test Statistics.corm(a, mean(a), b, mean(b)) ≈ -0.5 atol=1e-14
+    end
+    @test cor(BareFloat.([1e160, -1e160, 0.0]./1e10), y ./ 1e10) ≈ -0.5 atol=1e-14
+    z, w = ComplexF64[1+2im, im, -1+im], ComplexF64[2, 1-im, 3im]
+    bare(v) = map(c -> BareGaussian(c.re, c.im), v)
+    r, s = cor(bare(z .* 1e150), bare(w .* 1e-10)), cor(z, w)
+    @test r isa BareGaussian
+    @test Complex(r.re, r.im) ≈ s atol=1e-14
+
+    v = StepRangeLen{Int,Int,Int,BareCount}(1, 2, BareCount(5), BareCount(1))
+    @test length(v) isa BareCount
+    @test var(v) == 10.0
+    @test std(v) == sqrt(10.0)
+    @test Statistics.varm(v, 4.5) == 10.3125
+end
+
+struct QuantileAlpha <: Real
+    v::Float32
+end
+Base.one(::Type{QuantileAlpha}) = QuantileAlpha(1.0f0)
+Base.one(::QuantileAlpha) = QuantileAlpha(1.0f0)
+Base.isnan(a::QuantileAlpha) = isnan(a.v)
+Base.:-(a::QuantileAlpha, b::QuantileAlpha) = QuantileAlpha(a.v - b.v)
+Base.:+(a::QuantileAlpha, b::Float32) = a.v + b
+Base.:*(a::Float32, b::QuantileAlpha) = a * b.v
+Base.:<=(a::Int, b::QuantileAlpha) = a <= b.v
+Base.:<=(a::QuantileAlpha, b::Int) = a.v <= b
+
+@testset "quantile with a narrow p and parameters of another type" begin
+    # Only operations of QuantileAlpha with a Float32 are defined
+    h = QuantileAlpha(0.5f0)
+    @test quantile(Float32[1, 2, 3], 0.5f0; alpha=h, beta=h) == 2
+    @test quantile(Float32[1, 2, 3], [0.0f0, 0.5f0, 1.0f0]; alpha=h, beta=h) == [1, 2, 3]
+end
+
+struct QuantileFewMethods <: Real
+    v::Float64
+end
+Base.one(::QuantileFewMethods) = 1
+Base.isnan(a::QuantileFewMethods) = isnan(a.v)
+Base.:-(a::Int, b::QuantileFewMethods) = a - b.v
+Base.:-(a::Float64, b::QuantileFewMethods) = a - b.v
+Base.:+(a::QuantileFewMethods, b::Real) = a.v + b
+Base.:<=(a::Int, b::QuantileFewMethods) = a <= b.v
+Base.:<=(a::QuantileFewMethods, b::Int) = a.v <= b
+
+@testset "quantile with a fraction and parameters without isone" begin
+    # Comparing QuantileFewMethods with == is an error
+    for v in (0.0, 0.5, 1.0)
+        a = QuantileFewMethods(v)
+        @test quantile([1, 2, 3, 4, 5], 1//2; alpha=a, beta=a) === 3//1
+    end
+    a = QuantileFewMethods(1.0)
+    @test quantile([1.0, 2.0, 4.0], 1//4; alpha=a, beta=1.0) === 1.5
+    @test quantile([1, 2, 3, 4, 5], [1//4, 1//2]; alpha=1, beta=a) == [2, 3]
+end
+
+@testset "quantile with a fraction rounds once" begin
+    # A product with a whole number is a fraction and is divided in the same way
+    @test quantile(Real[1, 2.5, 7//2], 2//7; alpha=QuantileFewMethods(0.0)) === reinterpret(Float64, 0x3ff36db6db6db6db)
+    # Parameters of another type keep the formula of 1.14.0-rc2
+    for v in ([1.0, 1.1, 3.3, 7.7], Any[1.0, 2.5, 4.0]), k in 0:7
+        h, p = QuantileFewMethods(0.0), k//7
+        rank = length(v)*p + Rational(Float64(k)/7)
+        j = clamp(trunc(Int, rank), 1, length(v) - 1)
+        w = clamp(rank - j, 0, 1)
+        x, y = (Float64(z) for z in (1 - w, w))
+        @test quantile(v, p; alpha=h, beta=h) === x*v[j] + y*v[j+1]
+    end
+    @test quantile([1.0, 2.0, 4.0], 48//49) === Float64(192//49)
+    @test quantile([1.0, 2.0, 4.0], [1//3, 48//49]) == [Float64(5//3), Float64(192//49)]
+    for v in ([1.0, 1.1, 3.3, 7.7], Float32[0.1, 0.7, 3.3], [-1e300, 1.0, 1e300]), d in (3, 7, 49, 127), k in 0:d,
+            (a, b) in ((1.0, 1.0), (1//3, 1//3), (0.4, 0.4), (0, 1))
+        p, l, r = big(k)//d, Rational{BigInt}(a), Rational{BigInt}(b)
+        rank = length(v)*p + l + p*(1 - l - r)
+        j = clamp(floor(Int, rank), 1, length(v) - 1)
+        x, y = Rational{BigInt}.((v[j], v[j+1]))
+        w = clamp(rank - j, 0, 1)
+        q = quantile(v, k//d; alpha=a, beta=b)
+        @test q == oftype(q, (1 - w)*x + w*y)
+    end
+end
+
+@testset "quantile keeps answers that were right" begin
+    @test quantile(logrange(1, 4, 3), 1//3) === 1.6666666666666667
+    @test quantile([1.0, 2.0, 4.0], 1//3) === 1.6666666666666667
+    # Exact, and where the rank can't be computed from a rounded offset
+    @test quantile([1, 2, 4], 1//3) === 5//3
+    @test quantile([1.0, 2.0, 4.0], 1//10007) ≈ 1 + 2/10007
+    @test quantile([1e300, 0.0, 1.0, 2.0], 1//3) === 1.0
+    # The answer has the common type, also where an infinity has no weight
+    @test quantile(Real[-Inf32, 1.0], 0.0) === -Inf
+    @test quantile(Real[1f0, Inf], 0.0) === 1.0
+    # Neighbors of different types
+    @test quantile(Any[UInt64(2)^63, 0.25f0, -2^60, Float16(0.75)], big(2)//3) == 0.75
+    @test quantile(Real[-3, 1, Float16(1), 2.0, 5, 7], 2//5) == 1
+    @test quantile(Any[7, 1.0, UInt(3)], 5//6) == 17//3
+    # Float32 and Float16 probabilities round an answer once
+    for v in ([3, 7, 8, 20], [0.1, 0.7, 0.9]), T in (Float16, Float32), k in 0:16
+        p = T(k/16)
+        h = (length(v) - 1) * Rational{BigInt}(p)
+        i = min(floor(Int, h), length(v) - 2)
+        exact = (1 - (h - i)) * big(v[i+1]) + (h - i) * big(v[i+2])
+        S = promote_type(T, eltype(v))
+        @test quantile(v, p) ≈ S(exact) atol=eps(S(exact)) rtol=0
+        @test quantile(v, p) isa S
+    end
+end
+
+@testset "quantile where a rank or a weight overflows a machine integer" begin
+    @test quantile([1.0, 2.0, 3.0, 4.0], (2^61 + 1)//2^62) === 2.5
+    for k in (60, 61, 62), n in (1, 2, 4, 8), d in (-1, 0, 1)
+        p = (2^(k-1) + d)//2^k
+        @test quantile(collect(1.0:n), p) === Float64(1 + (n - 1)*big(p))
+    end
+    # The products with the exact weights overflow, those with the rounded ones do not
+    @test quantile([3, 5], (2^61 - 1)//2^62) ≈ 4.0 # by rounded weights
+    @test quantile(Real[2^62//3, Inf], 1//3) === Inf
+    @test quantile(1.0:300, UInt8(1)//UInt8(255)) === Float64(1 + 299//255)
+    # Only the check of a rounded answer multiplies the whole number or the fraction
+    @test quantile([1//2^62], 0.5f0) === 2f0^-62
+    @test quantile([1//2^62], Float16(0.5)) === Float16(0)
+    @test quantile(Real[typemax(Int64), 2.0^63], 1//4) === 2.0^63
+end
+
+@testset "quantile with irrational observations or parameters" begin
+    @test quantile(Real[3.0, π], 1//2) === (3 + π)/2
+    @test quantile(Real[π, 4.0], 0//1) === quantile(Real[3.0, π], 1//1) === Float64(π)
+    for c in (MathConstants.eulergamma, MathConstants.catalan)
+        @test quantile([1.0, 2.0, 4.0], 1//2; alpha=c) ≈ quantile([1.0, 2.0, 4.0], 0.5; alpha=Float64(c))
+    end
+end
+
+@testset "element type of an empty selection of quantiles" begin
+    for p in (Int[], Bool[], Float32[], 0.5:0.1:0.4, Rational{Int}[], zeros(Int, 0, 3))
+        for v in ([1, missing], [1.0, missing], [1f0, missing])
+            T = typeof(quantile(collect(skipmissing(v)), oneunit(eltype(p))))
+            @test eltype(quantile(v, p)) == Union{Missing,T}
+            @test eltype(quantile(collect(skipmissing(v)), p)) == T
+            @test size(quantile(v, p)) == size(p)
+        end
+    end
+    @test quantile((1, missing), zeros(Int, 0, 3)) isa Matrix{Union{Missing,Int}}
+end
+
+@testset "mean converts a rational as arithmetic does" begin
+    q, r = 18014398509481979//27021597764222977, 40923441//64000220
+    @test mean(Real[q, 0.5f0, r]) === 0.60203105f0
+    @test mean(Real[0.5, q]) === (0.5 + q)/2
 end

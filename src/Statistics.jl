@@ -178,7 +178,16 @@ julia> mean(A, dims=2)
 """
 mean(A::AbstractArray; dims=:) = _mean(identity, A, dims)
 
+# as `promote` converts y, also if both have the same type
 _mean_promote(x::T, y::S) where {T,S} = convert(promote_type(T, S), y)
+
+# Two types of arrays may only have an abstract type in common, which converts nothing.
+# Their sum doesn't widen small integers.
+_mean_element(x, y) = _mean_promote(x, y)
+function _mean_element(x::AbstractArray, y::AbstractArray)
+    z = _mean_promote(x, y)
+    return z isa AbstractArray{<:Union{Base.BitSignedSmall,Base.BitUnsignedSmall}} ? z .+ 0 : z
+end
 
 # ::Dims is there to force specializing on Colon (as it is a Function)
 function _mean(f, A::AbstractArray, dims::Dims=:) where Dims
@@ -189,12 +198,21 @@ function _mean(f, A::AbstractArray, dims::Dims=:) where Dims
         n = mapreduce(i -> size(A, i), *, unique(dims); init=1)
     end
     x1 = f(first(A)) / 1
-    result = sum(x -> _mean_promote(x1, f(x)), A, dims=dims)
     if dims === (:)
-        return result / n
+        return sum(x -> _mean_promote(x1, f(x)), A) / n
+    elseif x1 isa Union{Missing,AbstractArray}
+        # `missing` tells nothing about the type of the other values.
+        return _mean_divide(sum(x -> _mean_element(x1, f(x)), A, dims=dims), n)
     else
-        return result ./= n
+        return sum(x -> _mean_promote(x1, f(x)), A, dims=dims) ./= n
     end
+end
+
+# Divide in place, unless the quotients don't fit there.
+function _mean_divide(r::AbstractArray{T}, n) where T
+    Q = Base.promote_op(/, T, typeof(n))
+    (Q <: T || !isconcretetype(nonmissingtype(Q))) && return r ./= n
+    return map!(x -> x / n, similar(r, Q), r)
 end
 
 function mean(r::AbstractRange{T}) where T
@@ -403,7 +421,72 @@ varm(iterable, m; corrected::Bool=true) = _var(iterable, corrected, m)
 
 ## variances over ranges
 
-function varm(v::AbstractRange, m; corrected::Bool=true)
+# For machine integers the closed form below multiplies in the type of the range,
+# which may wrap, and rounds a first entry or a mean that no Float64 represents.
+# Its answer stands unless it disagrees with one computed from the spacing.
+# It needs a count of a built-in type, as others may lack `float`.
+const _MachineRange{T<:Base.BitInteger,L<:Union{Base.BitInteger,BigInt}} = Union{
+    Base.OneTo{T}, UnitRange{T}, StepRange{T,<:Base.BitInteger},
+    StepRangeLen{T,<:Base.BitInteger,<:Base.BitInteger,L}}
+
+# The variance about the true mean depends only on the spacing and the count.
+_var(v::_MachineRange, corrected::Bool, ::Nothing, ::Colon) =
+    _machine_varm(v, mean(v), corrected, false)
+_varm(v::_MachineRange, m::Float64, corrected::Bool, ::Colon) =
+    _machine_varm(v, m, corrected, true)
+@inline function _varm(v::_MachineRange{<:Base.BitInteger,<:Base.BitInteger}, m::Base.BitInteger, corrected::Bool, ::Colon)
+    # For a unit step, 16-bit endpoints of the subtraction give |f| < 2^16.
+    # With at most 2^16 entries, every integer product in range_varm then
+    # fits in 48 bits. Keep its rounding without computing a second answer.
+    l = length(v)
+    if v isa AbstractUnitRange{<:Signed} && m isa Int64 && l isa Int64 &&
+            1 < l <= 65536 && -32768 <= first(v) < 32768 && -32768 <= m < 32768
+        vv = range_varm(v, m)
+        return corrected ? vv : vv * (l - 1) / l
+    end
+    return _machine_varm(v, m, corrected, true)
+end
+
+function _machine_varm(v::AbstractRange, m, corrected::Bool, given::Bool)
+    l = length(v)
+    (l == 1 || isempty(v)) && return _var(v, corrected, m)
+    s = float(step(v))
+    # The count itself may wrap, as for typemin(Int):typemax(Int).
+    n = l > 0 ? float(l) : (float(last(v)) - float(first(v))) / s + 1
+    other = abs2(s) * (n - 1) * (n + 1) / 12
+    if given
+        other += abs2(_offset(first(v), m) + s * ((n - 1) / 2))
+    end
+    other = corrected ? other * (n / (n - 1)) : other
+    l > 0 || return other
+    vv = range_varm(v, m)
+    vv = corrected ? vv : vv * (l - 1) / l
+    return !isfinite(m) || isapprox(vv, other; rtol=2.0^-40) ? vv : other
+end
+
+# Equal signs allow cancellation. Subtract the smaller from the larger
+# before rounding, so even a difference near typemax(UInt128) fits.
+function _offset(x::Base.BitInteger, m::Base.BitInteger)
+    signbit(x) != signbit(m) && return Float64(x) - Float64(m)
+    a, b = x % UInt128, m % UInt128
+    return x < m ? -Float64(b - a) : Float64(a - b)
+end
+
+# x - m, with x taken in pieces that a Float64 represents
+function _offset(x::Base.BitInteger, m::Float64)
+    f = -m
+    while !iszero(x)
+        k = max(0, 8 * sizeof(x) - leading_zeros(unsigned(abs(x))) - precision(Float64))
+        low = x & ((one(x) << k) - one(x))
+        f += Float64(x - low)
+        x = low
+    end
+    return f
+end
+
+# Specialize only the scalar reduction. With dims, the mean is an array
+# and the ordinary array method must still apply.
+function _varm(v::AbstractRange, m, corrected::Bool, ::Colon)
     l = length(v)
     l <= 1 && return _var(v, corrected, m)
     vv = if m === nothing
@@ -421,8 +504,6 @@ function range_varm(v::AbstractRange, m)
     l  = length(v)
     return abs2(f) * l / (l - 1) + realXcY(f, s) * l + abs2(s) * l * (2 * l - 1) / 6
 end
-
-
 
 ##### standard deviation #####
 
@@ -641,6 +722,10 @@ clampcor(x) = x
 
 # cov2cor!
 
+# the roots of variances don't fit into a matrix of fractions
+_floatcov(C) = C
+_floatcov(C::AbstractArray{<:Union{Rational,Complex{<:Rational}}}) = float(C)
+
 function cov2cor!(C::AbstractMatrix{T}, xsd::AbstractArray=sqrt.(view(C, diagind(C)))) where T
     require_one_based_indexing(C, xsd)
     nx = length(xsd)
@@ -696,15 +781,16 @@ end
 corzm(x::AbstractVector{T}) where {T} =
     T === Missing ? missing : one(float(nonmissingtype(T)))
 function corzm(x::AbstractMatrix, vardim::Int=1)
-    c = unscaled_covzm(x, vardim)
+    c = _floatcov(unscaled_covzm(x, vardim))
     return cov2cor!(c)
 end
 corzm(x::AbstractVector, y::AbstractMatrix, vardim::Int=1) =
-    cov2cor!(unscaled_covzm(x, y, vardim), sqrt(sum(abs2, x)), sqrt!(sum(abs2, y, dims=vardim)))
+    cov2cor!(_floatcov(unscaled_covzm(x, y, vardim)), sqrt(sum(abs2, x)), sqrt!(_floatcov(sum(abs2, y, dims=vardim))))
 corzm(x::AbstractMatrix, y::AbstractVector, vardim::Int=1) =
-    cov2cor!(unscaled_covzm(x, y, vardim), sqrt!(sum(abs2, x, dims=vardim)), sqrt(sum(abs2, y)))
+    cov2cor!(_floatcov(unscaled_covzm(x, y, vardim)), sqrt!(_floatcov(sum(abs2, x, dims=vardim))), sqrt(sum(abs2, y)))
 corzm(x::AbstractMatrix, y::AbstractMatrix, vardim::Int=1) =
-    cov2cor!(unscaled_covzm(x, y, vardim), sqrt!(sum(abs2, x, dims=vardim)), sqrt!(sum(abs2, y, dims=vardim)))
+    cov2cor!(_floatcov(unscaled_covzm(x, y, vardim)), sqrt!(_floatcov(sum(abs2, x, dims=vardim))),
+             sqrt!(_floatcov(sum(abs2, y, dims=vardim))))
 
 # corm
 
@@ -712,6 +798,21 @@ corm(x::AbstractVector{T}, xmean) where {T} =
     T === Missing ? missing : one(float(nonmissingtype(T)))
 corm(x::AbstractMatrix, xmean, vardim::Int=1) = corzm(x .- xmean, vardim)
 function corm(x::AbstractVector, mx, y::AbstractVector, my)
+    r, ratio = _corm(x, mx, y, my)
+    if ratio isa Base.IEEEFloat && ratio < floatmin(ratio)
+        _builtin_numbers(x, mx) && _builtin_numbers(y, my) || return _corm_other(x, mx, y, my, r, ratio)
+        iszero(ratio) && (all(==(mx), x) || all(==(my), y)) && return r
+        s = _corm_far_apart(x, mx, y, my, r)
+        # `r` stays unless it is off by more than the rounding of the less precise vector
+        e = max(eps(typeof(abs(r))), eps(typeof(float(abs(one(x[1]))))), eps(typeof(float(abs(one(y[1]))))))
+        return abs(s - r) <= 8e ? r : s
+    end
+    return r
+end
+
+# The correlation, and the ratio of the smaller sum of squares to the larger one. The
+# rounding of this loop depends on the code around it, so anything else is kept out.
+@noinline function _corm(x::AbstractVector, mx, y::AbstractVector, my)
     require_one_based_indexing(x, y)
     n = length(x)
     length(y) == n || throw(DimensionMismatch("inconsistent lengths"))
@@ -731,8 +832,61 @@ function corm(x::AbstractVector, mx, y::AbstractVector, my)
             xy += xi * yi'
         end
     end
-    return clampcor(xy / max(xx, yy) / sqrt(min(xx, yy) / max(xx, yy)))
+    ratio = min(xx, yy) / max(xx, yy)
+    return clampcor(xy / max(xx, yy) / sqrt(ratio)), ratio
 end
+
+# The ratio of the sums of squares may underflow even though both norms are well
+# within range. Then scale both vectors, since the smaller squares may be rounded, too.
+# Otherwise the correlation is `r`.
+@noinline function _corm_far_apart(x, mx, y, my, r)
+    xx = zero(sqrt(abs2(one(x[1]))))
+    yy = zero(sqrt(abs2(one(y[1]))))
+    @inbounds for i in eachindex(x, y)
+        xx += abs2(x[i] - mx)
+        yy += abs2(y[i] - my)
+    end
+    if xx isa Base.IEEEFloat && yy isa Base.IEEEFloat && 1 < max(xx, yy) < Inf
+        sx = maximum(v -> abs(v - mx), x)
+        sy = maximum(v -> abs(v - my), y)
+        if sx > floatmin(float(sx)) && sy > floatmin(float(sy))
+            S = promote_type(typeof(float(sx)), typeof(float(sy)))
+            u, w = (x .- mx) ./ S(sx), (y .- my) ./ S(sy)
+            return first(_corm(u, zero(eltype(u)), w, zero(eltype(w))))
+        end
+    end
+    return r
+end
+
+# The same for numbers of other types, which may lack `eps`, `float` or a division that
+# scales them. This asks nothing of them that `_corm` doesn't. It needs sums of squares
+# that are precise themselves, and returns `r` for others.
+@noinline function _corm_other(x, mx, y, my, r, ratio)
+    xx = zero(sqrt(abs2(one(x[1]))))
+    yy = zero(sqrt(abs2(one(y[1]))))
+    xy = zero(x[1] * y[1]')
+    @inbounds for i in eachindex(x, y)
+        xi = x[i] - mx
+        yi = y[i] - my
+        xx += abs2(xi)
+        yy += abs2(yi)
+        xy += xi * yi'
+    end
+    lo, hi = min(xx, yy), max(xx, yy)
+    (lo isa Base.IEEEFloat && floatmin(lo) <= lo && hi < Inf) || return r
+    s = clampcor(xy / sqrt(hi) / sqrt(lo))
+    if r isa Union{Base.IEEEFloat,Complex{<:Base.IEEEFloat}}
+        return abs(s - r) <= 8eps(typeof(abs(r))) ? r : s
+    end
+    # Only the rounding of the ratio sets `r` apart.
+    return 32ratio >= floatmin(ratio) ? r : s
+end
+
+const _BuiltinInteger = Union{Bool,Base.BitInteger,BigInt}
+const _BuiltinReal = Union{_BuiltinInteger,Base.IEEEFloat,BigFloat,Rational{<:_BuiltinInteger},AbstractIrrational}
+const _BuiltinNumber = Union{_BuiltinReal,Complex{<:_BuiltinReal}}
+_builtin_numbers(x, mx) =
+    mx isa _BuiltinNumber && (eltype(x) <: _BuiltinNumber || all(v -> v isa _BuiltinNumber, x))
 
 corm(x::AbstractVecOrMat, xmean, y::AbstractVecOrMat, ymean, vardim::Int=1) =
     corzm(x .- xmean, y .- ymean, vardim)
@@ -798,6 +952,49 @@ Compute the middle of two numbers `x` and `y`, which is
 equivalent in both value and type to computing their mean (`(x + y) / 2`).
 """
 middle(x::Number, y::Number) = x/2 + y/2
+# Halving first can round subnormals to zero or erase the low bits
+# before large integers cancel. Split the operands only on overflow.
+function middle(x::Base.IEEEFloat, y::Base.IEEEFloat)
+    s = x + y
+    return isfinite(s) ? s/2 : x/2 + y/2
+end
+function middle(x::Base.BitInteger, y::Base.BitInteger)
+    # A signed and an unsigned operand can promote to unsigned. Subtract
+    # or add in a type wide enough for both signs before conversion.
+    if x isa Base.BitInteger64 && y isa Base.BitInteger64
+        return (Int128(x) + Int128(y))/2
+    end
+    return _middle128(x, y)
+end
+# The sum of the operands can need 129 bits and a sign. Add or subtract the
+# magnitudes, so that the exact sum is rounded once and nothing is allocated.
+function _middle128(x::Base.BitInteger, y::Base.BitInteger)
+    a, b = UInt128(Base.uabs(x)), UInt128(Base.uabs(y))
+    if (x < 0) == (y < 0)
+        s, carry = Base.add_with_overflow(a, b)
+        # On a carry, halve the sum here; its lowest bit stays set if any
+        # bit was dropped, which is all that rounding needs to know.
+        m = carry ? Float64((s >> 1) | (s & 1) | (one(s) << 127)) : Float64(s)/2
+        return x < 0 ? -m : m
+    end
+    a == b && return 0.0
+    m = Float64(a > b ? a - b : b - a)/2
+    return (a > b ? x < 0 : y < 0) ? -m : m
+end
+function middle(x::T, y::T) where {T<:Base.BitInteger}
+    T <: Base.BitInteger32 && return (Int64(x) + Int64(y))/2
+    s, overflow = Base.add_with_overflow(x, y)
+    return overflow ? _middle_overflow(s) : s/2
+end
+
+function _middle_overflow(s::T) where {T<:Base.BitInteger}
+    # The exact sum differs from s by ±2^n for an n-bit integer.
+    # After halving, that changes just the top bit, even for signed s.
+    half = (s >> 1) ⊻ (one(T) << (8sizeof(T) - 1))
+    # Here n ≥ 64, so Float64 discards the low bit. Keep it set if
+    # either of the sum's two low bits is set to break rounding ties.
+    return Float64(half | (s & one(T)))
+end
 
 """
     middle(a::AbstractArray)
@@ -841,7 +1038,7 @@ function median!(v::AbstractVector)
     isnothing(nanix) || return v[nanix]
     inds = axes(v, 1)
     n = length(inds)
-    mid = div(first(inds)+last(inds),2)
+    mid = first(inds) + div(n - 1, 2)
     if isodd(n)
         return middle(partialsort!(v,mid))
     else
@@ -899,7 +1096,10 @@ julia> median([1 2; 3 4], dims=1)
 """
 median(v::AbstractArray; dims=:) = _median(v, dims)
 
-_median(v::AbstractArray, dims) = mapslices(median!, v, dims = dims)
+_median(v::AbstractArray, dims) = mapslices(_median_slice!, v, dims = dims)
+# `mapslices` copies each slice. That of a range or of a view of one can't be written.
+_median_slice!(v::Array) = median!(v)
+_median_slice!(v::AbstractArray) = median!(Base.copymutable(v))
 
 _median(v::AbstractArray{T}, ::Colon) where {T} = median!(copyto!(Array{T,1}(undef, length(v)), v))
 
@@ -1022,6 +1222,11 @@ quantile!(q::AbstractArray, a::AbstractArray, p::Union{AbstractArray,Tuple{Varar
 quantile!(v::AbstractVector, p::Real; sorted::Bool=false, alpha::Real=1.0, beta::Real=alpha) =
     _quantile(_quantilesort!(v, sorted, p, p), p, alpha=alpha, beta=beta)
 
+# Both the partial sort and the lookup need to distinguish adjacent ranks.
+# Float16 and Float32 lose that ability above 2^11 and 2^24 respectively.
+_quantileprob(p::Real) = p
+_quantileprob(p::Union{Float16, Float32}) = Float64(p)
+
 # Function to perform partial sort of v for quantiles in given range
 function _quantilesort!(v::AbstractVector, sorted::Bool, minp::Real, maxp::Real)
     length(v) == 0 && throw(ArgumentError("empty data vector"))
@@ -1029,8 +1234,8 @@ function _quantilesort!(v::AbstractVector, sorted::Bool, minp::Real, maxp::Real)
 
     if !sorted
         lv = length(v)
-        lo = floor(Int,minp*(lv))
-        hi = ceil(Int,1+maxp*(lv))
+        lo = floor(Int, _quantileprob(minp) * lv)
+        hi = ceil(Int, 1 + _quantileprob(maxp) * lv)
 
         # only need to perform partial sort
         sort!(v, 1, lv, Base.Sort.PartialQuickSort(lo:hi), Base.Sort.Forward)
@@ -1054,28 +1259,140 @@ end
     n > 0 || throw(ArgumentError("quantile is undefined for a length-0 data vector"))
 
     m = alpha + p * (one(alpha) - alpha - beta)
-    # Using fma here avoids some rounding errors when aleph is an integer
+    # For integer probabilities the rank clips to the same endpoint
+    # with any offset in [0,1]. A fractional one cannot convert to an integer.
+    if p isa _BuiltinInteger && m isa Union{Base.IEEEFloat,BigFloat,Rational{<:_BuiltinInteger}} && !isinteger(m)
+        m = one(p) - p
+    end
+    if p isa Union{Float16,Float32} && alpha isa _BuiltinReal && beta isa _BuiltinReal
+        prob = Float64(p)
+        return _quantile_narrow(v, p, m, Float64(alpha + prob * (one(alpha) - alpha - beta)))
+    elseif p isa Rational{<:_BuiltinInteger} && m isa Union{Base.IEEEFloat,BigFloat} && 1 <= alpha && 1 <= beta
+        return _quantile_rounded(_quantile_rational(v, p, m), v, p, 1, 1)
+    elseif p isa Rational && !(alpha isa _BuiltinReal && beta isa _BuiltinReal)
+        return _quantile_interp(v, _quantile_rank(n, p, oftype(p, m))...)
+    end
     # The use of oftype supresses the promotion caused by alpha and beta
-    aleph = fma(n, p, oftype(p, m))
+    return _quantile_rounded(_quantile_interp(v, _quantile_rank(n, p, oftype(p, m))...), v, p, alpha, beta)
+end
+
+# With a fraction as `p`, each weight and product is rounded, and so is their sum.
+# Round only once, so that no answer depends on how a fraction becomes a float.
+_quantile_rounded(value, v, p, alpha, beta) = value
+function _quantile_rounded(value::Base.IEEEFloat, v, p::Rational{<:_BuiltinInteger}, alpha::_BuiltinReal, beta::_BuiltinReal)
+    (alpha isa AbstractIrrational || beta isa AbstractIrrational) && return value
+    q, l, r = Rational{BigInt}(p), Rational{BigInt}(alpha), Rational{BigInt}(beta)
+    j, γ = _quantile_rank(length(v), q, l + q * (1 - l - r))
+    a, b = _quantile_neighbors(v, j)
+    a isa _BuiltinReal && b isa _BuiltinReal && isfinite(a) && isfinite(b) || return value
+    # An irrational number is no fraction
+    (a isa AbstractIrrational || b isa AbstractIrrational) && return value
+    x = Rational{BigInt}(a)
+    rounded = oftype(value, x + γ * (Rational{BigInt}(b) - x))
+    return value == rounded ? value : rounded
+end
+
+@inline function _quantile_rank(n, p, m)
+    # Using fma here avoids some rounding errors when aleph is an integer
+    aleph = fma(n, p, m)
     j = clamp(trunc(Int, aleph), 1, n - 1)
     γ = clamp(aleph - j, 0, 1)
+    return j, γ
+end
 
-    if n == 1
-        a = v[1]
-        b = v[1]
-    else
-        a = v[j]
-        b = v[j + 1]
-    end
+# The same with `m = 1 - p`, where `n*p + m = 1 + (n-1)*p`. The numerator of that can
+# overflow, but the weight has no larger denominator than `p`.
+function _quantile_rank(n, p::Rational{T}) where {T<:_BuiltinInteger}
+    k, r = divrem(widemul(n - 1, numerator(p)), denominator(p))
+    j = clamp(Int(k) + 1, 1, n - 1)
+    R = Rational{promote_type(Int, T)}
+    return j, k < j ? R(T(r)//denominator(p)) : one(R)
+end
 
+_quantile_neighbors(v, j) = length(v) == 1 ? (v[1], v[1]) : (v[j], v[j + 1])
+
+@inline function _quantile_interp(v, j, γ, weight=identity)
+    a, b = _quantile_neighbors(v, j)
     # When a ≉ b, b-a may overflow
     # When a ≈ b, (1-γ)*a + γ*b may not be increasing with γ due to rounding
-    if isfinite(a) && isfinite(b) &&
-        (!(a isa Number) || !(b isa Number) || a ≈ b)
-        return a + γ*(b-a)
-    else
-        return (1-γ)*a + γ*b
+    if isfinite(a) && isfinite(b)
+        if !(a isa Number) || !(b isa Number) || a ≈ b
+            return a + weight(γ)*(b-a)
+        end
+        return weight(1-γ)*a + weight(γ)*b
     end
+    value = weight(1-γ)*a + weight(γ)*b
+    # At an interpolation point, avoid multiplying an infinity by zero.
+    return iszero(γ) ? oftype(value, weight(one(γ))*a) : isone(γ) ? oftype(value, weight(γ)*b) : value
+end
+
+# Float16 and Float32 can't tell adjacent ranks apart above 2^11 and 2^24, and round
+# the weights. Compute in Float64 as well, and correct the answer only if it is off.
+function _quantile_narrow(v, p, m, m64)
+    n = length(v)
+    j64, γ64 = _quantile_rank(n, Float64(p), m64)
+    j, γ = isfinite(fma(n, p, oftype(p, m))) ? _quantile_rank(n, p, oftype(p, m)) : (j64, oftype(p, γ64))
+    a, b = _quantile_neighbors(v, j64)
+    if a isa _BuiltinReal && b isa _BuiltinReal
+        value, other = _quantile_interp(v, j, γ), _quantile_interp(v, j64, γ64)
+        _quantile_agrees(value, other, v, j64, γ64) && return value
+        return convert(promote_type(typeof(p), typeof(a), typeof(b)), other)
+    end
+    # Custom observations may only support weights of the original type.
+    # Form both weights before narrowing so that 1-γ keeps its precision.
+    j == j64 && γ == oftype(p, γ64) && return _quantile_interp(v, j, γ)
+    return _quantile_interp(v, j64, γ64, typeof(p))
+end
+
+# With the floating-point defaults, `m` is rounded. Then the rank can overflow or fall
+# just short of an integer, and an answer that is a fraction isn't exact.
+function _quantile_rational(v, p, m)
+    n = length(v)
+    j, γ = _quantile_rank(n, p)
+    a, b = _quantile_neighbors(v, j)
+    if a isa _BuiltinReal && b isa _BuiltinReal
+        other = _unless_inexact(() -> _quantile_interp(v, j, γ))
+        # The rounded weights can fit where the exact ones don't
+        isnothing(other) && return _quantile_interp(v, _quantile_rank(n, p, oftype(p, m))...)
+        # At an interpolation point it is an observation, so exact
+        (iszero(γ) || isone(γ)) && isfinite(other) && return other
+        nonmissingtype(eltype(v)) <: Union{_BuiltinInteger,Rational} && return other
+        value = _unless_inexact(() -> _quantile_interp(v, _quantile_rank(n, p, oftype(p, m))...))
+        return !isnothing(value) && _quantile_agrees(value, other, v, j, γ) ? value : other
+    elseif a isa Number && b isa Number
+        rank = _unless_inexact(() -> _quantile_rank(n, p, oftype(p, m)))
+        isnothing(rank) || return _quantile_interp(v, rank...)
+    end
+    return _quantile_interp(v, j, γ)
+end
+
+function _unless_inexact(f)
+    try
+        return f()
+    catch e
+        e isa Union{InexactError,OverflowError} || rethrow()
+        return nothing
+    end
+end
+
+# Whether `value` can be the rounded answer for `j` and `γ`, which is `other` before rounding
+function _quantile_agrees(value, other, v, j, γ)
+    isfinite(value) || return false
+    isnan(other) && return true
+    # The difference of two fractions can overflow.
+    value isa AbstractFloat || other isa AbstractFloat || return value == other
+    error = value isa AbstractFloat ? eps(value)/2 : zero(other)
+    if other isa AbstractFloat
+        # What the weights, the products and the sum of `other` can lose
+        T = typeof(other)
+        a, b = map(T, _quantile_neighbors(v, j)) # an integer or a fraction could overflow below
+        error += 2eps(T) * (abs((1-γ)*a) + abs(γ*b))
+        if γ isa AbstractFloat
+            error += eps(one(γ)) * length(v) * (abs(a/2) + abs(b/2))
+        end
+        error = max(error, 2nextfloat(zero(T)))
+    end
+    return abs(value - other) <= error < Inf
 end
 
 """

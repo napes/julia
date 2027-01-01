@@ -20,11 +20,18 @@ function cov(X::SparseMatrixCSC; dims::Int=1, corrected::Bool=true)
     # 1/(n - 1) ∑ (x_i - x̄)*(x_i - x̄)' = 1/(n - 1) (∑ x_i*x_i' - n*x̄*x̄')
     # which can be evaluated via a sparse matrix-matrix product
 
-    # Compute ∑ x_i*x_i' = X'X using sparse matrix-matrix product
-    out = Matrix(unscaled_covzm(X, vardim))
-
     # Compute x̄
     x̄ᵀ = mean(X, dims=vardim)
+
+    # Compute ∑ x_i*x_i' = X'X using sparse matrix-matrix product. A matrix of integers
+    # can't hold the covariances, and a small integer type not even the products
+    T = eltype(X)
+    out = if T <: Union{Integer, Complex{<:Integer}}
+        XX = unscaled_covzm(SparseMatrixCSC{promote_type(T, Int128)}(X), vardim)
+        convert(Matrix{eltype(x̄ᵀ)}, Matrix(XX))
+    else
+        Matrix(unscaled_covzm(X, vardim))
+    end
 
     # Subtract n*x̄*x̄' from X'X
     @inbounds for j in 1:p, i in 1:p
@@ -32,6 +39,9 @@ function cov(X::SparseMatrixCSC; dims::Int=1, corrected::Bool=true)
     end
 
     # scale with the sample size n or the corrected sample size n - 1
+    if eltype(out) <: Union{Rational, BigFloat, Complex{<:Union{Rational, BigFloat}}}
+        return rmul!(out, 1//(n - corrected))    # inv(n - corrected) is a Float64
+    end
     return rmul!(out, inv(n - corrected))
 end
 
