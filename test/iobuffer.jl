@@ -661,6 +661,24 @@ function wait_for_bufferstream_reader(s::Base.BufferStream, reader::Task)
     end
 end
 
+@testset "peek across a BufferStream refill" begin
+    s = Base.BufferStream()
+    s.buffer = Base.PipeBuffer(34)
+    write(s, "z"^32, 'x', 0xce)
+    skip(s, 32)
+    mark(s)
+    @test read(s, UInt8) == UInt8('x')
+    reader = @async peek(s, Char)
+    wait_for_bufferstream_reader(s, reader)
+    # Appending the continuation byte compacts the full buffer.
+    @test write(s, 0xb1) == 1
+    closewrite(s)
+    @test fetch(reader) == 'α'
+    @test read(s, Char) == 'α'
+    @test reset(s) == 32
+    @test read(s, String) == "xα"
+end
+
 @testset "BufferStream writes" begin
     s = Base.BufferStream()
     @test write(s, 0x41) == 1

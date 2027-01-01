@@ -51,6 +51,10 @@ mutable struct Channel{T} <: AbstractChannel{T}
     end
 end
 
+# Another `AbstractChannel` may have an `in` of its own.
+_maybe_once(::Channel) = true
+_stream_order(c::Channel) = !isopen(c)
+
 function Channel{T}(sz::Float64) where T
     sz = (sz == Inf ? typemax(Int) : convert(Int, sz))
     return Channel{T}(sz)

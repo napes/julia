@@ -3,6 +3,24 @@
 ## SubString and Cstring tests ##
 
 @testset "SubString" begin
+    let v = StringView(UInt8[0x61, 0x62]), s = SubString{StringView}(v, 2, 2)
+        @test s[1:1] === SubString(v, 2, 2)
+        @test typeof(s[1:1]) === typeof(s[1:0])
+        @test Base.raw_substring(s, 1, 1) === s
+    end
+    for str in ("abcdef", StringView(Vector{UInt8}("abcdef")), Base.AnnotatedString("abcdef"))
+        s = SubString(str, 3, 5)
+        empty = SubString(str, 1, 0)
+        for i in (1, 2, 4)
+            e = s[i:i-1]
+            @test e === SubString(s, i, i-1) === empty
+            @test parentindices(e) == (1:0,)
+            if str isa Union{String, StringView}
+                @test pointer(e) == pointer(empty)
+            end
+        end
+        @test Base.raw_substring(s, 2, 0).offset == 3
+    end
     u8str = "∀ ε > 0, ∃ δ > 0: |x-y| < δ ⇒ |f(x)-f(y)| < ε"
     u8str2 = u8str^2
     len_u8str = length(u8str)
@@ -299,6 +317,14 @@
                     @test c == sb[reverseind(sb, ri)] == r[ri]
                 end
             end
+        end
+    end
+
+    @testset "malformed bytes can join on reversal" begin
+        for s in ("\xa5\xc3", SubString("a\xa5\xc3", 2), StringView(UInt8[0xa5, 0xc3]))
+            @test reverse(s) == "å"
+            @test s[reverseind(s, 1)] != reverse(s)[1]
+            @test collect(Iterators.reverse(s)) == reverse(collect(s))
         end
     end
 

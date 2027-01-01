@@ -230,6 +230,9 @@ true
 function eof end
 typeof(eof).name.max_methods = UInt8(1)
 
+# Whether it is already known that the stream has ended. Only types of Base are asked.
+_surely_eof(io::IO) = false
+
 function copy end
 function wait_readnb end
 function wait_close end
@@ -366,13 +369,16 @@ function unsafe_read(s::IO, p::Ptr{UInt8}, n::UInt)
     nothing
 end
 
-function peek(s::IO, ::Type{T}) where T
+# Read a value or a byte count without consuming input.
+function _peek(s::IO, arg::A) where A
     mark(s)
-    try read(s, T)::T
+    try
+        read(s, arg)
     finally
         reset(s)
     end
 end
+peek(s::IO, ::Type{T}) where T = _peek(s, T)::T
 peek(s::IO, ::Type{Union{}}, slurp...) = throw(MethodError(peek, (s, Union{}, slurp...)))
 
 peek(s) = peek(s, UInt8)::UInt8
@@ -497,6 +503,28 @@ copyuntil(out::IO, io::AbstractPipe, arg::AbstractVector; kw...) = copyuntil(out
 readuntil_vector!(io::AbstractPipe, target::AbstractVector, keep::Bool, out) = readuntil_vector!(pipe_reader(io)::IO, target, keep, out)
 readbytes!(io::AbstractPipe, target::AbstractVector{UInt8}, n=length(target)) = readbytes!(pipe_reader(io)::IO, target, n)
 peek(io::AbstractPipe, ::Type{T}) where {T} = peek(pipe_reader(io)::IO, T)::T
+# A pipe may keep more than the position of its reader, and may transform reads. Use its
+# own mark, read and reset, and keep a mark that the caller had set. The older mark holds
+# the data while a buffer is filled again.
+function _peek(io::AbstractPipe, arg)
+    s = pipe_reader(io)::IO
+    while s isa AbstractPipe
+        s = pipe_reader(s)::IO
+    end
+    s isa LibuvStream && (s = s.buffer)
+    s isa Union{GenericIOBuffer,IOStream} && ismarked(s) || return @invoke _peek(io::IO, arg)
+    oldmark = s.mark
+    mark(io)
+    newmark = s.mark
+    s.mark = oldmark
+    try
+        read(io, arg)
+    finally
+        s.mark = newmark
+        reset(io)
+        s.mark = oldmark
+    end
+end
 wait_readnb(io::AbstractPipe, nb::Int) = wait_readnb(pipe_reader(io)::IO, nb)
 eof(io::AbstractPipe) = eof(pipe_reader(io)::IO)::Bool
 
@@ -1232,6 +1260,8 @@ struct EachLine{IOT <: IO}
     EachLine(stream::IO=stdin; ondone::Function=()->nothing, keep::Bool=false) =
         new{typeof(stream)}(stream, ondone, keep)
 end
+_maybe_once(::EachLine) = true
+_stream_order(b::EachLine) = b.stream isa GenericIOBuffer
 
 """
     eachline(io::IO=stdin; keep::Bool=false)
@@ -1397,10 +1427,14 @@ isdone(r::Iterators.Reverse{<:EachLine}) = isdone(r.itr)
 
 # use reverse iteration to get end of EachLines (if possible)
 last(itr::EachLine) = first(Iterators.reverse(itr))
+# `last` of the lines reads them all, so an empty last line leaves none to go back to
+last(f::Iterators.Flatten{<:EachLine}) = first(Iterators.reverse(f))
 
 struct ReadEachIterator{T, IOT <: IO}
     stream::IOT
 end
+Iterators._surely_done(xs::Union{EachLine,ReadEachIterator}) = _surely_eof(xs.stream)
+_maybe_once(::ReadEachIterator) = true
 
 """
     readeach(io::IO, T)

@@ -606,3 +606,81 @@ end
     @test_throws BoundsError findprev(UInt8[], b"abc", 5)
     @test_throws BoundsError findprev(UInt8[], b"abc", -1)
 end
+
+@testset "a malformed pattern doesn't match a part of a character" begin
+    @test replace("aα", "a\xce" => "") == "aα"
+    @test findnext("a\xce", "aα", 1) === findprev("a\xce", "aα", 2) === nothing
+    @test !occursin("a\xce", "aα")
+    @test split("aα", "a\xce") == ["aα"]
+    @test findfirst("a\xce", "aαa\xce") == findlast("a\xce", "a\xceaα")  .+ 3 == 4:5
+    @test findfirst("\xb1b", "αb\xb1b") == 4:5
+    # as for the characters in a vector
+    chars = ("a", "\xce", "\xb1", "α", "\xe2\x82", "€")
+    texts = [a * b * c * d for a in chars for b in chars for c in chars for d in chars]
+    @testset "$(repr(t))" for t in (a * b for a in chars for b in chars if length(a * b) > 1)
+        @test all(texts) do s
+            cs, ct = collect(s), collect(t)
+            i = findfirst(i -> cs[i:i+length(ct)-1] == ct, 1:length(cs)-length(ct)+1)
+            j = findlast(i -> cs[i:i+length(ct)-1] == ct, 1:length(cs)-length(ct)+1)
+            r, q = findfirst(t, s), findlast(t, s)
+            (r === nothing ? i === nothing : first(r) == nextind(s, 0, something(i, 0))) &&
+                (q === nothing ? j === nothing : first(q) == nextind(s, 0, something(j, 0)))
+        end
+    end
+end
+
+# A string type of a package may have indices of another type. In a process of its own, as
+# its methods would change the types that other tests infer for an `AbstractString`.
+let code = raw"""
+    using Test
+    struct UIntIndexString <: AbstractString
+        s::String
+    end
+    Base.ncodeunits(t::UIntIndexString) = ncodeunits(t.s)
+    Base.codeunit(::UIntIndexString) = UInt8
+    Base.codeunit(t::UIntIndexString, i::Integer) = codeunit(t.s, i)
+    Base.isvalid(t::UIntIndexString, i::Int) = isvalid(t.s, i)
+    Base.iterate(t::UIntIndexString, i::Int=1) = iterate(t.s, i)
+    Base.thisind(t::UIntIndexString, i::Int) = UInt(thisind(t.s, i))
+    Base.nextind(t::UIntIndexString, i::Int) = UInt(nextind(t.s, i))
+    Base.prevind(t::UIntIndexString, i::Int) = UInt(prevind(t.s, i))
+    @testset "search with indices of another type" begin
+        t = UIntIndexString("aβc")
+        @test lastindex(t) === UInt(4)
+        @test findfirst(UIntIndexString("β"), "aβc") == 2:2
+        @test findlast(UIntIndexString("β"), "aβc") == 2:2
+        @test findfirst(isequal('c'), t) == 4
+        @test findlast(isequal('a'), t) == 1
+        @test occursin('c', t)
+        @test occursin("βc", t)
+        @test !occursin('d', t)
+        for s in (t, UIntIndexString("abc"))
+            @test split(s, ',') == [s]
+            @test collect(eachsplit(s, ',')) isa Vector{SubString{UIntIndexString}}
+        end
+    end
+    """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stdout, stderr))
+end
+
+# A StringView can inherit non-Int positions from its bytes (#1014).
+struct Int32Bytes <: AbstractVector{UInt8}
+    data::Vector{UInt8}
+end
+Base.size(b::Int32Bytes) = size(b.data)
+Base.getindex(b::Int32Bytes, i::Int) = b.data[i]
+Base.axes(b::Int32Bytes) = (Base.OneTo(Int32(length(b.data))),)
+Base.keys(b::Int32Bytes) = first(axes(b))
+let s = StringView(Int32Bytes([0x61]))
+    @test findnext(==('a'), s, 1) === Int32(1)
+    @test findprev(==('a'), s, 1) === Int32(1)
+end
+
+@testset "search in bytes with other indices" begin
+    bytes = Vector{UInt8}("abcabc")
+    for T in (UInt, Int8, Int)
+        s = SubString(StringView(view(bytes, T(1):T(6))))
+        @test findfirst("bc", s) == 2:3 && findlast("bc", s) == 5:6 && occursin("bc", s)
+        @test split(s, "bc") == ["a", "a", ""] && replace(s, "bc" => "-") == "a-a-"
+    end
+end

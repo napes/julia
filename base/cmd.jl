@@ -616,6 +616,15 @@ function arg_gen(head, tail...)
     return vals
 end
 
+# A single vector interpolates one argument per element. Append directly
+# instead of building and copying a second vector of the same size.
+# Stay in the caller's world, but don't let new `iterate` methods invalidate
+# everything that runs a command. # provisional, crutcher/verne#3439
+append_cmd_arg!(args, arg) =
+    append!(args, invoke_in_world(tls_world_age(), arg_gen, arg...)::Vector{String})
+append_cmd_arg!(args, arg::Tuple{Vector{T}}) where {T} =
+    append!(args, (cmd_interpolate(x) for x in arg[1]))
+
 function cmd_gen(parsed)
     args = String[]
     if length(parsed) >= 1 && isa(parsed[1], Tuple{Cmd})
@@ -623,12 +632,12 @@ function cmd_gen(parsed)
         (ignorestatus, flags, env, dir, cpus, uid, gid) = (cmd.ignorestatus, cmd.flags, cmd.env, cmd.dir, cmd.cpus, cmd.uid, cmd.gid)
         append!(args, cmd.exec)
         for arg in tail(parsed)
-            append!(args, Base.invokelatest(arg_gen, arg...)::Vector{String})
+            append_cmd_arg!(args, arg)
         end
         return Cmd(Cmd(args), ignorestatus, flags, env, dir, cpus, uid, gid)
     else
         for arg in parsed
-            append!(args, arg_gen(arg...)::Vector{String})
+            append_cmd_arg!(args, arg)
         end
         return Cmd(args)
     end
@@ -657,7 +666,7 @@ Process(`echo 1`, ProcessExited(0))
 ```
 """
 macro cmd(str::String)
-    cmd_ex = shell_parse(str, special=shell_special, filename=String(__source__.file))[1]
+    cmd_ex = shell_parse(str, special=shell_special, filename=String(something(__source__.file, :none)))[1]
     if Meta.isexpr(cmd_ex, :tuple)
         return :(cmd_gen($(esc(cmd_ex))))
     else

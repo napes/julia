@@ -203,6 +203,8 @@ for f in [getindex, setindex!]
     @test String(take!(buf)) == ""
 end
 
+@test_logs sprint(showerror, MethodError(setindex!, ()))
+
 PR16155line = @__LINE__() + 1
 mutable struct PR16155
     a::Int64
@@ -451,6 +453,15 @@ let undefvar
 end
 
 
+@testset "Invalid invoke signatures" begin
+    for sig in (Tuple{1}, Tuple{1,T} where T, Tuple{T,:bad} where T,
+                Union{}, Union{Tuple{}, Tuple{Int}})
+        ex = MethodError(identity, sig)
+        @test_logs @test sprint(showerror, ex) == "MethodError: invalid argument tuple type $sig for invoke identity"
+        @test isempty(sprint(Base.show_method_candidates, ex))
+    end
+end
+
 # issue 11845
 let buf = IOBuffer()
     showerror(buf, MethodError(convert, (3, 1.0)))
@@ -695,6 +706,23 @@ let
     @test !isempty(completions)
     for method_string in completions
         @test !startswith(REPL.REPLCompletions.completion_text(method_string), "(::Type{T})(arg) where T in Base at sysimg.jl")
+    end
+end
+
+# A type-valued argument is shown as `Type{T}`, not as the kind it is dispatched on
+@testset "show for MethodError with type-valued arguments" begin
+    typearg_f() = nothing
+    for (args, str) in (((Int, 1), "(::Type{$Int}, ::$Int)"),
+                        ((Vector,), "(::Type{Vector})"),
+                        ((Union{Int,String},), "(::Type{Union{$Int, String}})"))
+        err = try; typearg_f(args...); catch e; e; end::MethodError
+        @test occursin("$str\n", sprint(showerror, err))
+    end
+    # `convert` has a message of its own
+    for (T, x, str) in ((Int, Float64, "type Type{Float64} to an object of type $Int\n"),
+                        (Type{Int}, Float64, "type \n  Type{Float64} to an object of type \n  Type{$Int}\n"))
+        err = try; convert(T, x); catch e; e; end::MethodError
+        @test occursin(str, sprint(showerror, err))
     end
 end
 
@@ -1277,6 +1305,7 @@ module TestShadowRedefA
     end
 end
 module TestShadowRedefB
+    struct var"@world(Fake, 1:2)" end
     struct Y; x; end
     g(::Y) = 1
     struct Y end
@@ -1306,6 +1335,20 @@ end
     s = sprint(Base.showerror, ex)
     @test occursin("appears to have been redefined", s)
     @test !occursin("rather than", s)
+
+    # `@world(Y, ages)` is explained when no argument is a `Y` too, and only if it is printed
+    ex = try TestShadowRedefB.g(1) catch e; e end
+    @test occursin(r"Hint: `(@world\(.*Y, \d+:\d+\))` is an older definition of `.*Y`", sprint(Base.showerror, ex))
+    ex = try TestShadowedTypeHintA.f(1) catch e; e end
+    @test !occursin("older definition", sprint(Base.showerror, ex))
+
+    fake = TestShadowRedefB.var"@world(Fake, 1:2)"()
+    ex = try sin(fake) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("@world(Fake, 1:2)", s)
+    @test !occursin("older definition", s)
+    ex = try TestShadowRedefB.g(fake) catch e; e end
+    @test occursin(r"is an older definition of `[^`]*Y`", sprint(Base.showerror, ex))
 end
 
 # Test that implementation detail of include() is hidden from the user by default
@@ -1773,6 +1816,18 @@ end
 # issue #47559"
 @test_throws("MethodError: no method matching invoke Returns(::Any, ::Val{N}) where N",
              invoke(Returns, Tuple{Any,Val{N}} where N, 1, Val(1)))
+
+# `invoke` with a `Vararg` in the signature
+f36932(xs::Int...) = 1
+for (types, sig) in ((Tuple, "...)"),
+                     (Tuple{Vararg{Real}}, "::Vararg{Real})"),
+                     (Tuple{Int, Vararg{String}}, "::$Int, ::Vararg{String})"),
+                     (Tuple{Int, Vararg{T}} where T, "::$Int, ::Vararg{T}) where T"))
+    @test_throws "MethodError: no method matching invoke f36932($sig\n" invoke(f36932, types, 1)
+    # without an error from the code that shows the candidates
+    @test_logs (@test_throws "\nClosest candidates are:\n  f36932(" invoke(f36932, types, 1))
+end
+@test_logs (@test_throws "MethodError: no method matching invoke +(::Vararg{String})\n" invoke(+, Tuple{Vararg{String}}))
 
 f33793(x::Float32, y::Float32) = 1
 @test_throws "\nClosest candidates are:\n  f33793(!Matched::Float32, !Matched::Float32)\n" f33793(Float64(0.0), Float64(0.0))

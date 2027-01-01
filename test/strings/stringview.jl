@@ -1,3 +1,24 @@
+struct NoZeroArgBytes <: AbstractVector{UInt8}
+    data::Vector{UInt8}
+end
+Base.size(v::NoZeroArgBytes) = size(v.data)
+Base.getindex(v::NoZeroArgBytes, i::Int) = v.data[i]
+Base.typemin(::Type{StringView{NoZeroArgBytes}}) = StringView(NoZeroArgBytes(UInt8[]))
+
+Base.@kwdef struct RequiredKeywordBytes <: AbstractVector{UInt8}
+    x::UInt8
+end
+Base.size(::RequiredKeywordBytes) = (1,)
+Base.getindex(b::RequiredKeywordBytes, i::Int) = (checkbounds(b, i); b.x)
+
+struct CustomByteRange <: AbstractUnitRange{UInt8} end
+Base.first(::CustomByteRange) = 0x61
+Base.last(::CustomByteRange) = 0x63
+Base.view(v::CustomByteRange, r::AbstractUnitRange{<:Integer}) = SubArray(v, (r,))
+struct FullByteRange <: AbstractUnitRange{UInt8} end
+Base.first(::FullByteRange) = 0x00
+Base.last(::FullByteRange) = 0xff
+
 @testset "StringViews" begin
 
     @testset "Construction" begin
@@ -109,6 +130,20 @@
         @test ncodeunits(s) == sizeof(s) == length(b)
         @test codeunit(s) == UInt8
         @test codeunit(s, 3) == b[3]
+    end
+
+    @testset "Views with non-Int lengths" begin
+        for T in (UInt, Int128), text in ("", "abc", "å\r\n")
+            bytes = Vector{UInt8}("!" * text * "!")
+            v = view(bytes, T(2):T(length(bytes) - 1))
+            s = StringView(v)
+            @test codeunits(s) === v
+            for f in (ncodeunits, sizeof, isempty, length, lastindex, isvalid, hash)
+                @test f(s) === f(text)
+            end
+            @test chomp(s) == chomp(text)
+            @test map(identity, s) == text
+        end
     end
 
     @testset "Pointers" begin
@@ -611,7 +646,78 @@
         @test String(take!(io)) == "abc"
     end
 
+    @testset "a substring of a stepped StringView writes one byte per code unit" begin
+        s = SubString(StringView(0x61:0x02:0x67))
+        @test eltype(codeunits(s)) === UInt8
+        @test s * "" == "aceg"
+    end
+
     @testset "typemin and one" begin
+        T = StringView{NoZeroArgBytes}
+        @test one(T) isa T
+        @test one(typemin(T)) isa T
+        @test isempty(one(T))
+        for s in (StringView(RequiredKeywordBytes(0x61)), StringView(0x01:0x00), StringView(0x61:0x63),
+                  StringView(view(UInt8[1, 2], 1:2)), SubString(StringView(UInt8[1])))
+            @test one(s) * s == s * one(typeof(s)) == s
+            @test prod(typeof(s)[]) == ""
+        end
+        for bytes in (Memory{UInt8}(), UInt8[], codeunits(""))
+            s = StringView(bytes)
+            @test one(s) isa typeof(s)
+            @test one(typeof(s)) isa typeof(s)
+            @test Base.return_types(one, (Type{typeof(s)},)) == Any[typeof(s)]
+        end
+        stepped = StringView(0x61:0x02:0x67)
+        for t in (SubString(stepped), stepped[1:4], stepped[1:0])
+            @test eltype(codeunits(t)) === UInt8
+            @test one(t) * t == t * one(t) == String(collect(codeunits(t)))
+        end
+        @test SubString(stepped) * "" == stepped[1:4] == "aceg"
+        let s = StringView(FullByteRange())
+            @test isempty(s[1:0])
+            @test isempty(codeunits(SubString(s, 1, 0)))
+            @test isempty(codeunits(Base.raw_substring(s, 257, 0)))
+            @test codeunits(Base.raw_substring(s, 3, 0)) === 0x02:0x01
+        end
+        let v = CustomByteRange(), s = StringView(v)
+            for r in (1:0, 1:2, 2:3)
+                @test codeunits(s[r]) === v[r]
+                @test codeunits(SubString(s, r)) === view(v, r)
+            end
+        end
+        for v in (StepRangeLen(0x41, 0x01, 5), LinRange{UInt8}(0x41, 0x45, 5))
+            s = StringView(v)
+            @test (@inferred getindex(s, 1:0)) === StringView(v[1:0])
+            @test (@inferred codeunits(SubString(s, 1, 0))) === view(v, 1:0)
+            @test s[1:3] === StringView(v[1:3])
+            @test codeunits(SubString(s, 1, 3)) === v[1:3]
+        end
+        for v in (0x61:0x65, 0xff:0xff, 0x61:0x60, Base.OneTo(0x05))
+            s = StringView(v)
+            for i in (1, length(v)+1)
+                @test codeunits(s[i:i-1]) === v[1:0]
+                @test codeunits(SubString(s, i, i-1)) === v[1:0]
+            end
+        end
+        s = StringView(0x00:0xff)
+        @test codeunits(Base.raw_substring(s, 1, 0)) === 0x01:0x00
+        @test codeunits(Base.raw_substring(s, 3, 0)) === 0x02:0x01
+        @test codeunits(Base.raw_substring(s, 257, 0)) === 0x01:0x00
+        slice_empty(x) = x[1:0]
+        @test Core.Compiler.is_nothrow(Base.infer_effects(slice_empty, (typeof(s),)))
+        for v in (0x00:0x03, 0x61:0x02:0x67, Base.StepRangeLen{UInt8}(97, 2, 4))
+            s = StringView(v)
+            for t in (SubString(s), SubString(s, 1, 0), s[1:0], s[1:4])
+                io = IOBuffer()
+                @test eltype(codeunits(t)) === UInt8
+                @test write(io, t) == ncodeunits(t)
+                @test take!(io) == collect(v)[1:ncodeunits(t)]
+            end
+        end
+        r = StringView(0x61:0x63)
+        @test oneunit(r) === typemin(typeof(r)) === StringView(0x01:0x00)
+
         s = StringView(UInt8[0x61, 0x62])
         @test typemin(s) isa StringView{Vector{UInt8}}
         @test typemin(s) == ""

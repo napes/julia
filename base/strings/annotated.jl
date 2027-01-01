@@ -132,6 +132,7 @@ convert(::Type{AnnotatedString{S}}, s::S) where {S <: AbstractString} =
 convert(::Type{AnnotatedString}, s::S) where {S <: AbstractString} =
     convert(AnnotatedString{S}, s)
 AnnotatedString(s::S) where {S <: AbstractString} = convert(AnnotatedString{S}, s)
+one(::Union{AnnotatedString{S},Type{AnnotatedString{S}}}) where S = AnnotatedString(one(S))
 
 convert(::Type{AnnotatedChar}, c::AnnotatedChar) = c
 convert(::Type{AnnotatedChar{C}}, c::C) where { C <: AbstractChar } =
@@ -184,10 +185,28 @@ String
 unannotate(s::AnnotatedString) = s.string
 
 function unannotate(s::SubString{<:AnnotatedString})
-    start_index = first(parentindices(s)[1])
+    start_index = s.offset + 1
     @inbounds raw_substring(parent(s).string, start_index, ncodeunits(s))
 end
 
+
+# A byte match can cut a character at either end. Decode the slice before
+# attaching the annotations at its local character starts.
+const AnnotatedUTF8SubString = SubString{<:AnnotatedString{<:UTF8String}}
+@propagate_inbounds _substring(s::AnnotatedUTF8SubString, i::Int, j::Int) = _substring_view(s, i, j)
+length(s::AnnotatedUTF8SubString) = length(unannotate(s))
+isvalid(s::AnnotatedUTF8SubString, i::Integer) = checkbounds(Bool, s, i) && _thisind_str(s, Int(i)) == i
+function iterate(s::AnnotatedUTF8SubString, i::Integer=1)
+    i == ncodeunits(s)+1 && return nothing
+    @boundscheck checkbounds(s, i)
+    c, j = _iterate_utf8(s, Int(i))
+    return AnnotatedChar(c, Annotation[(; label, value) for (; label, value) in annotations(s, i)]), j
+end
+function getindex(s::AnnotatedUTF8SubString, i::Integer)
+    @boundscheck checkbounds(s, i)
+    @inbounds isvalid(s, i) || string_index_err(s, i)
+    return first(iterate(s, i))
+end
 
 function getindex(s::AnnotatedString, i::Integer)
     @boundscheck checkbounds(s, i)
@@ -355,19 +374,43 @@ repeat(str::SubString{<:AnnotatedString}, r::Integer) =
 
 function repeat(c::AnnotatedChar, r::Integer)
     str = repeat(c.char, r)
-    fullregion = firstindex(str):lastindex(str)
+    fullregion = 1:ncodeunits(str)
     AnnotatedString(str, [(region=fullregion, annot...) for annot in c.annotations])
 end
 
 function reverse(s::AnnotatedString)
-    lastind = lastindex(s)
-    AnnotatedString(
-        reverse(s.string),
-        [@inline(setindex(annot,
-                  UnitRange(1 + lastind - last(annot.region),
-                            1 + lastind - first(annot.region)),
-                  :region))
-         for annot in s.annotations])
+    n = ncodeunits(s)
+    out, fragments = if s.string isa StringViewAndSub && !isempty(s.annotations)
+        _reverse_utf8(s.string, Val(true))
+    else
+        reverse(s.string), nothing
+    end
+    # Reflect the span of whole characters whose start indices lie in the region.
+    # A region that ends inside its last character, as those of `annotate!` do,
+    # ends at the start of the mirrored one. A region over all of its code units,
+    # as those of styled strings, covers all of them again.
+    # A standalone continuation byte is still its own tag boundary even
+    # when it was absorbed into the preceding character in the output.
+    boundary(i) = fragments !== nothing && i in fragments ? i : thisind(out, i)
+    function reversed_region(r)
+        if s.string isa StringViewAndSub
+            # Read boundaries from the result,
+            # without indexing the backing vector again for every tag.
+            pos = n + 1 - clamp(last(r), 0, n)
+            start = boundary(pos)
+            limit = boundary(n + 2 - clamp(first(r), 1, n+1))
+            return start:(start == pos ? limit - 1 : boundary(limit-1))
+        end
+        lo = nextind(s.string, clamp(first(r), 1, n+1) - 1)
+        final = clamp(last(r), 0, n)
+        hi = nextind(s.string, final)
+        # The first character becomes the last one: end at its last code unit,
+        # or else reflect it as a whole to find its start.
+        stop = lo < hi && final < hi - 1 ? n + 2 - nextind(s.string, lo) : n + 1 - lo
+        return (n + 2 - hi):stop
+    end
+    AnnotatedString(out,
+        [@inline(setindex(a, reversed_region(a.region), :region)) for a in s.annotations])
 end
 
 # TODO optimise?
@@ -377,9 +420,18 @@ reverse(s::SubString{<:AnnotatedString}) = reverse(AnnotatedString(s))
 
 ## End AbstractString interface ##
 
-function _annotate!(annlist::Vector{RegionAnnotation}, region::UnitRange{Int}, label::Symbol, @nospecialize(value::Any))
+# Two regions with the same start are the same if they end in the same character:
+# `1:2` and `1:3` both cover the two characters of "aé".
+function _same_region(s::AbstractString, a::UnitRange{Int}, b::UnitRange{Int})
+    a == b && return true
+    first(a) == first(b) && !isempty(a) && !isempty(b) || return false
+    n = ncodeunits(s)
+    return 1 <= last(a) <= n && 1 <= last(b) <= n && thisind(s, last(a)) == thisind(s, last(b))
+end
+
+function _annotate!(annlist::Vector{RegionAnnotation}, region::UnitRange{Int}, label::Symbol, @nospecialize(value::Any), same=(==))
     if value === nothing
-        deleteat!(annlist, findall(ann -> ann.region == region && ann.label === label, annlist))
+        deleteat!(annlist, findall(ann -> ann.label === label && same(ann.region, region), annlist))
     else
         push!(annlist, RegionAnnotation((; region, label, value)))
     end
@@ -396,16 +448,36 @@ The order in which annotations are applied to `str` is semantically meaningful,
 as described in [`AnnotatedString`](@ref).
 """
 annotate!(s::AnnotatedString, range::UnitRange{Int}, label::Symbol, @nospecialize(val::Any)) =
-    (_annotate!(s.annotations, range, label, val); s)
+    (_annotate!(s.annotations, range, label, val, (a, b) -> _same_region(s.string, a, b)); s)
 
-annotate!(ss::AnnotatedString, label::Symbol, @nospecialize(val::Any)) =
-    annotate!(ss, firstindex(ss):lastindex(ss), label, val)
+function annotate!(s::AnnotatedString, label::Symbol, @nospecialize(val::Any))
+    val === nothing || return annotate!(s, firstindex(s):lastindex(s), label, val)
+    # The tag may also cover all code units of the last character.
+    annotate!(SubString(s), label, nothing)
+    return s
+end
 
 annotate!(s::SubString{<:AnnotatedString}, range::UnitRange{Int}, label::Symbol, @nospecialize(val::Any)) =
     (annotate!(s.string, s.offset .+ (range), label, val); s)
 
-annotate!(s::SubString{<:AnnotatedString}, label::Symbol, @nospecialize(val::Any)) =
-    (annotate!(s.string, s.offset .+ (1:s.ncodeunits), label, val); s)
+function annotate!(s::SubString{<:AnnotatedString}, label::Symbol, @nospecialize(val::Any))
+    val === nothing || return annotate!(s, 1:ncodeunits(s), label, val)
+    # A reversed tag can end at the start of the last character. Only
+    # inspect the text if a shorter tag could have that endpoint.
+    tags = s.string.annotations
+    full = s.offset+1:s.offset+ncodeunits(s)
+    # A UTF-8 character spans at most four bytes, even in malformed text.
+    earliest = s isa AnnotatedUTF8SubString ? max(first(full), last(full)-3) : first(full)
+    shorter(a) = a.label === label && first(a.region) == first(full) &&
+                 earliest <= last(a.region) < last(full)
+    chars = if any(shorter, tags)
+        first(full):s.offset+lastindex(unannotate(s))
+    else
+        full
+    end
+    filter!(a -> a.label !== label || (a.region != full && a.region != chars), tags)
+    return s
+end
 
 """
     annotate!(char::AnnotatedChar, label::Symbol, value::Any)
@@ -521,18 +593,31 @@ struct RegionIterator{S <: AbstractString}
     str::S
     regions::Vector{UnitRange{Int}}
     annotations::Vector{Vector{Annotation}}
+    # The code units of `str` that a region can have. A slice can end inside a character.
+    within::UnitRange{Int}
 end
+RegionIterator(str::AbstractString, regions, annotations) =
+    RegionIterator(str, regions, annotations, 1:typemax(Int))
 
 Base.length(si::RegionIterator) = length(si.regions)
 
 Base.@propagate_inbounds function Base.iterate(si::RegionIterator, i::Integer=1)
     if i <= length(si.regions)
-        @inbounds ((SubString(si.str, si.regions[i]), si.annotations[i]), i+1)
+        @inbounds ((_region(si, si.regions[i]), si.annotations[i]), i+1)
     end
+end
+
+@propagate_inbounds function _region(si::RegionIterator, r::UnitRange{Int})
+    last(si.within) == typemax(Int) && return SubString(si.str, r)
+    start = max(first(r), first(si.within))
+    stop = min(nextind(si.str, last(r)) - 1, last(si.within))
+    return raw_substring(si.str, start, stop - start + 1)
 end
 
 Base.eltype(::RegionIterator{S}) where { S <: AbstractString} =
     Tuple{SubString{S}, Vector{Annotation}}
+# SubString of a substring keeps the original parent.
+Base.eltype(::RegionIterator{S}) where {S <: SubString} = Tuple{S, Vector{Annotation}}
 
 """
     eachregion(s::AnnotatedString{S})
@@ -555,9 +640,13 @@ julia> collect(eachregion(AnnotatedString(
 ```
 """
 function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):lastindex(s))
+    _eachregion(s, subregion, 0)
+end
+
+function _eachregion(s::AnnotatedString, subregion::UnitRange{Int}, offset::Int)
     isempty(s) || isempty(subregion) &&
         return RegionIterator(s.string, UnitRange{Int}[], Vector{Annotation}[])
-    events = annotation_events(s, subregion)
+    events = _annotation_events(s.string, annotations(s), subregion, offset)
     isempty(events) && return RegionIterator(s.string, [subregion], [Annotation[]])
     annotvals = Annotation[
         (; label, value) for (; label, value) in annotations(s)]
@@ -588,11 +677,21 @@ function eachregion(s::AnnotatedString, subregion::UnitRange{Int}=firstindex(s):
     RegionIterator(s.string, regions, annots)
 end
 
-function eachregion(s::SubString{<:AnnotatedString}, pos::UnitRange{Int}=firstindex(s):lastindex(s))
+@inline function eachregion(s::SubString{<:AnnotatedString}, pos::UnitRange{Int}=firstindex(s):lastindex(s))
     if isempty(s)
-        RegionIterator(s.string, Vector{UnitRange{Int}}(), Vector{Vector{Annotation}}())
+        RegionIterator(s.string.string, UnitRange{Int}[], Vector{Annotation}[])
+    elseif s isa AnnotatedUTF8SubString && _is_base_type(typeof(s)) &&
+            (!isvalid(s.string, s.offset+1) || (s.offset+s.ncodeunits < ncodeunits(s.string) &&
+             !isvalid(s.string, s.offset+s.ncodeunits+1)))
+        # The slice cuts a character. Round boundaries inside it, not in the parent. Keep the
+        # parent's tags and translate their positions only when an event is emitted.
+        _eachregion(AnnotatedString(unannotate(s), annotations(s.string)), pos, s.offset)
     else
-        eachregion(s.string, first(pos)+s.offset:last(pos)+s.offset)
+        it = eachregion(s.string, first(pos)+s.offset:last(pos)+s.offset)
+        s isa AnnotatedUTF8SubString && !(it.str isa Union{String, SubString{String}}) || return it
+        # Somebody can change the bytes, or a check of the ends would read bytes of a type that
+        # isn't Julia's. So cut a region where the slice ends.
+        RegionIterator(it.str, it.regions, it.annotations, s.offset+1:s.offset+s.ncodeunits)
     end
 end
 
@@ -609,11 +708,16 @@ indicating whether the annotation is being activated or deactivated, and `index`
 is the index of the annotation in question.
 """
 function annotation_events(s::AbstractString, annots::Vector{RegionAnnotation}, subregion::UnitRange{Int})
+    _annotation_events(s, annots, subregion, 0)
+end
+
+function _annotation_events(s::AbstractString, annots::Vector{RegionAnnotation}, subregion::UnitRange{Int}, offset::Int)
     events = Vector{NamedTuple{(:pos, :active, :index), Tuple{Int, Bool, Int}}}() # Position, Active?, Annotation index
+    span = first(subregion)+offset:last(subregion)+offset
     for (i, (; region)) in enumerate(annots)
-        if !isempty(intersect(subregion, region))
-            start, stop = max(first(subregion), first(region)), min(last(subregion), last(region))
-            start <= stop || continue # Currently can't handle empty regions
+        overlap = intersect(span, region)
+        if !isempty(overlap)
+            start, stop = first(overlap)-offset, last(overlap)-offset
             push!(events, (pos=thisind(s, start), active=true, index=i))
             push!(events, (pos=nextind(s, stop), active=false, index=i))
         end

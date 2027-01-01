@@ -886,6 +886,34 @@ end
     # JET.@test_call show(::IOBuffer, ::Cmd)
 end
 
+# Both forms of command interpolation use the caller's world.
+struct CmdWorldBag end
+function interpolate_in_world(x)
+    @eval Base.iterate(::CmdWorldBag, i=1) = i > 2 ? nothing : (i, i+1)
+    prefix = `example`
+    return (`example $x`.exec, `$prefix $x`.exec)
+end
+let x = CmdWorldBag()
+    plain, prefixed = interpolate_in_world(x)
+    @test plain == prefixed == ["example", string(x)]
+    prefix = `example`
+    @test Base.invokelatest(() -> `$prefix $x`.exec) == ["example", "1", "2"]
+    for xs in (String[], ["a", "b"], [1, 2], Any[1, "a"])
+        @test `$prefix $xs`.exec == `example $xs`.exec == ["example"; string.(xs)]
+    end
+    @test_throws ArgumentError `$prefix $(["a\0b"])`
+end
+# New `iterate` methods must not invalidate code that builds a command (#48557).
+struct CmdNoInvalidation end
+let run_prefixed = (p, x) -> `$p $(x[])`, x = Ref{Any}("b")
+    @test run_prefixed(`a`, x).exec == ["a", "b"]
+    mi = Base.method_instance(run_prefixed, (Cmd, typeof(x)))
+    @test mi.cache.max_world == typemax(UInt)
+    @eval Base.isiterable(::Type{CmdNoInvalidation}) = true
+    @eval Base.iterate(::CmdNoInvalidation) = nothing
+    @test mi.cache.max_world == typemax(UInt)
+end
+
 # test for interpolation of Cmd
 let c = setenv(`x`, "A"=>true)
     @test (`$c a`).env == String["A=true"]

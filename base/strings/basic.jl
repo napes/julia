@@ -222,7 +222,7 @@ Array{UInt8}(s::AbstractString) = unsafe_wrap(Vector{UInt8}, String(s))
 Vector{T}(s::AbstractString) where {T<:AbstractChar} = collect(T, s)
 
 Symbol(s::AbstractString) = Symbol(String(s)::String)
-Symbol(x...) = Symbol(string(x...))
+Symbol(x...) = Symbol(string(x...))::Symbol
 
 convert(::Type{T}, s::T) where {T<:AbstractString} = s
 convert(::Type{T}, s::AbstractString) where {T<:AbstractString} = T(s)::T
@@ -580,6 +580,7 @@ struct EachStringIndex{T<:AbstractString}
     s::T
 end
 keys(s::AbstractString) = EachStringIndex(s)
+Iterators._again(::EachStringIndex, s, whole) = true # provisional, crutcher/verne#3614
 
 length(e::EachStringIndex) = length(e.s)
 first(::EachStringIndex) = 1
@@ -617,8 +618,8 @@ julia> replace("abcdeγfgh", !isascii=>' ') # replace non-ASCII chars with space
 "abcde fgh"
 ```
 """
-isascii(c::Char) = bswap(reinterpret(UInt32, c)) < 0x80
-isascii(s::AbstractString) = all(isascii, s)
+isascii(c::Char) = iszero(reinterpret(UInt32, c) & 0x80ffffff)
+isascii(s::AbstractString) = all(isascii, s)::Bool
 isascii(c::AbstractChar) = UInt32(c) < 0x80
 
 @inline function _isascii(code_units::AbstractVector{CU}, first, last) where {CU}
@@ -723,9 +724,13 @@ last(s::AbstractString, n::Integer) = @inbounds s[max(1, prevind(s, ncodeunits(s
 """
     reverseind(v, i)
 
-Given an index `i` in [`reverse(v)`](@ref), return the corresponding index in
+Given an index `i` in [`reverse(v)`](@ref) for a valid string `v`, return the corresponding index in
 `v` so that `v[reverseind(v,i)] == reverse(v)[i]`. (This can be nontrivial in
 cases where `v` contains non-ASCII characters.)
+
+For invalid UTF-8, bytes from adjacent malformed characters can combine into a
+single character on reversal. In that case there is no corresponding index.
+Use [`Iterators.reverse`](@ref) to visit the original characters in reverse order.
 
 # Examples
 ```jldoctest
@@ -739,6 +744,15 @@ julia> for i in eachindex(s)
            print(r[reverseind(r, i)])
        end
 Julia🚀
+
+julia> s = "\\xa5\\xc3"; reverse(s)
+"å"
+
+julia> s[reverseind(s, 1)] == reverse(s)[1]  # malformed bytes joined into one character
+false
+
+julia> collect(Iterators.reverse(s)) == reverse(collect(s))
+true
 ```
 """
 reverseind(s::AbstractString, i::Integer) = thisind(s, ncodeunits(s)-i+1)

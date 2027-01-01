@@ -405,6 +405,24 @@ function load_from_array(T::MultiByteBitNumberType, data::AbstractArray{UInt8}, 
     reinterpret(T, ltoh(x))
 end
 
+_peek(io::GenericIOBuffer, arg::A) where A = _peek(io, arg, io)
+
+# A stream may need to refill and compact its buffer while reading. Keep the
+# earliest mark live and save a virtual position, not an index into the data.
+function _peek(io::IO, arg::A, buf::GenericIOBuffer) where A
+    pos = position(buf)
+    oldmark = buf.mark
+    ismarked(buf) || mark(buf)
+    try
+        read(io, arg)
+    finally
+        # A non-seekable buffer can only seek to its mark.
+        buf.mark = pos
+        seek(buf, pos)
+        buf.mark = oldmark
+    end
+end
+
 function peek(from::GenericIOBuffer, T::MultiByteBitNumberType)
     from.readable || _throw_not_readable()
     avail = bytesavailable(from)
@@ -690,6 +708,8 @@ function compact!(io::GenericIOBuffer)::Int
     return deleted
 end
 
+# A buffer never waits (provisional, crutcher/verne#3614).
+Iterators._told(x::Union{EachLine{<:GenericIOBuffer},ReadEachIterator{<:Any,<:GenericIOBuffer}}, state...) = isdone(x)
 eof(io::GenericIOBuffer) = (io.ptr - 1 >= io.size)
 
 function closewrite(io::GenericIOBuffer)

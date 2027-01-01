@@ -175,6 +175,7 @@ skip(io::SecretBuffer, n::Integer) = seek(io, position(io) + n)
 bytesavailable(io::SecretBuffer) = io.size - io.ptr + 1
 position(io::SecretBuffer) = io.ptr-1
 eof(io::SecretBuffer) = io.ptr > io.size
+_surely_eof(io::SecretBuffer) = eof(io)
 isempty(io::SecretBuffer) = io.size == 0
 function peek(io::SecretBuffer, ::Type{UInt8})
     eof(io) && throw(EOFError())

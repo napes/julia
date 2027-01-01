@@ -124,7 +124,7 @@ end
 
 # Parse the bytes `i:j` of `s`, which must be in bounds, with the grammar above. Returns the
 # value, or `nothing` (or throws, if `raise`) when the bytes are not a valid `T`.
-@inline function parseint_utf8(::Type{T}, s::UTF8String, i::Int, j::Int, base::Int, raise::Bool) where {T<:Integer}
+@inline function parseint_utf8(::Type{T}, s::UTF8String, i::Int, j::Int, base::Int, raise::Bool, negate::Bool=false) where {T<:Integer}
     # Decimal digits not starting with '0', after an optional sign, need none of the grammar.
     if (base == 0 || base == 10) && i <= j
         c = @inbounds codeunit(s, i)
@@ -132,6 +132,7 @@ end
         k = i + (neg | (T <: Signed && c == UInt8('+')))
         if k <= j && ((@inbounds codeunit(s, k)) - UInt8('1') <= 0x08) &
                      ((@inbounds codeunit(s, j)) - UInt8('0') <= 0x09)
+            neg = xor(neg, negate)
             n = Parsers.parseint(T, codeunits(s), k, j, 10, neg)
             n isa Parsers.ParseFailure || return n
             raise && throw_parseint_error(T, s, i, j, neg ? -1 : 1, 10, k)
@@ -139,6 +140,7 @@ end
         end
     end
     sgn, b, d = parseint_preamble(T <: Signed, base, s, i, j)
+    negate && (sgn = -sgn)
     if sgn != 0 && 2 <= b <= 62 && d != 0
         n = Parsers.parseint(T, codeunits(s), d, skipspace_back(s, d, j), b, sgn < 0)
         n isa Parsers.ParseFailure || return n
@@ -170,10 +172,12 @@ end
     throw(ArgumentError("invalid base $base digit $(repr(c)) in $str"))
 end
 
+# The last byte of the span, which is empty if `startpos` is not positive.
+parseint_lastbyte(s, startpos, endpos) = 1 <= startpos <= endpos ? nextind(s, endpos) - 1 : startpos - 1
+
 function tryparse_internal(::Type{T}, s::AbstractString, startpos::Int, endpos::Int, base::Integer, raise::Bool) where T<:Integer
     if s isa UTF8String
-        # the last byte of the span, which is empty if `startpos` is not positive
-        j = 1 <= startpos <= endpos ? nextind(s, endpos) - 1 : startpos - 1
+        j = parseint_lastbyte(s, startpos, endpos)
         return parseint_utf8(T, s, startpos, j, Int(base), raise)
     end
     # other string types are parsed from a UTF-8 copy
@@ -285,10 +289,31 @@ tryparse(::Type{T}, s::AbstractString) where {T<:IEEEFloat} = tryparse(T, String
 
 ## string to complex functions ##
 
+# On views backed by user-defined vectors, character traversal can call
+# user code (including length). Keep the byte shortcuts for built-in storage.
+complex_parse_bytes(::String) = true
+complex_parse_bytes(s::StringView) = s.data isa Union{Vector{UInt8}, Memory{UInt8}}
+complex_parse_bytes(s::SubString) = complex_parse_bytes(parent(s))
+
+# Check the suffix during the same reverse search for the imaginary unit.
+function find_imaginary_unit(s::DenseStringViewAndSub, i, e)
+    trailing_space = Ref(true)
+    k = @inline findprev(s, e) do c
+        c in ('m', 'i', 'j') && return true
+        trailing_space[] &= isspace(c)
+        return false
+    end
+    return trailing_space[] && k !== nothing && k >= i ? k : 0
+end
+
 function tryparse_internal(::Type{Complex{T}}, s::DenseUTF8String, i::Int, e::Int, raise::Bool) where {T<:Real}
-    # skip initial whitespace
-    while i ≤ e && isspace(s[i])
-        i = nextind(s, i)
+    bytes = complex_parse_bytes(s)
+    if bytes
+        i = skipspace(s, i, e)
+    else
+        while i ≤ e && isspace(s[i])
+            i = nextind(s, i)
+        end
     end
     if i > e
         raise && throw(ArgumentError("input string is empty or only contains whitespace"))
@@ -305,10 +330,17 @@ function tryparse_internal(::Type{Complex{T}}, s::DenseUTF8String, i::Int, e::In
     end
 
     # find trailing im/i/j
-    iᵢ = something(findprev(in(('m','i','j')), s, e), 0)
-    if iᵢ > 0 && s[iᵢ] == 'm' # im
+    if bytes
+        iᵢ = skipspace_back(s, i, e)
+        if iᵢ < i || !(codeunit(s, iᵢ) in (UInt8('m'), UInt8('i'), UInt8('j')))
+            iᵢ = 0
+        end
+    else
+        iᵢ = find_imaginary_unit(s, i, e)
+    end
+    if iᵢ > 0 && codeunit(s, iᵢ) == UInt8('m') # im
         iᵢ = prevind(s, iᵢ)
-        if s[iᵢ] != 'i'
+        if iᵢ < i || s[iᵢ] != 'i'
             raise && throw(ArgumentError("expected trailing \"im\", found only \"m\""))
             return nothing
         end
@@ -336,15 +368,51 @@ function tryparse_internal(::Type{Complex{T}}, s::DenseUTF8String, i::Int, e::In
     re === nothing && return nothing
 
     # parse imaginary part
+    # Apply both signs before checking the magnitude. Only the negative
+    # side of a signed integer type can hold the magnitude of typemin.
+    if T <: BitSigned
+        negative = codeunit(s, i₊) == UInt8('-')
+        j = bytes ? iᵢ-1 : parseint_lastbyte(s, i₊+1, prevind(s, iᵢ))
+        im = parseint_utf8(T, s, i₊+1, j, 10, raise, negative)
+        im === nothing && return nothing
+        return Complex{T}(re, im)
+    end
     im = tryparse_internal(T, s, i₊+1, prevind(s, iᵢ), raise)
     im === nothing && return nothing
 
-    return Complex{T}(re, s[i₊]=='-' ? -im : im)
+    negative = s[i₊] == '-'
+    if T <: BitUnsigned || T === Bool
+        (!negative || iszero(im)) && return Complex{T}(re, im)
+        raise && throw(ArgumentError("negative imaginary component is not representable in the requested type"))
+        return nothing
+    end
+    return Complex{T}(re, negative ? -im : im)
 end
 
-# the ±1 indexing above for ascii chars is specific to String, so convert:
-tryparse_internal(T::Type{Complex{S}}, s::AbstractString, i::Int, e::Int, raise::Bool) where S<:Real =
-    tryparse_internal(T, String(s), i, e, raise)
+# Keep the original bounds for dense UTF-8 inputs. Transcoding can change
+# both indices, so compute the new bounds on the copy.
+function tryparse_internal(T::Type{Complex{S}}, s::AbstractString, raise::Bool) where S<:Real
+    i, e = firstindex(s), lastindex(s)
+    if s isa DenseUTF8String
+        return tryparse_internal(T, s, i, e, raise)
+    end
+    text = String(s)
+    return tryparse_internal(T, text, firstindex(text), lastindex(text), raise)
+end
+
+function tryparse_internal(T::Type{Complex{S}}, s::AbstractString, i::Int, e::Int, raise::Bool) where S<:Real
+    # UTF-8 indices survive copying. Otherwise transcode the requested
+    # characters without asking for the bounds of the original string.
+    s isa UTF8String && return tryparse_internal(T, String(s), i, e, raise)
+    io = IOBuffer()
+    while i <= e
+        next = i == 1 ? iterate(s) : iterate(s, i)
+        next === nothing && break
+        c, i = next
+        print(io, c)
+    end
+    return tryparse_internal(T, takestring!(io), raise)
+end
 
 # fallback methods for tryparse_internal
 tryparse_internal(::Type{T}, s::AbstractString, startpos::Int, endpos::Int) where T<:Real =
@@ -372,7 +440,7 @@ tryparse_internal(::Type{T}, s::AbstractString, startpos::Int, endpos::Int, rais
 parse(::Type{T}, s::AbstractString; kwargs...) where T<:Real =
     convert(T, tryparse_internal(T, s, true; kwargs...))
 parse(::Type{T}, s::AbstractString) where T<:Complex =
-    convert(T, tryparse_internal(T, s, firstindex(s), lastindex(s), true))
+    convert(T, tryparse_internal(T, s, true))
 
 tryparse(T::Type{Complex{S}}, s::AbstractString) where S<:Real =
-    tryparse_internal(T, s, firstindex(s), lastindex(s), false)
+    tryparse_internal(T, s, false)

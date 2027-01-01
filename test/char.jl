@@ -343,6 +343,23 @@ end
 end
 
 @testset "malformed chars" begin
+    for u in (0x00000001, 0x00008000, 0x41010000, 0x7f000001, 0x80000000)
+        @test !isascii(reinterpret(Char, u))
+    end
+    # An extra continuation byte cannot be part of the preceding character.
+    for u in (0x00800000, 0x38bfb700, 0x41808080, 0xc2808000, 0xc2808080, 0xe0a08080)
+        c = reinterpret(Char, u)
+        @test Base.ismalformed(c)
+        @test !isvalid(c)
+        @test_throws Base.InvalidCharError codepoint(c)
+    end
+
+    for c in ('\0', '8', '\u80', '\u800', '\U10000')
+        @test !Base.ismalformed(c)
+        @test isvalid(c)
+        @test Char(codepoint(c)) == c
+    end
+
     u1 = UInt32(0xc0) << 24
     u2 = UInt32(0xc1) << 24
     u3 = UInt32(0x0704) << 21

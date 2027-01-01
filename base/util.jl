@@ -614,10 +614,12 @@ macro kwdef(expr)
     # Only define a constructor if the type has fields, otherwise we'll get a stack
     # overflow on construction
     if !isempty(parameters)
+        # The constructor calls itself, since a keyword can hide the name of the type
+        self = Expr(:thisfunction)
         T_no_esc = Meta.unescape(T)
         if T_no_esc isa Symbol
             sig = Expr(:call, T, Expr(:parameters, parameters...))
-            body = Expr(:block, __source__, Expr(:call, T, fieldnames...))
+            body = Expr(:block, __source__, Expr(:call, self, fieldnames...))
             kwdefs = Expr(:function, sig, body)
         elseif isexpr(T_no_esc, :curly)
             # if T == S{A<:AA,B<:BB}, define two methods
@@ -627,10 +629,10 @@ macro kwdef(expr)
             P = T.args[2:end]
             Q = Any[isexpr(U, :<:) ? U.args[1] : U for U in P]
             SQ = :($S{$(Q...)})
-            body1 = Expr(:block, __source__, Expr(:call, S, fieldnames...))
+            body1 = Expr(:block, __source__, Expr(:call, self, fieldnames...))
             sig1 = Expr(:call, S, Expr(:parameters, parameters...))
             def1 = Expr(:function, sig1, body1)
-            body2 = Expr(:block, __source__, Expr(:call, SQ, fieldnames...))
+            body2 = Expr(:block, __source__, Expr(:call, self, fieldnames...))
             sig2 = :($(Expr(:call, SQ, Expr(:parameters, parameters...))) where {$(P...)})
             def2 = Expr(:function, sig2, body2)
             kwdefs = Expr(:block, def1, def2)

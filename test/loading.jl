@@ -46,6 +46,11 @@ thefname = "the fname!//\\&\1*"
 include_string_test_func = include_string(@__MODULE__, "include_string_test() = @__FILE__", thefname)
 @test include_string_test_func() == thefname
 @test include_string(@__MODULE__, "Base.source_path()", thefname) == Base.source_path()
+for name in (SubString("xλ.jl", 2), last(split("a/b.jl", '/')), Base.AnnotatedString("c.jl"))
+    @test include_string(@__MODULE__, "@__FILE__", name) == String(name)
+    @test include_string(identity, @__MODULE__, "1", name) == 1
+    @test_throws LoadError include_string(@__MODULE__, "error()", name)
+end
 @test isdir(Base.source_dir())
 @test basename(@__FILE__) == "loading.jl"
 @test isabspath(@__FILE__)

@@ -668,6 +668,49 @@ end
     @test_throws Base.CanonicalIndexError read!(io, @view z[4:6])
 end
 
+@testset "marked stream reads" begin
+    p = Pipe()
+    Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+    for io in (p, Base.BufferStream())
+        try
+            write(io, "xy")
+            closewrite(io)
+            mark(io)
+            @test read(io, UInt8) == UInt8('x')
+            @test readavailable(io) == b"y"
+            @test reset(io) == 0
+            mark(io)
+            @test read(io, String) == "xy"
+            @test reset(io) == 0
+            @test read(io) == b"xy"
+        finally
+            close(io)
+        end
+    end
+    for exact in (false, true)
+        p = Pipe()
+        Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+        data = rand(UInt8, Base.SZ_UNBUFFERED_IO + 100)
+        try
+            mark(p)
+            writer = @async write(p, data)
+            bytes = similar(data)
+            if exact
+                read!(p, bytes)
+            else
+                @test readbytes!(p, bytes) == length(data)
+            end
+            wait(writer)
+            closewrite(p)
+            @test bytes == data
+            @test reset(p) == 0
+            @test read(p) == data
+        finally
+            close(p)
+        end
+    end
+end
+
 # Bulk read from pipe
 let p = Pipe()
     data = rand(UInt8, Base.SZ_UNBUFFERED_IO + 100)
@@ -686,6 +729,44 @@ let p = Pipe()
     @test isopen(p.out)
     close(p)
     @test !isopen(p.out)
+end
+
+@testset "peek preserves the mark and position" begin
+    function checkpeek(io)
+        @test @inferred(peek(io, Char)) == 'x'
+        @test !ismarked(io)
+        mark(io)
+        @test read(io, UInt8) == UInt8('x')
+        @test @inferred(peek(io, Char)) == 'α' # read(Char) itself peeks at continuation bytes
+        @test @inferred(startswith(io, 'α'))
+        @test @inferred(startswith(io, "α"))
+        @test !startswith(io, "αβ")
+        @test @inferred(peek(io, String)) == "α"
+        @test_throws EOFError peek(io, UInt64)
+        @test read(io, Char) == 'α'
+        @test !startswith(io, 'α')
+        @test_throws EOFError peek(io, Char)
+        @test reset(io) == 0
+        @test read(io, String) == "xα"
+    end
+    checkpeek(IOBuffer("xα"))
+    checkpeek(IOContext(IOBuffer("xα")))
+    mktemp() do _, file
+        write(file, "xα")
+        seekstart(file)
+        checkpeek(file)
+    end
+    p = Pipe()
+    Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+    for io in (p, Base.BufferStream())
+        try
+            write(io, "xα")
+            closewrite(io)
+            checkpeek(io)
+        finally
+            close(io)
+        end
+    end
 end
 
 @testset "Pipe writes" begin

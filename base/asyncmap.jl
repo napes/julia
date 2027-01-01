@@ -75,7 +75,7 @@ julia> asyncmap(batch_func, 1:5; ntasks=2, batch_size=2)
 """
 function asyncmap(f, c...; ntasks=0, batch_size=nothing)
     src = isone(length(c)) ? c[1] : zip(c...)
-    if haslength(src)
+    if _sure_length(src)
         n = length(src)
         results = Vector{Any}(undef, n)
     else
@@ -120,7 +120,7 @@ function verify_ntasks(iterable, ntasks)
     end
 
     if ntasks == 0
-        if haslength(iterable)
+        if _sure_length(iterable)
             ntasks = max(1,min(100, length(iterable)))
         else
             ntasks = 100

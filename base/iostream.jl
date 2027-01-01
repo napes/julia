@@ -633,6 +633,15 @@ end
 
 ## peek ##
 
+function _peek(s::IOStream, arg::A) where A
+    pos = position(s)
+    try
+        read(s, arg)
+    finally
+        seek(s, pos)
+    end
+end
+
 function peek(s::IOStream, ::Type{UInt8})
     b = @_lock_ios s ccall(:ios_peekc, Cint, (Ptr{Cvoid},), s.ios)
     if b == -1

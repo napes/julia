@@ -28,7 +28,7 @@ julia> startswith("JuliaLang", "Julia")
 true
 ```
 """
-function startswith(a::AbstractString, b::AbstractString)
+function startswith(a::AbstractString, b::AbstractString)::Bool
     i, j = iterate(a), iterate(b)
     while true
         j === nothing && return true # ran out of prefix: success!
@@ -54,7 +54,7 @@ julia> endswith("Sunday", "day")
 true
 ```
 """
-function endswith(a::AbstractString, b::AbstractString)
+function endswith(a::AbstractString, b::AbstractString)::Bool
     a, b = Iterators.Reverse(a), Iterators.Reverse(b)
     i, j = iterate(a), iterate(b)
     while true
@@ -90,19 +90,49 @@ end
 Check if an `IO` object starts with a prefix, which can be either a string, a
 character, or a tuple/vector/set of characters.  See also [`peek`](@ref).
 """
-function startswith(io::IO, prefix::Base.Chars)
-    mark(io)
-    c = read(io, Char)
-    reset(io)
+startswith(io::IO, prefix::Base.Chars) = _startswith(io, prefix)::Bool
+function _startswith(io::IO, prefix::Base.Chars)
+    io isa AbstractPipe && _pass_through(io) && return startswith(pipe_reader(io)::IO, prefix)
+    c = try
+        io isa AbstractPipe ? _peek(io, Char) : peek(io, Char)
+    catch err
+        err isa EOFError || rethrow()
+        return false
+    end
     return c in prefix
 end
 function startswith(io::IO, prefix::UTF8String)
-    mark(io)
-    s = read(io, ncodeunits(prefix))
-    reset(io)
+    s = _peek(io, ncodeunits(prefix))
     return s == codeunits(prefix)
 end
 startswith(io::IO, prefix::AbstractString) = startswith(io, String(prefix)::String)
+
+# Viewing arbitrary buffer storage can call axes or skip reads on a custom vector.
+# Use the stream read path for those buffers, including its lookahead on UTF-8.
+const PrefixBuffer = GenericIOBuffer{<:Union{MutableDenseArrayType{UInt8},
+    CodeUnits{UInt8,<:StringAndSub},UnitRange{UInt8},OneTo{UInt8},StepRange{UInt8}}}
+function startswith(io::PrefixBuffer, prefix::UTF8String)
+    # Reading the bytes of another prefix can run any code, also one that writes to `io`.
+    prefix isa StringAndSub || return @invoke startswith(io::IO, prefix::UTF8String)
+    n = min(ncodeunits(prefix), bytesavailable(io))
+    io.readable || _throw_not_readable()
+    return _byte_view(io.data, io.ptr:io.ptr+n-1) == codeunits(prefix)
+end
+function _startswith(io::PrefixBuffer, prefix::Base.Chars)
+    io.readable || _throw_not_readable()
+    iszero(bytesavailable(io)) && return false
+    startswith(StringView(_byte_view(io.data, io.ptr:io.size)), prefix)
+end
+# Only forward prefixes through wrappers known to pass input through unchanged, to a
+# stream of Base. Another type may read a Char or a count of bytes in its own way.
+_pass_through(io::AbstractPipe) = io isa Union{IOContext,AnnotatedIOBuffer,Pipe,Process,ProcessChain} &&
+    _pass_through(pipe_reader(io)::IO)
+_pass_through(io::IO) = io isa Union{GenericIOBuffer,IOStream,LibuvStream}
+function startswith(io::AbstractPipe, prefix::UTF8String)
+    _pass_through(io) &&
+        return startswith(pipe_reader(io)::IO, prefix)
+    return @invoke startswith(io::IO, prefix::UTF8String)
+end
 
 function endswith(a::DenseUTF8String, b::DenseUTF8String)
     astart = ncodeunits(a) - ncodeunits(b) + 1
@@ -790,17 +820,19 @@ IteratorSize(::Type{<:SplitIterator}) = SizeUnknown()
 # n: the number of splits returned so far; always less than iter.limit - 1 (1 for the rest)
 function iterate(iter::SplitIterator, (i, k, n)=(firstindex(iter.str), firstindex(iter.str), 0))
     i - 1 > ncodeunits(iter.str)::Int && return nothing
-    r = findnext(iter.splitter, iter.str, k)::Union{Nothing,Int,UnitRange{Int}}
+    r = findnext(iter.splitter, iter.str, k)
     while r !== nothing && n != iter.limit - 1 && first(r) <= ncodeunits(iter.str)
-        j, k = first(r), nextind(iter.str, last(r))::Int
-        k_ = k <= j ? nextind(iter.str, j)::Int : k
+        # A string may use other integer indices. Keep the iterator state in Int.
+        j = Int(first(r))::Int
+        k = Int(nextind(iter.str, last(r)))::Int
+        k_ = k <= j ? Int(nextind(iter.str, j))::Int : k
         if i < k
-            substr = @inbounds SubString(iter.str, i, prevind(iter.str, j)::Int)
+            substr = @inbounds SubString(iter.str, i, prevind(iter.str, j))
             (iter.keepempty || i < j) && return (substr, (k, k_, n + 1))
             i = k
         end
         k = k_
-        r = findnext(iter.splitter, iter.str, k)::Union{Nothing,Int,UnitRange{Int}}
+        r = findnext(iter.splitter, iter.str, k)
     end
     iter.keepempty || i <= ncodeunits(iter.str) || return nothing
     @inbounds SubString(iter.str, i), (ncodeunits(iter.str) + 2, k, n + 1)
@@ -880,6 +912,7 @@ eltype(::Type{<:RSplitIterator{T}}) where T = SubString{T}
 eltype(::Type{<:RSplitIterator{<:SubString{T}}}) where T = SubString{T}
 
 IteratorSize(::Type{<:RSplitIterator}) = SizeUnknown()
+Iterators._again(::Union{SplitIterator,RSplitIterator}, s, whole) = true # provisional, crutcher/verne#3614
 
 eachrsplit(str::T, splitter; limit::Integer=0, keepempty::Bool=true) where {T<:AbstractString} =
     RSplitIterator(str, splitter, limit, keepempty)
@@ -899,7 +932,7 @@ function Base.iterate(it::RSplitIterator, (to, remaining_splits)=(lastindex(it.s
     to < 0 && return nothing
     from = 1
     next_to = -1
-    while !iszero(remaining_splits)
+    while !iszero(remaining_splits) && to >= 0
         pos = findprev(it.splitter, it.str, to)
         # If no matches: It returns the rest of the string, then the iterator stops.
         if pos === nothing
@@ -1234,7 +1267,7 @@ julia> hex2bytes(a)
 """
 function hex2bytes end
 
-hex2bytes(s) = hex2bytes!(Vector{UInt8}(undef, length(s)::Int >> 1), s)
+hex2bytes(s) = hex2bytes!(Vector{UInt8}(undef, Int(length(s))::Int >> 1), s)
 
 # special case - valid bytes are checked in the generic implementation
 function hex2bytes!(dest::AbstractArray{UInt8}, s::String)
@@ -1264,12 +1297,15 @@ function hex2bytes!(dest::AbstractArray{UInt8}, itr)
 
     next = iterate(itr)
     @inbounds for i in eachindex(dest)
+        next === nothing && _collection_too_short()
         x,state = next::NTuple{2,Any}
-        y,state = iterate(itr, state)::NTuple{2,Any}
+        next = iterate(itr, state)
+        next === nothing && _collection_too_short()
+        y,state = next::NTuple{2,Any}
         next = iterate(itr, state)
         dest[i] = number_from_hex(x) << 4 + number_from_hex(y)
     end
-
+    next === nothing || _collection_too_long()
     return dest
 end
 
@@ -1315,13 +1351,20 @@ function bytes2hex end
 
 function bytes2hex(itr)
     eltype(itr) === UInt8 || throw(ArgumentError("eltype of iterator not UInt8"))
-    str = Base._string_n(2*length(itr))
+    n = Int(length(itr))
+    0 <= n <= typemax(Int) ÷ 2 || throw(ArgumentError("invalid input length"))
+    str = Base._string_n(2n)
     GC.@preserve str begin
         p = pointer(str)
-        for (i, x) in enumerate(itr)
+        next = iterate(itr)
+        for i in 1:n
+            next === nothing && _collection_too_short()
+            x, state = next
             unsafe_store!(p, @inbounds(hex_chars[1 + x >> 4]), 2i - 1)
             unsafe_store!(p, @inbounds(hex_chars[1 + x & 0xf]), 2i)
+            next = iterate(itr, state)
         end
+        next === nothing || _collection_too_long()
     end
     return str
 end

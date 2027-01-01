@@ -1,5 +1,64 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+struct CountedTagBytes <: AbstractVector{UInt8}
+    data::Vector{UInt8}
+    reads::Ref{Int}
+end
+Base.size(b::CountedTagBytes) = size(b.data)
+Base.getindex(b::CountedTagBytes, i::Int) = (b.reads[] += 1; b.data[i])
+
+@testset "Length of an empty annotated slice needs no parent bytes" begin
+    bytes = CountedTagBytes(Vector{UInt8}("abα"), Ref(0))
+    s = Base.AnnotatedString(StringView(bytes))
+    empty = Base.raw_substring(s, ncodeunits(s)+1, 0)
+    bytes.reads[] = 0
+    @test length(empty) == 0
+    @test bytes.reads[] == 0
+end
+
+@testset "Remove a full byte tag without reading text" begin
+    bytes = CountedTagBytes(Vector{UInt8}("xabα"), Ref(0))
+    t = Base.AnnotatedString(StringView(bytes))
+    s = SubString(t, 2)
+    Base.annotate!(s, :tag, 1)
+    bytes.reads[] = 0
+    @test Base.annotate!(s, :tag, nothing) === s
+    @test bytes.reads[] == 0
+    @test isempty(Base.annotations(t))
+    Base.annotate!(s, :tag, 1)
+    Base.annotate!(s, 1:3, :tag, 2)
+    Base.annotate!(s, 1:2, :tag, 3)
+    Base.annotate!(s, :tag, nothing)
+    @test only(Base.annotations(t)).value == 3
+
+    bytes = CountedTagBytes(Vector{UInt8}("x🍐"), Ref(0))
+    t = Base.AnnotatedString(StringView(bytes))
+    s = SubString(t)
+    Base.annotate!(s, 1:1, :tag, 1)
+    bytes.reads[] = 0
+    Base.annotate!(s, :tag, nothing)
+    @test bytes.reads[] == 0
+    Base.annotate!(s, 1:2, :tag, 2)
+    Base.annotate!(s, :tag, nothing)
+    @test bytes.reads[] <= 4
+    @test only(Base.annotations(t)).value == 1
+end
+
+@testset "Reverse annotated views without rereading tag endpoints" begin
+    for text in ("abc", "aα🍐", "\x80b\xed", "\xa5\xc3", "\x80\x80\xe2")
+        bytes = CountedTagBytes(Vector{UInt8}(text), Ref(0))
+        tags = [(i:j, :tag, i) for i in 1:ncodeunits(text) for j in i:ncodeunits(text)]
+        t = Base.AnnotatedString(StringView(bytes), tags)
+        rev = reverse(t)
+        @test bytes.reads[] == ncodeunits(text)
+        @test rev == reverse(Base.AnnotatedString(text, tags))
+    end
+    text = "\xa5\xc3"
+    tags = [(1:1, :tag, 1)]
+    @test reverse(Base.AnnotatedString(StringView(codeunits(text)), tags)) ==
+          reverse(Base.AnnotatedString(text, tags))
+end
+
 @testset "AnnotatedString" begin
     str = Base.AnnotatedString("some string")
     @test str == Base.AnnotatedString(str.string, Base.RegionAnnotation[])
@@ -116,6 +175,8 @@ end
         chr = Base.AnnotatedChar(c, [(:a, 1)])
         @test Char(chr) === c
         @test chr == c
+        # a malformed character equals itself (crutcher/verne#3438)
+        @test chr == chr
         for f in (isvalid, Base.ismalformed, Base.isoverlong, isascii, isspace, isdigit, isletter,
                   isprint, hash, textwidth, repr, x -> repr("text/plain", x),
                   ==('\0'), ==(' '), <('a'), <('\xff'))
@@ -183,8 +244,74 @@ end
     @test repeat(str2, 2) == Base.AnnotatedString("casecase", [(2:3, :label, "oomph"),
                                                        (6:7, :label, "oomph")])
     @test repeat(str1[1], 3) == Base.AnnotatedString("ttt", [(1:3, :label, 5)])
+    for ch in ('a', 'é', '€', '🍐')
+        c = Base.AnnotatedChar(ch, [(:label, 5)])
+        @test repeat(c, 1) == Base.annotatedstring(c)
+        for n in 1:3
+            @test repeat(c, n) ==
+                Base.AnnotatedString(repeat(ch, n), [(1:n*ncodeunits(ch), :label, 5)])
+        end
+    end
     @test reverse(str1) == Base.AnnotatedString("tset", [(1:4, :label, 5)])
     @test reverse(str2) == Base.AnnotatedString("esac", [(2:3, :label, "oomph")])
+    # After a tag passes a one byte character, its end can again be written as the
+    # last code unit instead of the last index. The tagged characters are the same.
+    chartags(s) = map(Base.annotations, collect(s))
+    for text in ("å", "αa", "a€", "α🍐€", "")
+        s = Base.AnnotatedString(text)
+        Base.annotate!(s, :tag, 1)
+        t = reverse(s)
+        @test chartags(reverse(t)) == chartags(s)
+        Base.annotate!(t, :tag, nothing)
+        @test isempty(Base.annotations(t))
+        for wrap in (identity, SubString), undo in (identity, SubString)
+            x = Base.AnnotatedString(text)
+            Base.annotate!(wrap(x), :tag, 1)
+            y = reverse(x)
+            Base.annotate!(undo(y), :tag, nothing)
+            @test isempty(Base.annotations(y))
+        end
+        for i in eachindex(text), j in eachindex(text)
+            i <= j || continue
+            u = Base.AnnotatedString(text, [(i:j, :tag, 1)])
+            @test chartags(reverse(reverse(u))) == chartags(u)
+            v = Base.AnnotatedString(text, [(i:nextind(text, j)-1, :tag, 1)])
+            @test reverse(reverse(v)) == v
+        end
+    end
+    for text in ("aα", "€aα", "🍐αx"), i in eachindex(text), j in i:ncodeunits(text)
+        s = Base.AnnotatedString(text, [(i:j, :tag, 1), (1:i, :tag, 2)])
+        r = reverse(s)
+        @test map(Base.annotations, collect(r)) == reverse(map(Base.annotations, collect(s)))
+    end
+    # A tag over all code units of its last character keeps them.
+    str3 = Base.AnnotatedString("a∀b", [(2:4, :label, 1)])
+    @test reverse(str3) == Base.AnnotatedString("b∀a", [(2:4, :label, 1)])
+    @test reverse(reverse(str3)) == str3
+    @test reverse(Base.AnnotatedString("∀b", [(1:3, :label, 1)])) ==
+        Base.AnnotatedString("b∀", [(2:4, :label, 1)])
+    for text in ("a∀b", "∀b", "b∀", "é🍐", "🍐€αx", "α€🍐", "\xe2\x88b", "é\x80b"),
+            wrap in (identity, t -> StringView(codeunits(t)))
+        chars = collect(text)
+        stops = accumulate(+, map(ncodeunits, chars))
+        starts = [1; stops[1:end-1] .+ 1]
+        n = ncodeunits(text)
+        for i in eachindex(chars), j in i:lastindex(chars)
+            s = Base.AnnotatedString(wrap(text), [(starts[i]:stops[j], :tag, 1)])
+            region = n+1-stops[j]:n+1-starts[i]
+            @test only(Base.annotations(reverse(s))).region == region
+            short = Base.AnnotatedString(wrap(text), [(starts[i]:starts[j], :tag, 1)])
+            whole = starts[j] == stops[j]
+            region = n+1-stops[j]:(whole ? n+1-starts[i] : n+1-stops[i])
+            @test only(Base.annotations(reverse(short))).region == region
+        end
+    end
+    # Either way of writing a tag over the whole string can be removed.
+    for stop in (2, 4), t in (identity, reverse)
+        s = t(Base.AnnotatedString("a∀", [(1:stop, :tag, 1), (1:1, :label, 1)]))
+        @test Base.annotate!(s, :tag, nothing) === s
+        @test only(Base.annotations(s)).label === :label
+    end
 end
 
 @testset "Unicode" begin
@@ -275,6 +402,43 @@ end
     @test read(seekstart(newaio), String) == "abyss abbie abbie"
     @test sort(Base.annotations(newaio)) ==
         sort(vcat(Base.annotations(aio), vec2ann([(13:13, :tag, 2), (14:16, :hey, 'a'), (17:17, :tag, 2)])))
+    let src = Base.AnnotatedIOBuffer()
+        write(src, Base.AnnotatedString("hello", [(1:5, :tag, 1), (2:3, :tag, 2)]))
+        for pos in 0:5
+            dest = Base.AnnotatedIOBuffer()
+            @test write(dest, seek(src, pos)) == 5-pos
+            @test read(seekstart(dest), Base.AnnotatedString) ==
+                read(seek(src, pos), Base.AnnotatedString)
+        end
+        dest = Base.AnnotatedIOBuffer(IOBuffer(maxsize=2))
+        @test write(dest, seek(src, 1)) == 2
+        @test Base.annotations(dest) == vec2ann([(1:2, :tag, 1), (1:2, :tag, 2)])
+        dest = Base.AnnotatedIOBuffer(IOBuffer(read=true, append=true))
+        write(dest, "a")
+        @test write(seekstart(dest), seek(src, 3)) == 2
+        @test Base.annotations(dest) == vec2ann([(2:3, :tag, 1)])
+    end
+    let dest = Base.AnnotatedIOBuffer(), src = Base.AnnotatedIOBuffer()
+        write(dest, Base.AnnotatedString("abcdef", [(1:2, :tag, 1)]))
+        write(src, "xy")
+        @test write(seek(dest, 1), src) == 0
+        @test Base.annotations(dest) == vec2ann([(1:2, :tag, 1)])
+        @test write(seek(dest, 2), seekstart(src)) == 2
+        @test Base.annotations(dest) == vec2ann([(1:2, :tag, 1)])
+    end
+    for text in ("", "x", "xyz")
+        src, dest = Base.AnnotatedIOBuffer(), Base.AnnotatedIOBuffer()
+        write(src, Base.AnnotatedString(text, [(1:0, :empty, 1)]))
+        write(dest, seekstart(src))
+        @test Base.annotations(dest) == vec2ann([(1:0, :empty, 1)])
+    end
+    let dest = Base.AnnotatedIOBuffer(IOBuffer(append=true, maxsize=3))
+        write(dest, "a")
+        text = Base.AnnotatedString("hello", [(1:5, :tag, 1), (3:4, :tag, 2)])
+        @test write(seekstart(dest), text) == 2
+        @test write(dest, text) == 0
+        @test Base.annotations(dest) == vec2ann([(2:3, :tag, 1)])
+    end
     # The `_insert_annotations!` cautious-merging optimisation
     aio = Base.AnnotatedIOBuffer()
     @test write(aio, Base.AnnotatedChar('a', [(:a, 1), (:b, 2)])) == 1
@@ -313,6 +477,55 @@ end
 end
 
 @testset "Eachregion" begin
+    bytes = CountedTagBytes(Vector{UInt8}("abc"), Ref(0))
+    a = Base.AnnotatedString(StringView(bytes))
+    slice = SubString(a, 2, 2)
+    bytes.reads[] = 0
+    regions = Base.eachregion(slice)
+    @test bytes.reads[] == 0
+    @test first(only(regions)) == "b"
+    Base.annotate!(a, 2:2, :tag, 1)
+    @test only(last(only(Base.eachregion(slice)))).value == 1
+    regiontype(s) = eltype(Base.eachregion(s))
+    t = SubString(Base.AnnotatedString("abc"), 1, 0)
+    @test regiontype(t) === eltype(Base.eachregion(t.string))
+    @test (@allocations regiontype(t)) == 0
+    for s in ("aα", SubString("xaα", 2), StringView(codeunits("aα")))
+        a = Base.AnnotatedString(s, [(1:3, :tag, 1)])
+        for t in (a, SubString(a), SubString(a, 1, 0), Base.raw_substring(a, 3, 1))
+            it = Base.eachregion(t)
+            @test all(x -> x isa eltype(it), it)
+            @test join(first.(collect(it))) == String(t)
+        end
+    end
+    # Only a slice that cuts a character needs a string of its own
+    a = Base.AnnotatedString("aαbcd", [(1:4, :tag, 1)])
+    for t in (SubString(a), SubString(a, 2), SubString(a, 1, 2), SubString(a, 2, 5), SubString(a, 4, 4))
+        it = Base.eachregion(t)
+        @test it isa Base.RegionIterator{String}
+        @test join(first.(collect(it))) == String(t)
+    end
+    # A region ends where the slice does, also if that is inside a character of the parent by now
+    for tags in ([], [(1:2, :tag, 1)], [(1:1, :tag, 1), (2:3, :tag, 2)])
+        tags = Tuple{UnitRange{Int},Symbol,Any}[tags...]
+        bytes = CountedTagBytes(Vector{UInt8}("abc"), Ref(0))
+        a = Base.AnnotatedString(StringView(bytes), tags)
+        first1, last2 = SubString(a, 1, 1), SubString(a, 2, 3)
+        bytes.reads[] = 0
+        @test Base.eachregion(first1) isa Base.RegionIterator{typeof(a.string)}
+        @test bytes.reads[] <= (isempty(tags) ? 0 : 4) # as many as without this
+        before = Base.eachregion(first1)
+        bytes.data .= codeunits("éc")
+        @test codeunits(first(only(before))) == [0xc3]
+        @test codeunits(first(only(Base.eachregion(first1)))) == [0xc3]
+        @test mapreduce(x -> codeunits(first(x)), vcat, Base.eachregion(last2)) == [0xa9, UInt8('c')]
+        # as for a String
+        s = Base.AnnotatedString("éc", tags)
+        for i in 1:3, j in i:3
+            f(x) = [(collect(codeunits(r)), l) for (r, l) in Base.eachregion(Base.raw_substring(x, i, j-i+1))]
+            @test f(a) == f(s)
+        end
+    end
     annregions(str::String, annots::Vector{<:Tuple{UnitRange{Int}, Symbol, <:Any}}) =
         [(s, Tuple.(a)) for (s, a) in Base.eachregion(Base.AnnotatedString(str, annots))]
     # Regions that do/don't extend to the left/right edges
@@ -873,4 +1086,42 @@ end
                                              (region=3:3, label=:face, value=:blue)]
         end
     end
+end
+
+@testset "Empty product of annotated strings" begin
+    for text in ("α", SubString("aα", 2), StringView(codeunits("α")))
+        s = Base.AnnotatedString(text, [(1:2, :a, 1)])
+        for e in (one(s), one(typeof(s)), prod(typeof(s)[]))
+            @test isempty(e)
+            @test e * s == s * e == s
+            @test Base.annotations(e * s) == Base.annotations(s * e) == Base.annotations(s)
+        end
+    end
+    @test isempty(one(Base.AnnotatedString))
+end
+
+@testset "Repeated replacements on annotated substrings" begin
+    s = SubString("_" * repeat("aα🍐", 32), 2)
+    t = Base.AnnotatedString(s, [(1:lastindex(s), :tag, 1), (1:ncodeunits(s), :tag, 2)])
+    transform(t) = replace(t, 'α' => "A", 'a' => "Y")
+    @test String(transform(t)) == repeat("YA🍐", 32)
+    # Allow for the output and its tags, but avoid boxing arguments per match.
+    @test (@allocations transform(t)) < 10 * 64
+end
+
+@testset "a region that ends anywhere in the same character is the same region" begin
+    # crutcher/verne#3041
+    for last in 2:3, removed in 2:3
+        s = Base.AnnotatedString("aéa", [(1:last, :t, 1), (1:1, :t, 2), (2:last, :t, 3), (1:last, :u, 4)])
+        Base.annotate!(s, 1:removed, :t, nothing)
+        @test [a.value for a in Base.annotations(s)] == [2, 3, 4]
+    end
+    s = Base.AnnotatedString("aéa", [(1:2, :t, 1)])
+    t = reverse(reverse(s))
+    @test all(i -> Base.annotations(t[i]) == Base.annotations(s[i]), eachindex(s))
+    @test isempty(Base.annotations(Base.annotate!(t, 1:2, :t, nothing)))
+    # other characters, and regions outside the text, stay apart
+    s = Base.AnnotatedString("ab", [(1:1, :t, 1), (1:5, :t, 2), (1:0, :t, 3)])
+    @test length(Base.annotations(Base.annotate!(s, 1:2, :t, nothing))) == 3
+    @test length(Base.annotations(Base.annotate!(s, 1:5, :t, nothing))) == 2
 end

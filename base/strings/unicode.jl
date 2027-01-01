@@ -856,6 +856,7 @@ end
 
 # Documented in Unicode module
 graphemes(s::AbstractString) = GraphemeIterator{typeof(s)}(s)
+Base.Iterators._again(::GraphemeIterator, s, whole) = true # provisional, crutcher/verne#3614
 
 eltype(::Type{GraphemeIterator{S}}) where {S} = SubString{S}
 eltype(::Type{GraphemeIterator{SubString{S}}}) where {S} = SubString{S}

@@ -224,12 +224,8 @@ typemin(::String) = typemin(String)
 
 ## thisind, nextind ##
 
-@propagate_inbounds thisind(s::String, i::Int) = _thisind_str(s, i)
 
-# nothrow: i == ncodeunits(s) always satisfies the bounds check inside _thisind_str
-# (it short-circuits when i == 0, otherwise 1 ≤ i ≤ n).
-@assume_effects :nothrow lastindex(s::String) = thisind(s, ncodeunits(s)::Int)
-
+# The methods that use this are in substring.jl and stringview.jl.
 # s should be String, StringView, or SubString{String}
 @inline function _thisind_str(s, i::Int)
     i == 0 && return 0
@@ -403,7 +399,8 @@ const _UTF8_DFA_TABLE = let # let block rather than function doesn't pollute bas
         class_row[i]=row
     end
 
-    map(c->class_row[c+1],character_classes)
+    # Keep the table immutable so validation reads no mutable global state.
+    Tuple(map(c -> class_row[c+1], character_classes))
 end
 
 
@@ -414,7 +411,7 @@ const _UTF8_DFA_INVALID = _UTF8DFAState(10) # If the state machine is ever in th
 # The dfa step is broken out so that it may be used in other functions. The mask was calculated to work with state shifts above
 @inline _utf_dfa_step(state::_UTF8DFAState, byte::UInt8) = @inbounds (_UTF8_DFA_TABLE[byte+1] >> state) & _UTF8DFAState(0x0000001E)
 
-@inline function _isvalid_utf8_dfa(state::_UTF8DFAState, bytes::AbstractVector{UInt8}, first::Int = firstindex(bytes), last::Int = lastindex(bytes))
+@inline function _isvalid_utf8_dfa(state::_UTF8DFAState, bytes::AbstractVector{UInt8}, first = firstindex(bytes), last = lastindex(bytes))
     for i = first:last
        @inbounds state = _utf_dfa_step(state, bytes[i])
     end
@@ -455,25 +452,22 @@ function byte_string_classify(bytes::AbstractVector{UInt8})
     return _byte_string_classify_nonascii(bytes,start,last)
 end
 
-function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first::Int, last::Int)
+function _byte_string_classify_nonascii(bytes::AbstractVector{UInt8}, first, last)
     chunk_size = 256
 
     start = first
-    stop = min(last,first + chunk_size - 1)
     state = _UTF8_DFA_ACCEPT
     while start <= last
-        # try to process ascii chunks
-        while state == _UTF8_DFA_ACCEPT
-            _isascii(bytes,start,stop) || break
-            (start = start + chunk_size) <= last || break
-            stop = min(last,stop + chunk_size)
+        # The vector's indices may be unsigned or offset. Clip the last
+        # chunk even if adding its width wrapped around.
+        stop = start + (chunk_size - 1)
+        (stop < start || stop > last) && (stop = last)
+        if state != _UTF8_DFA_ACCEPT || !_isascii(bytes, start, stop)
+            state = _isvalid_utf8_dfa(state, bytes, start, stop)
+            state == _UTF8_DFA_INVALID && return 0
         end
-        # Process non ascii chunk
-        state = _isvalid_utf8_dfa(state,bytes,start,stop)
-        state == _UTF8_DFA_INVALID && return 0
-
-        start = start + chunk_size
-        stop = min(last,stop + chunk_size)
+        stop == last && break
+        start = stop + 1
     end
     return ifelse(state == _UTF8_DFA_ACCEPT,2,0)
 end
@@ -489,9 +483,17 @@ is_valid_continuation(c) = c & 0xc0 == 0x80
 
 @inline function iterate(s::Union{String, StringView}, i::Int=firstindex(s))
     (i % UInt) - 1 < ncodeunits(s) || return nothing
+    return _iterate_utf8(s, i)
+end
+
+@inline function _iterate_utf8(s, i::Int)
     b = @inbounds codeunit(s, i)
     u = UInt32(b) << 24
     between(b, 0x80, 0xf7) || return reinterpret(Char, u), i+1
+    # Keep the slice offset and limit in registers on the multibyte path.
+    if !(s isa Union{String, StringView})
+        return @inline iterate_continued(s, i, u)
+    end
     return @noinline iterate_continued(s, i, u)
 end
 
@@ -519,7 +521,9 @@ function iterate_continued(s, i::Int, u::UInt32)
     return reinterpret(Char, u), i
 end
 
-@propagate_inbounds function getindex(s::Union{String, StringView}, i::Int)
+@propagate_inbounds getindex(s::Union{String, StringView}, i::Int) = _getindex_utf8(s, i)
+
+@propagate_inbounds function _getindex_utf8(s, i::Int)
     b = codeunit(s, i)
     u = UInt32(b) << 24
     between(b, 0x80, 0xf7) || return reinterpret(Char, u)
@@ -643,8 +647,6 @@ end
 
 isvalid(s::String, i::Int) = checkbounds(Bool, s, i) && thisind(s, i) == i
 
-# `isascii(::AbstractVector)` reduces to `@inbounds codeunit(::String, ::Int)`, total.
-isascii(s::String) = @assume_effects :nothrow :foldable isascii(codeunits(s))
 
 # don't assume effects for general integers since we cannot know their implementation
 @assume_effects :foldable repeat(c::Char, r::BitInteger) = @invoke repeat(c::Char, r::Integer)

@@ -53,9 +53,8 @@ Char
 
 @constprop :aggressive (::Type{T})(x::Number) where {T<:AbstractChar} = T(UInt32(x)::UInt32)
 @constprop :aggressive AbstractChar(x::Number) = Char(x)
-@constprop :aggressive (::Type{T})(x::AbstractChar) where {T<:Union{Number,AbstractChar}} = T(codepoint(x))
+@constprop :aggressive (::Type{T})(x::AbstractChar) where {T<:Union{Number,AbstractChar}} = x isa T ? x : T(codepoint(x))
 @constprop :aggressive (::Type{T})(x::AbstractChar) where {T<:Union{Int32,Int64}} = codepoint(x) % T
-(::Type{T})(x::T) where {T<:AbstractChar} = x
 
 """
     ncodeunits(c::Char)::Int
@@ -108,12 +107,16 @@ end
 @noinline throw_invalid_char(c::AbstractChar) = throw(InvalidCharError(c))
 @noinline throw_code_point_err(u::Integer) = throw(CodePointError(u))
 
+# A multibyte sequence must have exactly as many bytes as the leading
+# byte specifies. The remaining bits of the Char are zero padding.
+@inline function _ismalformed_multibyte(u::UInt32, l1, t0)
+    (l1 < 2) | (8l1 + t0 != 32) |
+    (((u & 0x00c0c0c0) ⊻ 0x00808080) >> t0 != 0)
+end
+
 function ismalformed(c::Char)
     u = bitcast(UInt32, c)
-    l1 = leading_ones(u) << 3
-    t0 = trailing_zeros(u) & 56
-    (l1 == 8) | (l1 + t0 > 32) |
-    (((u & 0x00c0c0c0) ⊻ 0x00808080) >> t0 != 0)
+    !isascii(c) & _ismalformed_multibyte(u, leading_ones(u), trailing_zeros(u) & 56)
 end
 
 @inline is_overlong_enc(u::UInt32) = (u >> 25 == 0x60) | (u >> 21 == 0x0704) | (u >> 20 == 0x0f08)
@@ -158,12 +161,10 @@ isoverlong(c::AbstractChar) = false
 @constprop :aggressive function UInt32(c::Char)
     # TODO: use optimized inline LLVM
     u = bitcast(UInt32, c)
-    u < 0x80000000 && return u >> 24
+    isascii(c) && return u >> 24
     l1 = leading_ones(u)
     t0 = trailing_zeros(u) & 56
-    (l1 == 1) | (8l1 + t0 > 32) |
-    (((u & 0x00c0c0c0) ⊻ 0x00808080) >> t0 != 0) &&
-        throw_invalid_char(c)
+    _ismalformed_multibyte(u, l1, t0) && throw_invalid_char(c)
     u &= 0xffffffff >> l1
     u >>= t0
     ((u & 0x0000007f) >> 0) | ((u & 0x00007f00) >> 2) |

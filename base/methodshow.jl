@@ -11,13 +11,14 @@ function strip_gensym(sym)
 end
 
 function argtype_decl(env, n, @nospecialize(sig::DataType), i::Int, nargs, isva::Bool) # -> (argname, argtype)
-    t = unwrapva(sig.parameters[min(i, end)])
+    params = getfield(sig, :parameters)
+    t = unwrapva(params[min(i, end)])
     if i == nargs && isva
-        va = sig.parameters[end]
+        va = params[end]
         if isvarargtype(va) && (!isdefined(va, :N) || !isa(va.N, Int))
             t = va
         else
-            ntotal = length(sig.parameters)
+            ntotal = length(params)
             isvarargtype(va) && (ntotal += va.N - 1)
             t = Vararg{t,ntotal-nargs+1}
         end
@@ -56,8 +57,8 @@ function arg_decl_parts(m::Method, html=false)
     tv = Any[]
     sig = m.sig
     while isa(sig, UnionAll)
-        push!(tv, sig.var)
-        sig = sig.body
+        push!(tv, getfield(sig, :var))
+        sig = getfield(sig, :body)
     end
     file, line = updated_methodloc(m)
     argnames = method_argnames(m)
@@ -68,10 +69,10 @@ function arg_decl_parts(m::Method, html=false)
         end
         decls = Tuple{String,String}[argtype_decl(show_env, argnames[i], sig, i, m.nargs, m.isva)
                     for i = 1:m.nargs]
-        decls[1] = ("", sprint(show_signature_function, unwrapva(sig.parameters[1]), false, decls[1][1], html,
+        decls[1] = ("", sprint(show_signature_function, unwrapva(getfield(sig, :parameters)[1]), false, decls[1][1], html,
                                context = show_env))
     else
-        decls = Tuple{String,String}[("", "") for _ = 1:length(sig.parameters::SimpleVector)]
+        decls = Tuple{String,String}[("", "") for _ = 1:length(getfield(sig, :parameters)::SimpleVector)]
     end
     return tv, decls, file, line
 end
@@ -80,7 +81,7 @@ end
 function kwarg_decl(m::Method, kwtype = nothing; world::UInt=get_world_counter())
     if !(m.sig === Tuple || m.sig <: Tuple{Core.Builtin, Vararg}) # OpaqueClosure or Builtin
         kwtype = typeof(Core.kwcall)
-        sig_params = (unwrap_unionall(m.sig)::DataType).parameters
+        sig_params = getfield(unwrap_unionall(m.sig)::DataType, :parameters)
         sig = rewrap_unionall(Tuple{kwtype, NamedTuple, sig_params...}, m.sig)
         kwli = ccall(:jl_methtable_lookup, Any, (Any, UInt), sig, world)
         if kwli === nothing
@@ -328,7 +329,7 @@ function _modulecolor(method::Method)
     # method table is shared, we now need to distinguish "primary" methods by trying to
     # check if there is a primary `DataType` to identify it with. c.f. how `jl_method_def`
     # would derive this same information (for the name).
-    ft = argument_datatypename((unwrap_unionall(method.sig)::DataType).parameters[1])
+    ft = argument_datatypename(getfield(unwrap_unionall(method.sig)::DataType, :parameters)[1])
     if ft === nothing || parentmodule(method) === ft.module !== Core
         return nothing
     end

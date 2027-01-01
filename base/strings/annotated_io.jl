@@ -34,10 +34,7 @@ annotate!(io::AnnotatedIOBuffer, range::UnitRange{Int}, label::Symbol, @nospecia
 
 function write(io::AnnotatedIOBuffer, astr::Union{AnnotatedString, SubString{<:AnnotatedString}})
     astr = AnnotatedString(astr)
-    offset = position(io.io)
-    eof(io) || _clear_annotations_in_region!(io.annotations, offset+1:offset+ncodeunits(astr))
-    _insert_annotations!(io, astr.annotations)
-    write(io.io, String(astr))
+    _write_annotated(io, String(astr), astr.annotations, 0)
 end
 
 write(io::AnnotatedIOBuffer, c::AnnotatedChar) =
@@ -48,14 +45,23 @@ write(io::AnnotatedIOBuffer, s::StringViewAndSub) = write(io.io, s)::Int
 write(io::AnnotatedIOBuffer, b::UInt8) = write(io.io, b)
 
 function write(dest::AnnotatedIOBuffer, src::AnnotatedIOBuffer)
-    destpos = position(dest)
-    isappending = eof(dest)
-    srcpos = position(src)
-    nb = write(dest.io, src.io)
-    isappending || _clear_annotations_in_region!(dest.annotations, destpos:destpos+nb)
-    srcannots = [@inline(setindex(annot, max(1 + srcpos, first(annot.region)):last(annot.region), :region))
-                 for annot in src.annotations if first(annot.region) >= srcpos]
-    _insert_annotations!(dest, srcannots, destpos - srcpos)
+    _write_annotated(dest, src.io, src.annotations, position(src))
+end
+
+function _write_annotated(dest, data, annots, srcpos)
+    destpos = position(dest) + (dest.io.append ? bytesavailable(dest.io) : 0)
+    isappending = dest.io.append || eof(dest)
+    size = data isa String ? ncodeunits(data) : filesize(data)
+    nb = write(dest.io, data)
+    # A whole copy preserves even empty annotations.
+    if srcpos != 0 || nb != size
+        nb == 0 && return nb
+        copied = srcpos+1:srcpos+nb
+        annots = [@inline(setindex(annot, intersect(annot.region, copied), :region))
+                  for annot in annots if last(annot.region) > srcpos && first(annot.region) <= srcpos+nb]
+    end
+    isappending || nb == 0 || _clear_annotations_in_region!(dest.annotations, destpos+1:destpos+nb)
+    _insert_annotations!(dest, annots, destpos - srcpos)
     nb
 end
 
@@ -233,11 +239,9 @@ _insert_annotations!(io::AnnotatedIOBuffer, newannots::Vector{RegionAnnotation},
 
 # String replacement
 
-# REVIEW: For some reason the `Core.kwcall` indirection seems to cause a
-# substantial slowdown here. If we remove `; count` from the signature
-# and run the sample code above in `_insert_annotations!`, the runtime
-# drops from ~4400ns to ~580ns (~7x faster). I cannot guess why this is.
-function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; count = typemax(Int))
+# Keep the replacement tuple concrete through the keyword wrapper so that
+# each match need not box the input and patterns again.
+function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Vararg{Pair,N}; count = typemax(Int)) where {N}
     if count == 0 || isempty(pat_f)
         write(out, str)
         return out

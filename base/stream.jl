@@ -948,10 +948,12 @@ function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int)
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
+    # Large direct reads bypass the buffer, losing bytes needed by reset.
+    marked = ismarked(sbuf)
+    if nb <= SZ_UNBUFFERED_IO || marked
         wait_locked(s, sbuf, nb)
     end
-    if bytesavailable(sbuf) >= nb
+    if bytesavailable(sbuf) >= nb || marked
         nread = readbytes!(sbuf, a, nb)
     else
         initsize = length(a)
@@ -971,10 +973,13 @@ function readbytes!(s::LibuvStream, a::Vector{UInt8}, nb::Int)
     return nread
 end
 
+# Keep the marked data for reset. Otherwise transfer ownership as usual.
+_read_buffer(buf::IOBuffer) = ismarked(buf) ? read(buf) : take!(buf)
+
 function read(stream::LibuvStream)
     wait_readnb(stream, typemax(Int))
     iolock_begin()
-    bytes = take!(stream.buffer)
+    bytes = _read_buffer(stream.buffer)
     iolock_end()
     return bytes
 end
@@ -996,7 +1001,7 @@ function unsafe_read(s::LibuvStream, p::Ptr{UInt8}, nb::UInt)
         end
     end
 
-    if nb <= SZ_UNBUFFERED_IO # Under this limit we are OK with copying the array from the stream's buffer
+    if nb <= SZ_UNBUFFERED_IO || ismarked(sbuf)
         wait_locked(s, sbuf, Int(nb))
     end
     if bytesavailable(sbuf) >= nb
@@ -1034,7 +1039,7 @@ function readavailable(this::LibuvStream)
     iolock_begin()
     buf = this.buffer
     @assert buf.seekable == false "buffer should not be seekable"
-    bytes = take!(buf)
+    bytes = _read_buffer(buf)
     iolock_end()
     return bytes
 end
@@ -1533,13 +1538,7 @@ unmark(x::LibuvStream)   = unmark(x.buffer)
 reset(x::LibuvStream)    = reset(x.buffer)
 ismarked(x::LibuvStream) = ismarked(x.buffer)
 
-function peek(s::LibuvStream, ::Type{T}) where T
-    mark(s)
-    try read(s, T)
-    finally
-        reset(s)
-    end
-end
+_peek(s::LibuvStream, arg::A) where A = _peek(s, arg, s.buffer)
 
 # BufferStream's are non-OS streams, backed by a regular IOBuffer
 mutable struct BufferStream <: LibuvStream
@@ -1599,7 +1598,7 @@ function readavailable(this::BufferStream)
         wait_readnb(this, 1)
         buf = this.buffer
         @assert buf.seekable == false "buffer should not be seekable"
-        take!(buf)
+        _read_buffer(buf)
     end
     return bytes
 end
@@ -1607,7 +1606,7 @@ end
 function read(stream::BufferStream)
     bytes = lock(stream.cond) do
         wait_close(stream)
-        take!(stream.buffer)
+        _read_buffer(stream.buffer)
     end
     return bytes
 end

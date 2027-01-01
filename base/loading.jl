@@ -3672,6 +3672,7 @@ actually evaluates `mapexpr(expr)`.  If it is omitted, `mapexpr` defaults to [`i
 """
 function include_string(mapexpr::Function, mod::Module, code::AbstractString,
                         filename::AbstractString="string")
+    filename = String(filename)
     loc = LineNumberNode(1, filename)
     try
         s = Meta.parseall(code; filename, mod, type=Syntax)

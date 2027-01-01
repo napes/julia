@@ -201,6 +201,106 @@ end
     end
 end
 
+struct PrefixBytes <: AbstractVector{UInt8}
+    data::Vector{UInt8}
+    reads::Vector{Int}
+end
+Base.size(b::PrefixBytes) = (push!(b.reads, 0); size(b.data))
+Base.getindex(b::PrefixBytes, i::Int) = (push!(b.reads, i); b.data[i])
+
+@testset "Prefix checks use the buffer's read order" begin
+    b = PrefixBytes(Vector{UInt8}("α"), Int[])
+    io = IOBuffer(b)
+    mark(io)
+    for (p, result, reads) in (('α', true, [1,2,2]), ("α", true, [1,2]),
+                               ("αz", false, [1,2]), ("", true, Int[]))
+        empty!(b.reads)
+        @test startswith(io, p) == result
+        @test b.reads == reads
+        @test position(io) == 0 && ismarked(io)
+    end
+end
+
+struct PrefixPipe <: Base.AbstractPipe
+    out::IOBuffer
+end
+Base.pipe_reader(io::PrefixPipe) = io.out
+
+struct UppercasePipe <: Base.AbstractPipe
+    out::IOBuffer
+end
+Base.pipe_reader(p::UppercasePipe) = p.out
+Base.read(p::UppercasePipe, ::Type{UInt8}) = UInt8(uppercase(Char(read(p.out, UInt8))))
+function Base.readbytes!(p::UppercasePipe, b::AbstractVector{UInt8}, n=length(b))
+    nr = readbytes!(p.out, b, n)
+    for i in 1:nr
+        b[i] = UInt8(uppercase(Char(b[i])))
+    end
+    return nr
+end
+
+@testset "Prefix checks respect pipe reads" begin
+    p = UppercasePipe(IOBuffer("xab"))
+    mark(p)
+    read(p, UInt8)
+    @test startswith(p, 'A')
+    @test startswith(p, "AB")
+    @test !startswith(p, 'a')
+    @test !startswith(p, "ab")
+    @test position(p.out) == 1
+    @test reset(p) == 0
+    @test String(read(p, 3)) == "XAB"
+end
+
+
+@testset "startswith on streams" begin
+    let pipe = PrefixPipe(IOBuffer("abcd"))
+        mark(pipe.out)
+        @test startswith(pipe, "abc")
+        # An unknown pipe can transform its input. Allow the read buffer as in read(pipe, 3).
+        @test (@allocations startswith(pipe, "abc")) <= 2
+        ctx = IOContext(pipe.out)
+        @test startswith(ctx, "abc")
+        @test (@allocations startswith(ctx, "abc")) == 0
+        @test position(pipe.out) == 0
+        @test ismarked(pipe.out)
+    end
+    for v in (0x61:0x01:0x64, 0x00:0x04, 0xff:0xff)
+        io = IOBuffer(v)
+        mark(io)
+        @test startswith(io, "")
+        @test startswith(io, 'a') == (first(v) == 0x61)
+        @test startswith(io, "ab") == (first(v) == 0x61)
+        @test position(io) == 0
+        seekend(io)
+        @test startswith(io, "")
+        @test !startswith(io, 'a')
+        @test position(io) == length(v)
+        @test ismarked(io)
+    end
+    for io in (IOBuffer("xéa"), Base.PipeBuffer(Vector{UInt8}(codeunits("xéa"))))
+        mark(io)
+        read(io, Char)
+        for p in ("é", "éa", "éab", "\xc3", Base.StringView(UInt8[0xc3,0xa9]))
+            @test startswith(io, p) == (ncodeunits(p) <= 3)
+            @test bytesavailable(io) == 3
+        end
+        reset(io)
+        @test read(io, String) == "xéa"
+    end
+    io = IOBuffer("")
+    for prefix in ('x', ('x', 'y'), ['x'], Set(['x']), "x", "")
+        @test startswith(io, prefix) == startswith("", prefix)
+        @test position(io) == 0
+        @test !ismarked(io)
+    end
+    io = IOBuffer(read=false)
+    for prefix in ('x', "x")
+        @test_throws ArgumentError startswith(io, prefix)
+        @test !ismarked(io)
+    end
+end
+
 @testset "SubStrings and Views" begin
     x = "abcdefg"
     @testset "basic unit range" begin
@@ -242,6 +342,15 @@ end
         @test raw_substring(s, 3, 3) == "cde"
         @test raw_substring(s, 5, 4) == String(codeunits(s)[5:8])
         @test raw_substring(s, 11, 1) == String(codeunits(s)[11:11])
+        @test_throws BoundsError SubString(s)[typemax(UInt)]
+        for parent in ("aα€🍐", StringView(codeunits("aα€🍐"))), i in 1:ncodeunits(parent), j in i:ncodeunits(parent)
+            part = raw_substring(parent, i, j-i+1)
+            owned = String(part)
+            @test collect(part) == collect(owned)
+            @test collect(Iterators.reverse(part)) == reverse(collect(owned))
+            @test part[1] == owned[1]
+            @test part[1:lastindex(part)] == owned
+        end
         @test raw_substring(s, 1, 2) isa SubString{String}
         @test raw_substring(raw_substring(s, 2, 8), 1, 3) isa SubString{String}
 
@@ -627,6 +736,18 @@ end
     # Issue #11203
     @test isvalid(String, UInt8[]) == true == isvalid("")
 
+    v = view(UInt8[65], UInt(1):UInt(1))
+    effects = Base.infer_effects(isvalid, (Type{String}, typeof(v)))
+    @test Core.Compiler.is_inaccessiblemem_or_argmemonly(effects)
+
+    # Views can have non-Int axes. Exercise short inputs, a character across
+    # a chunk boundary and a long ASCII prefix before the first UTF-8 byte.
+    for T in (UInt, Int128), n in (0, 255, 1791)
+        bytes = [fill(0x61, n); 0xe0; 0xa0; 0x80]
+        @test isvalid(String, view(bytes, T(1):T(n + 3)))
+        @test !isvalid(String, view(bytes, T(1):T(n + 2)))
+    end
+
     # Check UTF-8 characters
     # Check ASCII range (true),
     # then single continuation bytes and lead bytes with no following continuation bytes (false)
@@ -834,6 +955,15 @@ function getData(dic)
         "," * getString(dic,"") * "," * getString(dic,"") * "," * getString(dic,"")
 end
 @test getData(Dict()) == ",,,,,,,,,,,,,,,,,,"
+
+# provisional, crutcher/verne#3163
+@testset "`one` of a string view is an empty string, and `oneunit` needs its own type" begin
+    s = Base.StringView(view(UInt8['a', 'b'], 1:2))
+    @test one(s) == ""
+    @test one(s) * s == s * one(s) == s
+    @test_throws MethodError oneunit(s)
+    @test_throws MethodError oneunit(SubString("ab", 1, 1))
+end
 
 @testset "thisind" begin
     let strs = Any["∀α>β:α+1>β", s"∀α>β:α+1>β",
@@ -1218,7 +1348,29 @@ end
 @testset "issue #64633: showerror with truncated SubString" begin
     s = Base.raw_substring("Hello, Bjørn!", 11, 4)
     err = StringIndexError(s, 1)
-    @test sprint(showerror, err) == "StringIndexError: invalid index [1]"
+    @test s[1] == '\xb8'
+    @test sprint(showerror, err) == "StringIndexError: invalid index [1], valid nearby indices [1]=>'\\xb8', [2]=>'r'"
+end
+
+@testset "length of a SubString that starts inside a character" begin
+    # as many characters as iteration gives, like a `String` with the same code units
+    for s in ("é", "aé∀𝄞!", "∀\x80\xf0\x9f", "\xf8\x80\x80a"), i in 2:ncodeunits(s)
+        n = ncodeunits(s) - i + 1
+        t = String(codeunits(s)[i:end])
+        for ss in (Base.raw_substring(s, i, n), Base.raw_substring(Base.StringView(codeunits(s)), i, n))
+            @test ss == t
+            @test length(ss) == length(t)
+            @test collect(ss) == [c for c in ss] == collect(t)
+            # both promise the compiler not to throw
+            @test textwidth(ss) == textwidth(t)
+            for c in ('a', first(t), '𝄞')
+                @test (c in ss) == (c in t)
+            end
+            @test collect(eachindex(ss)) == collect(eachindex(t))
+            @test collect(Iterators.reverse(ss)) == reverse(collect(t))
+            @test collect(Iterators.reverse(eachindex(ss))) == reverse(collect(eachindex(t)))
+        end
+    end
 end
 
 @testset "summary" begin
@@ -1627,4 +1779,50 @@ end
     @test Base.dataids(codeunits(ss)) === ()
     @test !Base.mightalias(dest, codeunits(ss))
     @test copyto!(zeros(UInt8, 5), codeunits(ss)) == Vector{UInt8}(codeunits(ss))
+end
+
+# With more than three methods for an abstract type, a call has the type `Any`
+@testset "Inferred types for an abstract string" begin
+    infer(f, types...) = Base.infer_return_type((x...) -> f(x...), Tuple{types...})
+    S = AbstractString
+    # other tests add methods of `lastindex` for their own strings, so count those of Base,
+    # and of `thisind`, which it calls.
+    ms = (methods(lastindex, (S,)), methods(thisind, (S, Int)))
+    @test all(m -> count(x -> parentmodule(x) === Base, m) <= 3, ms)
+    if all(m -> length(m) <= 3, ms)
+        @test infer(lastindex, S) === Int
+        @test infer(lastindex, Base.AnnotatedString) === Int
+    end
+    # `sizeof` of an `AbstractString` is inferred (crutcher/verne#1014)
+    @test infer(sizeof, S) === Int
+    @test infer(isascii, S) === Bool
+    @test infer(Symbol, S) === Symbol
+    @test infer(typemin, S) <: S
+    @test infer(startswith, Any, AbstractChar) === Bool
+    @test infer(Char, AbstractChar) === Char
+    for f in (occursin, contains, startswith, endswith)
+        @test infer(f, S, S) === Bool
+    end
+    @test infer(occursin, AbstractChar, S) === Bool
+    for f in (strip, lstrip, rstrip, chomp, chop)
+        @test infer(f, S) <: Union{S, SubString}
+    end
+    @test infer(SubString, S, Int, Int) <: SubString
+
+    # the merged methods give what each one gave
+    v = b"xabcy"
+    for s in Any["abc", SubString("xabcy", 2, 4), Base.StringView(Vector(b"abc")),
+                 SubString(Base.StringView(Vector(v)), 2, 4), lazy"a$('b')c", GenericString("abc")]
+        @test lastindex(s) === 3
+        @test [thisind(s, i) for i in 0:4] == 0:4
+        @test_throws BoundsError thisind(s, -1)
+        @test_throws BoundsError thisind(s, 5)
+        @test isascii(s) === true
+        @test Symbol(s) === :abc
+        @test SubString(SubString(s, 1, 3), 2, 3) == "bc"
+        @test codeunits(SubString(String(s), 2, 3)) == b"bc"
+    end
+    @test thisind("a∀", 4) === thisind(SubString("a∀b", 1, 2), 3) === 2
+    @test lastindex("a∀") === lastindex(SubString("a∀")) === lastindex(lazy"a∀") === 2
+    @test !isascii("a∀") && !isascii(SubString("a∀"))
 end

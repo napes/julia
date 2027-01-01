@@ -832,3 +832,12 @@ eltype(::Type{Cmd}) = eltype(fieldtype(Cmd, :exec))
 for f in (:iterate, :getindex)
     @eval $f(cmd::Cmd, i) = $f(cmd.exec, i)
 end
+
+_surely_eof(io::Union{GenericIOBuffer,DevNull}) = eof(io)
+_surely_eof(io::Union{Pipe,Process,ProcessChain,IOContext,AnnotatedIOBuffer}) = _surely_eof(pipe_reader(io)::IO)
+_surely_eof(s::BufferStream) = !isopen(s) && bytesavailable(s) == 0
+_surely_eof(s::Union{PipeEndpoint,TTY}) = _surely_ended(s)
+_surely_ended(s::LibuvStream) = s.status in (StatusClosing, StatusClosed, StatusEOF) && s.readerror === nothing && bytesavailable(s) == 0
+_surely_eof(f::Filesystem.File) = isopen(f) && isfile(stat(f)) && eof(f)
+_surely_eof(s::IOStream) = !islocked(s.lock) && bytesavailable(s) == 0 &&
+    (!isopen(s) || isfile(stat(s)) && position(s) >= filesize(stat(s)) && eof(s))

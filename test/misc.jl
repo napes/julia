@@ -1306,6 +1306,19 @@ end
 
 @kwdef struct Test27970Empty end
 
+@kwdef struct KwdefSameName
+    KwdefSameName = identity
+end
+@kwdef struct KwdefSameNameParam{T}
+    KwdefSameNameParam::T
+end
+@testset "@kwdef with a field named like the type" begin
+    @test KwdefSameName() === KwdefSameName(identity)
+    @test KwdefSameName(KwdefSameName=1).KwdefSameName === 1
+    @test KwdefSameNameParam(KwdefSameNameParam=3) === KwdefSameNameParam(3)
+    @test KwdefSameNameParam{Float64}(KwdefSameNameParam=3) === KwdefSameNameParam{Float64}(3)
+end
+
 @testset "No default values in @kwdef" begin
     @test Test27970Typed(a=1) == Test27970Typed(1, "hi")
     # Implicit type conversion (no assertion on kwarg)

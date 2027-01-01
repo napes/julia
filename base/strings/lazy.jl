@@ -102,7 +102,6 @@ function String(l::LazyString)
 end
 
 hash(s::LazyString, h::UInt64) = hash(String(s), h)
-lastindex(s::LazyString) = lastindex(String(s))
 iterate(s::LazyString) = iterate(String(s))
 iterate(s::LazyString, i::Integer) = iterate(String(s), i)
 isequal(a::LazyString, b::LazyString) = isequal(String(a), String(b))

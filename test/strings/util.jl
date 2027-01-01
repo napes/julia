@@ -197,7 +197,90 @@ end
     end
 end
 
+struct EmptyHexText <: AbstractString
+    reads::Base.RefValue{Int}
+end
+Base.ncodeunits(::EmptyHexText) = 0
+Base.codeunit(::EmptyHexText) = UInt8
+Base.codeunit(s::EmptyHexText, i::Integer) = throw(BoundsError(s, i))
+Base.isvalid(::EmptyHexText, i::Int) = false
+Base.iterate(s::EmptyHexText, i::Int=1) = (s.reads[] += 1; nothing)
+
+@testset "Decoding empty text needs no iterator read" begin
+    s = EmptyHexText(Ref(0))
+    @test hex2bytes(s) == UInt8[]
+    @test iszero(s.reads[])
+end
+
+# One 'a' stored in N code units. Only the first byte starts a character.
+struct PaddedCharString{N} <: AbstractString
+    checks::Base.RefValue{Int}
+end
+Base.ncodeunits(::PaddedCharString{N}) where N = N
+Base.codeunit(::PaddedCharString) = UInt8
+Base.codeunit(s::PaddedCharString, i::Integer) = (checkbounds(s, i); i == 1 ? 0x61 : 0x80)
+Base.isvalid(s::PaddedCharString, i::Int) = (s.checks[] += 1; i == 1)
+Base.lastindex(::PaddedCharString) = 1
+function Base.nextind(s::PaddedCharString, i::Int)
+    i == 0 && return 1
+    checkbounds(s, i)
+    ncodeunits(s) + 1
+end
+function Base.iterate(s::PaddedCharString, i::Int=1)
+    i == ncodeunits(s) + 1 && return nothing
+    checkbounds(s, i)
+    i == 1 || throw(StringIndexError(s, i))
+    ('a', ncodeunits(s) + 1)
+end
+
+@testset "Splitting does not scan backwards over the final character" begin
+    function checks(n)
+        s = PaddedCharString{n}(Ref(0))
+        @test ncodeunits(only(split(s, ','))) == n
+        return s.checks[]
+    end
+    @test checks(16) == checks(1024)
+end
+
+struct TracedBytes <: AbstractVector{UInt8}
+    bytes::Vector{UInt8}
+    calls::Vector{Symbol}
+end
+Base.size(v::TracedBytes) = (length(v),)
+Base.getindex(v::TracedBytes, i::Int) = v.bytes[i]
+Base.length(v::TracedBytes) = (push!(v.calls, :length); length(v.bytes))
+Base.codeunits(s::StringView{TracedBytes}) = (push!(s.data.calls, :codeunits); s.data)
+
+@testset "startswith on a short buffer" begin
+    calls = Symbol[]
+    prefix = StringView(TracedBytes([0x61, 0x62], calls))
+    empty!(calls)
+    @test !startswith(IOBuffer("a"), prefix)
+    @test calls == [:length, :codeunits, :length]
+    empty!(calls)
+    @test_throws ArgumentError startswith(IOBuffer(read=false), prefix)
+    @test calls == [:length]
+end
+
+@testset "startswith on a buffer backed by a custom vector" begin
+    calls = Symbol[]
+    io = IOBuffer(TracedBytes([0x61, 0x62], calls))
+    empty!(calls)
+    @test startswith(io, "ab")
+    @test startswith(io, 'a')
+    @test isempty(calls)
+    @test position(io) == 0
+end
+
 @testset "rsplit/split" begin
+    # The final field uses the string's last index without scanning backwards.
+    calls = Symbol[]
+    s = StringView(TracedBytes(UInt8[], calls))
+    empty!(calls)
+    field = first(eachsplit(s, ','))
+    @test calls == fill(:length, 4)
+    @test isempty(field)
+
     @test split("foo,bar,baz", 'x') == ["foo,bar,baz"]
     @test split("foo,bar,baz", ',') == ["foo","bar","baz"]
     @test split("foo,bar,baz", ",") == ["foo","bar","baz"]
@@ -269,6 +352,10 @@ end
 
     # zero-width splits
     @test split("", "") == rsplit("", "") == [""]
+    @test split("", ""; keepempty=false) == rsplit("", ""; keepempty=false) == []
+    @test rsplit("", ""; limit=2, keepempty=false) == []
+    @test collect(eachrsplit("", ""; keepempty=false)) == []
+    @test rsplit(SubString("abc", 2, 1), ""; keepempty=false) == []
     @test split("abc", "") == rsplit("abc", "") == ["a","b","c"]
     @test rsplit("abc", "", limit=2) == ["ab","c"]
     @test rsplit("", "//") == [""]
@@ -743,6 +830,12 @@ end
     @test typeof(bin_val) == Array{UInt8, 1}
     @test length(bin_val) == 2
 
+    # A zero-dimensional CartesianIndex has length zero and forbids iteration.
+    dest = UInt8[]
+    @test hex2bytes(CartesianIndex()) == dest
+    @test hex2bytes!(dest, CartesianIndex()) === dest
+    @test_throws ArgumentError hex2bytes!(UInt8[0], CartesianIndex())
+
     # all valid hex chars
     @test "0123456789abcdefabcdef" == bytes2hex(hex2bytes("0123456789abcdefABCDEF"))
 
@@ -760,7 +853,10 @@ end
         @test hex2bytes("0123456789abcdefABCDEF") == hex2bytes(arr)
         @test_throws ArgumentError hex2bytes!(arr1, b"") # incorrect arr1 length
         @test hex2bytes(b"") == UInt8[]
-        @test hex2bytes(view(b"012345",1:6)) == UInt8[0x01,0x23,0x45]
+        for T in (Int, UInt, Int128)
+            @test hex2bytes(view(b"012345", T(1):T(6))) == UInt8[0x01,0x23,0x45]
+            @test_throws ArgumentError hex2bytes(view(b"012345", T(1):T(5)))
+        end
         @test begin
             s = view(b"012345ab",1:6)
             d = view(zeros(UInt8, 10),1:3)
@@ -810,4 +906,133 @@ end
     B = "A language called Julialang"
     @test endswith(A, split(B, ' ')[end])
     @test endswith(A, 'g')
+end
+
+struct FoldingPipe <: Base.AbstractPipe
+    buf::IOBuffer
+end
+Base.pipe_reader(p::FoldingPipe) = p.buf
+Base.read(p::FoldingPipe, ::Type{Char}) = uppercase(read(p.buf, Char))
+Base.read(p::FoldingPipe, n::Integer) = map(b -> UInt8(uppercase(Char(b))), read(p.buf, n))
+
+# Keeps a position of its own beside that of its reader
+mutable struct CountingPipe <: Base.AbstractPipe
+    io::IOBuffer
+    count::Int
+    saved::Int
+end
+Base.pipe_reader(p::CountingPipe) = p.io
+Base.mark(p::CountingPipe) = (p.saved = p.count; mark(p.io))
+Base.reset(p::CountingPipe) = (p.count = p.saved; reset(p.io))
+Base.read(p::CountingPipe, ::Type{Char}) = (p.count += 1; read(p.io, Char))
+Base.read(p::CountingPipe, n::Integer) = (p.count += n; read(p.io, n))
+
+struct PrefixReader <: Base.AbstractPipe
+    io::IO
+end
+Base.pipe_reader(p::PrefixReader) = p.io
+
+# Has a reader that cannot be marked
+mutable struct SeekingBytes <: IO
+    data::Vector{UInt8}
+    pos::Int
+end
+mutable struct SeekingPipe <: Base.AbstractPipe
+    src::SeekingBytes
+    marked::Int
+end
+Base.pipe_reader(p::SeekingPipe) = p.src
+Base.mark(p::SeekingPipe) = (p.marked = p.src.pos)
+Base.reset(p::SeekingPipe) = (p.src.pos = p.marked)
+Base.read(p::SeekingPipe, ::Type{Char}) = Char(only(read(p, 1)))
+function Base.read(p::SeekingPipe, n::Integer)
+    out = p.src.data[p.src.pos:min(end, p.src.pos + n - 1)]
+    p.src.pos += length(out)
+    return out
+end
+
+@testset "prefix checks put a pipe back by its own mark and reset" begin
+    p = CountingPipe(IOBuffer("abc"), 10, -1)
+    for prefix in ('a', "ab", "", "abcd")
+        @test startswith(p, prefix) == (prefix != "abcd")
+        @test p.count == 10
+        @test position(p.io) == 0
+    end
+    p = SeekingPipe(SeekingBytes(Vector{UInt8}("hello"), 2), 1)
+    @test startswith(p, 'e')
+    @test startswith(p, "ell")
+    @test p.src.pos == 2
+    # and keep the mark of the caller
+    mktemp() do path, file
+        write(path, "xabc")
+        stream = Base.BufferStream()
+        write(stream, "xabc")
+        closewrite(stream)
+        for io in (IOBuffer("xabc"), file, stream), wrap in (PrefixReader, PrefixReader ∘ PrefixReader)
+            p = wrap(io)
+            io === file && seekstart(file)
+            mark(p)
+            read(p, UInt8)
+            @test startswith(p, 'a')
+            @test startswith(p, "ab")
+            @test !startswith(p, "abcd")
+            @test reset(p) == 0
+            @test read(p, String) == "xabc"
+            io isa IOBuffer && seekstart(io)
+            io === stream && break
+        end
+    end
+    # an IOContext reads the bytes of its pipe, not its characters
+    p = IOContext(FoldingPipe(IOBuffer("ab")))
+    @test startswith(p, 'a') == (peek(p, Char) == 'a')
+    @test position(p.io.buf) == 0
+end
+
+struct TracedChars <: AbstractVector{Char}
+    indices::Vector{Int}
+end
+Base.size(::TracedChars) = (2,)
+Base.getindex(s::TracedChars, i::Int) = (push!(s.indices, i); ('A', 'a')[i])
+
+@testset "prefix checks read through transforming pipes" begin
+    io = FoldingPipe(IOBuffer("ab"))
+    prefix = TracedChars(Int[])
+    @test startswith(io, prefix)
+    @test prefix.indices == [1]
+    @test startswith(io, 'A')
+    @test !startswith(io, 'a')
+    @test startswith(io, "AB")
+    @test !startswith(io, "ab")
+    @test position(io.buf) == 0
+end
+
+struct DensePrefixBytes <: DenseVector{UInt8}
+    bytes::Vector{UInt8}
+end
+Base.size(v::DensePrefixBytes) = size(v.bytes)
+Base.getindex(v::DensePrefixBytes, i::Int) = v.bytes[i]
+Base.elsize(::Type{DensePrefixBytes}) = 1
+Base.unsafe_convert(::Type{Ptr{UInt8}}, v::DensePrefixBytes) = Base.unsafe_convert(Ptr{UInt8}, v.bytes)
+const prefix_queries = Ref(0)
+Base.eltype(::Type{DensePrefixBytes}) = (prefix_queries[] += 1; UInt8)
+
+@testset "prefix checks need no storage eltype query" begin
+    io = IOBuffer(DensePrefixBytes([0x61, 0x62]))
+    prefix_queries[] = 0
+    @test startswith(io, "ab")
+    @test startswith(io, 'a')
+    @test prefix_queries[] == 0
+    @test position(io) == 0
+end
+
+struct WritingPrefix <: AbstractVector{UInt8}; io::IOBuffer; end
+Base.size(::WritingPrefix) = (2,)
+function Base.getindex(p::WritingPrefix, i::Int)
+    i == 1 && (write(seekstart(p.io), "xb"); seekstart(p.io))
+    return b"ab"[i]
+end
+@testset "startswith reads the stream before a prefix of a package's own" begin
+    io = IOBuffer(); write(io, "ax"); seekstart(io)
+    @test !startswith(io, StringView(WritingPrefix(io))) && read(io, String) == "xb"
+    @test startswith(IOBuffer("abc"), StringView(b"ab")) && !startswith(IOBuffer("a"), StringView(b"ab"))
 end

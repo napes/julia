@@ -683,6 +683,13 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
             length(cs) >= 2 || error("macrocall Expr requires a name and location around $(_first_linenode(e))")
             @mknode(;head=h, source=something(_first_linenode(e), old_src),
                     children=deleteat!(cs, 2), context)
+        elseif h in (:for, :while) && old_src isa LineNumberNode && !isempty(e.args) &&
+                (body = e.args[end]) isa Expr && body.head === :block &&
+                !isempty(body.args) && body.args[end] isa LineNumberNode
+            # The trailing line has no following statement to carry it. Keep
+            # it separately from the start line across Expr round trips.
+            meta = ImmutableDict{Symbol,Any}(:loop_end, body.args[end])
+            @mknode(;head=h, source=old_src, children=cs, context, meta)
         else
             @mknode(;head=h, source=old_src, children=cs, context)
         end
@@ -786,7 +793,8 @@ function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
         elseif h in (:for, :while) && length(out.args) > 0
             let b = out.args[end]
                 b isa Expr && b.head === :block && let sr = sourceref(s)
-                    last_lno = sr isa LineNumberNode ? sr :
+                    last_lno = sr isa LineNumberNode ?
+                        (s.meta === nothing ? sr : get(s.meta, :loop_end, sr)) :
                         LineNumberNode(source_line(sr.code, sr.last_byte),
                                        filename(s))
                     push_lno!(b, last_lno)

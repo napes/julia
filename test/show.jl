@@ -3602,3 +3602,26 @@ end
     @test repr(Core.EvalInto(Base.Iterators)) == "Core.EvalInto(Base.Iterators)"
     @test repr(Base.IncludeInto(Base.Iterators)) == "Base.IncludeInto(Base.Iterators)"
 end
+
+module TypeDefinedTwice
+struct X; value::Int; end
+const Saved = X
+struct X; end
+end
+@testset "a caller's :world_hints is its own" begin
+    notes = Tuple{String,UnitRange{Int}}[]
+    @test startswith(sprint(show, TypeDefinedTwice.Saved; context=:world_hints => notes), "@world(")
+    @test isempty(notes)
+end
+
+@testset "an indexed operator is printed with parentheses" begin
+    # crutcher/verne#1013
+    for op in (:.., :*, :+, :-, :!, :&, :.+, :(==), :→, :a, :(:), Symbol("a b")),
+        ex in (Expr(:ref, op, 1), Expr(:ref, op, :x, :y), Expr(:ref, op), Expr(:typed_vcat, op, 1, 2), Expr(:typed_hcat, op, 1, 2),
+               Expr(:typed_comprehension, op, Expr(:generator, :x, :(x = y))), Expr(:call, :f, Expr(:ref, op, 1)))
+        @test Meta.parse(string(ex)) == Base.remove_linenums!(ex)
+        @test Meta.eval(Meta.parse(repr(ex))) == ex
+    end
+    @test string(:((*)[1])) == "(*)[1]"
+    @test string(:(a[1])) == "a[1]"
+end

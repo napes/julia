@@ -586,6 +586,29 @@ Base.iterate(x::UInt16CodeUnitString, i::Int = 1) = iterate(x.s, i)
     @test tryparse(Base.UUID, UInt16CodeUnitString("é" * s[3:end])) === nothing
 end
 
+struct ScalarString <: AbstractString
+    chars::Vector{Char}
+    calls::Vector{Symbol}
+end
+ScalarString(chars) = ScalarString(chars, Symbol[])
+Base.length(s::ScalarString) = (push!(s.calls, :length); length(s.chars))
+Base.lastindex(s::ScalarString) = length(s)
+Base.codeunit(::ScalarString) = UInt32
+Base.codeunit(s::ScalarString, i::Integer) = UInt32(s.chars[i])
+Base.ncodeunits(s::ScalarString) = length(s.chars)
+Base.isvalid(s::ScalarString, i::Int) = checkbounds(Bool, s.chars, i)
+Base.iterate(s::ScalarString, i::Int=1) = (push!(s.calls, :iterate); iterate(s.chars, i))
+
+struct ParseBytes <: DenseVector{UInt8}
+    data::Vector{UInt8}
+    calls::Vector{Symbol}
+end
+Base.size(b::ParseBytes) = size(b.data)
+Base.length(b::ParseBytes) = (push!(b.calls, :length); length(b.data))
+Base.getindex(b::ParseBytes, i::Int) = b.data[i]
+Base.unsafe_convert(::Type{Ptr{UInt8}}, b::ParseBytes) = Base.unsafe_convert(Ptr{UInt8}, b.data)
+Base.codeunits(s::StringView{ParseBytes}) = (push!(s.data.calls, :codeunits); s.data)
+
 # parsing complex numbers (#22250)
 @testset "complex parsing" begin
     for sign in ('-','+'), Im in ("i","j","im"), s1 in (""," "), s2 in (""," "), s3 in (""," "), s4 in (""," ")
@@ -611,6 +634,46 @@ end
             @test Complex(0,i) === parse(ComplexF64, string(s3, i, Im, s4))
         end
     end
+    for T in (Bool, UInt8, UInt16, UInt32, UInt64, UInt128), unit in ("i", "j", "im")
+        @test_throws ArgumentError parse(Complex{T}, "1-1$unit")
+        @test tryparse(Complex{T}, "0-1$unit") === nothing
+        @test parse(Complex{T}, "0-0$unit") === zero(Complex{T})
+    end
+    # Preserve length calls before and between the two component parsers.
+    for f in (parse, tryparse)
+        calls = Symbol[]
+        s = StringView(ParseBytes(Vector{UInt8}(" 1 + 2im "), calls))
+        empty!(calls)
+        @test f(Complex{Int8}, s) === Complex{Int8}(1, 2)
+        @test calls == [fill(:length, 26); :codeunits; fill(:length, 4); :codeunits]
+    end
+    @test tryparse(Complex{Int8}, StringView(ParseBytes(Vector{UInt8}("1+x-im"), Symbol[]))) === nothing
+    # Check the source bounds once before converting to UTF-8.
+    for f in (parse, tryparse)
+        s = ScalarString(collect(" 3i"))
+        @test f(Complex{Int}, s) === 3im
+        @test s.calls == [:length, :iterate, :iterate, :iterate, :iterate]
+    end
+    for s in ("\u00a03ix", "\u20033i", "0-\u2003128i", "0-128i\u2003")
+        @test tryparse(Complex{Int8}, ScalarString(collect(s))) === tryparse(Complex{Int8}, s)
+    end
+    for T in (Bool, UInt8, UInt128)
+        @test_throws ArgumentError parse(Complex{T}, "0-1i")
+        @test tryparse(Complex{T}, "0-1i") === nothing
+    end
+    @test tryparse(Complex{Int8}, GenericString("\u00a03ix")) === nothing
+    @test tryparse(Complex{Int8}, GenericString("\u00a03i")) == 3im
+    for bad in ("3ixyz", "1+2im!!", "0j x", "m")
+        @test_throws ArgumentError parse(ComplexF64, bad)
+        @test tryparse(Complex{Int}, bad) === nothing
+    end
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        z = Complex{T}(0, typemin(T))
+        @test parse(Complex{T}, string(z)) === z
+        @test tryparse(Complex{T}, "0$(typemin(T))j") === z
+        @test tryparse(Complex{T}, "0-$(typemin(T))im") === nothing
+    end
+    @test parse(Complex{Int8}, "0 - +128i\u2003") === Complex{Int8}(0, -128)
     @test parse(Complex{Float16}, "3.3+4i") === Complex{Float16}(3.3+4im)
     @test parse(Complex{Int}, SubString("xxxxxx1+2imxxxx", 7, 10)) === 1+2im
     for T in (Int, Float64), bad in ("3 + 4*im", "3 + 4", "1+2ij", "1im-3im", "++4im")
@@ -657,5 +720,13 @@ end
     for (v,vs) in ((NaN,"nan"), (Inf,"inf"), (Inf,"infinity")), sbefore in ("", "  "), safter in ("", "  "), sign in (+, -), case in (lowercase, uppercase)
         s = case(string(sbefore, sign, vs, safter))
         @test isequal(parse(Float64, s), sign(v))
+    end
+end
+
+@testset "explicit complex spans need no source length" begin
+    for (text, i, e) in (("1+2i", 1, 4), ("a1+2ib", 2, 5))
+        s = ScalarString(collect(text))
+        @test Base.tryparse_internal(Complex{Int}, s, i, e, false) === 1 + 2im
+        @test all(==(:iterate), s.calls)
     end
 end
