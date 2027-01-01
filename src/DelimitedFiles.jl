@@ -332,22 +332,21 @@ mutable struct DLMStore{T} <: DLMHandler
     hdr_offset::Int
     sbuff::String
     auto::Bool
-    eol::Char
 end
 
 function DLMStore(::Type{T}, dims::NTuple{2,Int},
-                  has_header::Bool, sbuff::String, auto::Bool, eol::Char) where T
+                  has_header::Bool, sbuff::String, auto::Bool) where T
     (nrows,ncols) = dims
     nrows <= 0 && throw(ArgumentError("number of rows in dims must be > 0, got $nrows"))
     ncols <= 0 && throw(ArgumentError("number of columns in dims must be > 0, got $ncols"))
     hdr_offset = has_header ? 1 : 0
     DLMStore{T}(fill(SubString(sbuff,1,0), 1, ncols), Matrix{T}(undef, nrows-hdr_offset, ncols),
-        nrows, ncols, 0, 0, hdr_offset, sbuff, auto, eol)
+        nrows, ncols, 0, 0, hdr_offset, sbuff, auto)
 end
 function DLMStore(::Type{T}, dims::NTuple{2,Integer},
-    has_header::Bool, sbuff::String, auto::Bool, eol::AbstractChar) where T
+    has_header::Bool, sbuff::String, auto::Bool) where T
     nrows, ncols = dims
-    DLMStore(T, (Int(nrows)::Int, Int(ncols)::Int), has_header, sbuff, auto, Char(eol)::Char)
+    DLMStore(T, (Int(nrows)::Int, Int(ncols)::Int), has_header, sbuff, auto)
 end
 
 _chrinstr(sbuff::String, chr::UInt8, startpos::Int, endpos::Int) =
@@ -364,10 +363,8 @@ function store_cell(dlmstore::DLMStore{T}, row::Int, col::Int,
     cells::Matrix{T} = dlmstore.data
     sbuff = dlmstore.sbuff
 
-    endpos = prevind(sbuff, nextind(sbuff,endpos))
-    if (endpos > 0) && ('\n' == dlmstore.eol) && ('\r' == Char(sbuff[endpos]))
-        endpos = prevind(sbuff, endpos)
-    end
+    # The parser gives the last byte of the field. Find its last character.
+    endpos = thisind(sbuff, endpos)
     if quoted
         startpos += 1
         endpos = prevind(sbuff, endpos)
@@ -468,7 +465,7 @@ function readdlm_string(sbuff::String, dlm::AbstractChar, T::Type, eol::Abstract
 
     skipblanks = get(optsd, :skipblanks, true)
 
-    offset_handler = (dims === nothing) ? DLMOffsets(sbuff) : DLMStore(T, dims, has_header, sbuff, auto, eol)
+    offset_handler = (dims === nothing) ? DLMOffsets(sbuff) : DLMStore(T, dims, has_header, sbuff, auto)
 
     for retry in 1:2
         try
@@ -480,14 +477,14 @@ function readdlm_string(sbuff::String, dlm::AbstractChar, T::Type, eol::Abstract
             else
                 rethrow()
             end
-            offset_handler = (dims === nothing) ? DLMOffsets(sbuff) : DLMStore(T, dims, has_header, sbuff, auto, eol)
+            offset_handler = (dims === nothing) ? DLMOffsets(sbuff) : DLMStore(T, dims, has_header, sbuff, auto)
         end
     end
 
     isa(offset_handler, DLMStore) && (return result(offset_handler))
 
     offsets = result(offset_handler)
-    !isempty(offsets) && (return dlm_fill(T, offsets, dims, has_header, sbuff, auto, eol))
+    !isempty(offsets) && (return dlm_fill(T, offsets, dims, has_header, sbuff, auto))
 
     optsd[:dims] = dims
     return readdlm_string(sbuff, dlm, T, eol, auto, optsd)
@@ -518,14 +515,14 @@ function val_opts(opts)
     return d
 end
 
-function dlm_fill(T::DataType, offarr::Vector{Vector{Int}}, dims::NTuple{2,Integer}, has_header::Bool, sbuff::String, auto::Bool, eol::AbstractChar)
+function dlm_fill(T::DataType, offarr::Vector{Vector{Int}}, dims::NTuple{2,Integer}, has_header::Bool, sbuff::String, auto::Bool)
     idx = 1
     offidx = 1
     offsets = offarr[1]
     row = 0
     col = 0
     try
-        dh = DLMStore(T, dims, has_header, sbuff, auto, eol)
+        dh = DLMStore(T, dims, has_header, sbuff, auto)
         while idx <= length(offsets)
             row = offsets[idx]
             col = offsets[idx+1]
@@ -539,7 +536,7 @@ function dlm_fill(T::DataType, offarr::Vector{Vector{Int}}, dims::NTuple{2,Integ
         end
         return result(dh)
     catch ex
-        isa(ex, TypeError) && (ex.func === :store_cell) && (return dlm_fill(ex.expected, offarr, dims, has_header, sbuff, auto, eol))
+        isa(ex, TypeError) && (ex.func === :store_cell) && (return dlm_fill(ex.expected, offarr, dims, has_header, sbuff, auto))
         error("at row $row, column $col : $ex")
     end
 end
@@ -603,45 +600,58 @@ function dlm_parse(dbuff::String, eol::D, dlm::D, qchar::D, cchar::D,
     # 3: second quote (could either be end of field or escape character),
     # 4: comment, 5: skipstart
     state = (skipstart > 0) ? 5 : 0
-    is_eol = is_dlm = is_cr = is_quote = is_comment = expct_col = false
+    is_eol = is_dlm = is_quote = is_comment = expct_col = ends_cr = false
     idx = 1
     try
         slen = sizeof(dbuff)
+        # after this byte come only the CRs that end the text
+        last_cr = slen
+        while eol == '\n' && last_cr > 0 && codeunit(dbuff, last_cr) == 0x0d
+            last_cr -= 1
+        end
         col_start_idx = 1
-        was_cr = false
         while idx <= slen
+            # A separator can span several bytes. The field ends before its first byte.
+            endpos = idx - 1
             val,idx = iterate(dbuff, idx)
             if (is_eol = (Char(val) == Char(eol)))
-                is_dlm = is_comment = is_cr = is_quote = false
+                is_dlm = is_comment = is_quote = false
             elseif (is_dlm = (is_default_dlm ? isspace(Char(val)) : (Char(val) == Char(dlm))))
-                is_comment = is_cr = is_quote = false
+                is_comment = is_quote = false
             elseif (is_quote = (Char(val) == Char(qchar)))
-                is_comment = is_cr = false
-            elseif (is_comment = (Char(val) == Char(cchar)))
-                is_cr = false
+                is_comment = false
             else
-                is_cr = (Char(eol) == '\n') && (Char(val) == '\r')
+                is_comment = allow_comments && (Char(val) == Char(cchar))
+                # Treat CRLF as one line ending, and a CR at the very end as one without its LF.
+                # Any other CR belongs to the field.
+                if val == '\r' && eol == '\n' && !is_comment
+                    ends_cr = idx > slen
+                    if !ends_cr && codeunit(dbuff, idx) == 0x0a
+                        is_eol = true
+                        idx += 1
+                    end
+                end
             end
 
             if 2 == state   # unquoted field
                 if is_dlm
                     state = 0
                     col += 1
-                    store_cell(dh, nrows+1, col, false, col_start_idx, idx-2)
+                    store_cell(dh, nrows+1, col, false, col_start_idx, endpos)
                     col_start_idx = idx
                     !ign_adj_dlm && (expct_col = true)
                 elseif is_eol
                     nrows += 1
                     col += 1
-                    store_cell(dh, nrows, col, false, col_start_idx, idx - (was_cr ? 3 : 2))
+                    store_cell(dh, nrows, col, false, col_start_idx, endpos)
                     col_start_idx = idx
                     ncols = max(ncols, col)
                     col = 0
                     state = 0
-                elseif (is_comment && allow_comments)
+                elseif is_comment
                     nrows += 1
                     col += 1
-                    store_cell(dh, nrows, col, false, col_start_idx, idx - 2)
+                    store_cell(dh, nrows, col, false, col_start_idx, endpos)
                     ncols = max(ncols, col)
                     col = 0
                     state = 4
@@ -655,13 +665,13 @@ function dlm_parse(dbuff::String, eol::D, dlm::D, qchar::D, cchar::D,
                 end
             elseif 0 == state   # begin field
                 if is_quote
-                    state = (allow_quote && !was_cr) ? 1 : 2
+                    state = allow_quote ? 1 : 2
                     expct_col = false
                 elseif is_dlm
                     if !ign_adj_dlm
                         expct_col = true
                         col += 1
-                        store_cell(dh, nrows+1, col, false, col_start_idx, idx-2)
+                        store_cell(dh, nrows+1, col, false, col_start_idx, endpos)
                     end
                     col_start_idx = idx
                 elseif is_eol
@@ -669,54 +679,54 @@ function dlm_parse(dbuff::String, eol::D, dlm::D, qchar::D, cchar::D,
                         nrows += 1
                         if expct_col
                             col += 1
-                            store_cell(dh, nrows, col, false, col_start_idx, idx - (was_cr ? 3 : 2))
+                            store_cell(dh, nrows, col, false, col_start_idx, endpos)
                         end
                         ncols = max(ncols, col)
                         col = 0
                     end
                     col_start_idx = idx
                     expct_col = false
-                elseif is_comment && allow_comments
+                elseif is_comment
                     if col > 0
                         nrows += 1
                         if expct_col
                             col += 1
-                            store_cell(dh, nrows, col, false, col_start_idx, idx - 2)
+                            store_cell(dh, nrows, col, false, col_start_idx, endpos)
                         end
                         ncols = max(ncols, col)
                         col = 0
                     end
                     expct_col = false
                     state = 4
-                elseif !is_cr
+                elseif endpos < last_cr   # not one of the CRs at the very end
                     state = 2
                     expct_col = false
                 end
             elseif 3 == state   # second quote
-                if is_quote && !was_cr
+                if is_quote
                     state = 1
-                elseif is_dlm && !was_cr
+                elseif is_dlm
                     state = 0
                     col += 1
-                    store_cell(dh, nrows+1, col, true, col_start_idx, idx-2)
+                    store_cell(dh, nrows+1, col, true, col_start_idx, endpos)
                     col_start_idx = idx
                     !ign_adj_dlm && (expct_col = true)
                 elseif is_eol
                     nrows += 1
                     col += 1
-                    store_cell(dh, nrows, col, true, col_start_idx, idx - (was_cr ? 3 : 2))
+                    store_cell(dh, nrows, col, true, col_start_idx, endpos)
                     col_start_idx = idx
                     ncols = max(ncols, col)
                     col = 0
                     state = 0
-                elseif is_comment && allow_comments && !was_cr
+                elseif is_comment
                     nrows += 1
                     col += 1
-                    store_cell(dh, nrows, col, true, col_start_idx, idx - 2)
+                    store_cell(dh, nrows, col, true, col_start_idx, endpos)
                     ncols = max(ncols, col)
                     col = 0
                     state = 4
-                elseif (is_cr && was_cr) || !is_cr
+                elseif !ends_cr
                     error_str = escape_string("unexpected character '$(Char(val))' after quoted field at row $(nrows+1) column $(col+1)")
                     break
                 end
@@ -727,16 +737,17 @@ function dlm_parse(dbuff::String, eol::D, dlm::D, qchar::D, cchar::D,
                     (0 == skipstart) && (state = 0)
                 end
             end
-            was_cr = is_cr
         end
 
         if isempty(error_str)
             if 1 == state       # quoted field
                 error_str = "truncated column at row $(nrows+1) column $(col+1)"
-            elseif (2 == state) || (3 == state) || ((0 == state) && is_dlm)   # unquoted field, second quote, or begin field with last character as delimiter
+            elseif (2 == state) || (3 == state) || ((0 == state) && (is_dlm ||
+                    # an empty field between a delimiter and the last CR, unless `dims` has no column for it
+                    (ends_cr && expct_col && !(dh isa DLMStore && col >= dh.ncols))))   # unquoted field, second quote, or begin field after a delimiter
                 col += 1
                 nrows += 1
-                store_cell(dh, nrows, col, (3 == state), col_start_idx, idx-1)
+                store_cell(dh, nrows, col, (3 == state), col_start_idx, ends_cr ? idx-2 : idx-1)
                 ncols = max(ncols, col)
             end
         end
@@ -752,16 +763,24 @@ function dlm_parse(dbuff::String, eol::D, dlm::D, qchar::D, cchar::D,
     return (nrows, ncols)
 end
 
+# For UTF-8 strings only the final byte is needed.
+_ends_cr(s::AbstractString) = endswith(s, '\r')
+_ends_cr(s::Union{String,SubString{String}}) = !isempty(s) && codeunit(s, ncodeunits(s)) == 0x0d
+
 # todo: keyword argument for # of digits to print
-writedlm_cell(io::IO, elt::AbstractFloat, dlm, quotes) = print(io, elt)
-function writedlm_cell(io::IO, elt::AbstractString, dlm::T, quotes::Bool) where T
-    if quotes && !isempty(elt) && (('"' in elt) || ('\n' in elt) || ((T <: AbstractChar) ? (dlm in elt) : occursin(dlm, elt)))
+writedlm_cell(io::IO, elt::AbstractFloat, dlm, quotes, final=false) = print(io, elt)
+function writedlm_cell(io::IO, elt::AbstractString, dlm::T, quotes::Bool, final::Bool=false) where T
+    # Quote a final CR so it cannot combine with the row's LF. Quotes that are
+    # themselves the separator would only add fields.
+    if quotes && !isempty(elt) && (('"' in elt) || ('\n' in elt) ||
+                                  (final && _ends_cr(elt) && string(dlm) != "\"") ||
+                                  ((T <: AbstractChar) ? (dlm in elt) : occursin(dlm, elt)))
         print(io, '"', replace(elt, r"\"" => "\"\""), '"')
     else
         print(io, elt)
     end
 end
-writedlm_cell(io::IO, elt, dlm, quotes) = print(io, elt)
+writedlm_cell(io::IO, elt, dlm, quotes, final=false) = print(io, elt)
 function writedlm(io::IO, a::AbstractMatrix, dlm; opts...)
     optsd = val_opts(opts)
     quotes = get(optsd, :quotes, true)::Bool
@@ -769,7 +788,7 @@ function writedlm(io::IO, a::AbstractMatrix, dlm; opts...)
     lastc = last(axes(a, 2))
     for i = axes(a, 1)
         for j = axes(a, 2)
-            writedlm_cell(pb, a[i, j], dlm, quotes)
+            writedlm_cell(pb, a[i, j], dlm, quotes, j == lastc)
             j == lastc ? print(pb,'\n') : print(pb,dlm)
         end
         (bytesavailable(pb) > (16*1024)) && write(io, take!(pb))
@@ -786,7 +805,7 @@ function writedlm_row(io::IO, row, dlm, quotes)
     while y !== nothing
         (x, state) = y
         y = iterate(row, state)
-        writedlm_cell(io, x, dlm, quotes)
+        writedlm_cell(io, x, dlm, quotes, y === nothing)
         y === nothing ? print(io,'\n') : print(io,dlm)
     end
 end

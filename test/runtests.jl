@@ -330,3 +330,57 @@ end
 @testset "complex" begin
     @test readdlm(IOBuffer("3+4im, 4+5im"), ',', Complex{Int}) == [3+4im 4+5im]
 end
+
+@testset "field boundaries" begin
+    for sep in ('§', '→', '🍎')
+        io = IOBuffer()
+        writedlm(io, [1 2; 3 4], sep)
+        @test readdlm(seekstart(io), sep) == [1 2; 3 4]
+        @test readdlm(seekstart(io), sep, Int; dims=(2, 2)) == [1 2; 3 4]
+        @test readdlm(IOBuffer("λ$sep$sep\"β\"$(sep)γ"), sep, String) == ["λ" "" "β" "γ"]
+
+        rows = ["λ" "β"; "γ" "δ"; "ε" ""]
+        text = "λ,β$(sep)γ,\"δ\"$(sep)ε,$sep"
+        @test readdlm(IOBuffer(text), ',', String, sep) == rows
+        text = "λ,β$(sep)1\nγ,\"δ\"$(sep)2\nε,$(sep)3"
+        @test readdlm(IOBuffer(text), ',', String; comments=true, comment_char=sep) == rows
+    end
+    @test readdlm(IOBuffer("1\u20032"), Int) == [1 2]
+
+    @test readdlm(IOBuffer("a\r,b\rc"), ',', String) == ["a\r" "b\rc"]
+    @test readdlm(IOBuffer("\r,\r#x\n"), ',', String; comments=true) == ["\r" "\r"]
+    @test readdlm(IOBuffer("a\r\r\n\"b\r\"\r\n\r"), ',', String) == reshape(["a\r", "b\r"], 2, 1)
+    @test readdlm(IOBuffer("a,\r\nb,\r\n"), ',', String) == ["a" ""; "b" ""]
+    @test readdlm(IOBuffer("a\r,b\r;"), ',', String, ';') == ["a\r" "b\r"]
+    data = ["a\r" "b\r"; "x" "\r"]
+    @test readdlm(IOBuffer(sprint(writedlm, data, ',')), ',', String) == data
+    # only a CR before the end of the row needs quotes
+    for row in (["a\r" "b\r"], [("a\r", "b\r")])
+        @test sprint(writedlm, row, ',') == "a\r,\"b\r\"\n"
+        # and quotes can't protect it if they are the separator
+        @test sprint(writedlm, row, '"') == "a\r\"b\r\n"
+    end
+    @test readdlm(IOBuffer("1\r\"2"), '"', String) == ["1\r" "2"]
+    @test readdlm(IOBuffer(sprint(writedlm, ["1\r" "2\r"], '"')), '"', Int) == [1 2]
+
+    # a CR at the very end is a line ending without its LF
+    @test readdlm(IOBuffer("\"1\"\r"), ',')::Matrix{Float64} == [1;;]
+    @test readdlm(IOBuffer("'1'\r"), ',') == ["'1'";;]
+    @test readdlm(IOBuffer("a,\"b\"\nc,→\r"), ',', String) == ["a" "b"; "c" "→"]
+    @test readdlm(IOBuffer("x\r"), ',', Char) == ['x';;]
+    @test readdlm(IOBuffer("a\r,\r"), ',', String) == ["a\r" ""]
+    @test readdlm(IOBuffer("1,2\n3,\r"), ',') == Any[1 2; 3 ""]
+    @test readdlm(IOBuffer("1,2,\r"), ','; dims=(1, 2)) == [1 2]
+    @test readdlm(IOBuffer("1\n→\n\r"), ',') == [1; "→";;]
+    @test readdlm(IOBuffer("a\r"), ',', String, ';') == ["a\r";;]
+    @test_throws ErrorException readdlm(IOBuffer("\"1\"\r\r"), ',')
+    mktemp() do path, io
+        write(io, "h\r\n\"1\"\r"); close(io)
+        for use_mmap in (false, true)
+            @test readdlm(path, ','; header=true, use_mmap) == ([1.0;;], ["h";;])
+        end
+    end
+
+    text = "h→\"j→\"\r\nα→\"β\r\nγ\"\r\n"
+    @test readdlm(IOBuffer(text), '→', String; header=true) == (["α" "β\r\nγ"], ["h" "j→"])
+end
