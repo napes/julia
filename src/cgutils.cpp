@@ -3654,6 +3654,14 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
         needlock = boxed(ctx, strct);
     }
     bool maybe_null = field_may_be_null(strct, jt, idx);
+    if (jt == jl_datatype_type && idx == JL_DATATYPE_TYPES_FIELD) {
+        // the types in it may have to be completed first
+        Value *types = ctx.builder.CreateCall(prepare_call(jlloadfieldtypes_func), { boxed(ctx, strct) });
+        setNameWithField(ctx.emission_context, types, get_objname, jt, idx, Twine());
+        if (maybe_null)
+            null_pointer_check(ctx, types, nullcheck);
+        return mark_julia_type(ctx, types, true, jfty);
+    }
     size_t byte_offset = jl_field_offset(jt, idx);
     if (!strct.inline_roots.empty()) {
         assert(!isatomic && !needlock);

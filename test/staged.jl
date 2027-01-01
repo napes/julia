@@ -6,6 +6,111 @@ using Test
 using Random
 using InteractiveUtils: code_llvm, code_native
 
+module GeneratedReturnAnnotations
+using Test
+
+@generated as_int(x)::Int = :(x)
+@generated (early(x, ::Type{T})::T) where T = :(return x)
+@generated as_argument(x, t)::t = :(x)
+@generated as_mutated(x)::(x = 1.5; Int) = x === Int ? :(x + 0.5) : :(99)
+@generated as_boxed(x)::((() -> x += 1)(); Int8) = :(x)
+@generated save_arg(x, log)::(push!(log, () -> x); Int) = :(x = 7)
+@generated save_local(x, log, more...)::(a=x; push!(log, () -> a); Int) = :(a=length(more)+4)
+@generated save_empty(log)::(local a; push!(log, () -> a); Int) = :(a=5)
+@generated save_redeclared(log)::(a=1; push!(log, () -> a); Int) = :(local a=2)
+@generated save_nested(x, log)::(let a=x; push!(log, () -> a); Int; end) = :(a=7)
+const t = 11
+macro private_t()
+    :(t = 5; Int)
+end
+@generated read_local(x)::(t = x; Int) = :(t)
+@generated read_pair(x)::(a = x; b = 4; Int) = :(a + b)
+@generated read_box(x)::(t = x; (() -> t)(); Int) = :(t)
+@generated read_nested(x)::(let t = x; Int; end) = :(t)
+@generated read_private(x)::(@private_t) = :(t)
+@generated read_both(x)::(@private_t; t = x; Int) = :(t)
+@generated read_prefix(x)::(var"##t" = x; Tuple) = :((t, var"##t"))
+@generated update_local(x)::(x > 0 && (t = x); Int) = :(@isdefined(t) ? t : (t = 7))
+# Destructured arguments aren't defined in the annotation
+@generated as_destructured_captured((a, b))::(g = () -> a; Int) = :(a + b)
+@generated as_destructured_read((a, b); k=1)::(a isa Int; Int) = :(a + b + k)
+@generated as_destructured_type(x, ((a, b), c...))::typeof(a) = :(local a = 3; a + b + length(c))
+@generated as_destructured_set((a, b))::(a = 1; () -> a; Int) = :(a + b)
+const Deletable = Int8
+@generated as_global(x)::Deletable = :(x)
+@generated as_closure(x, t)::((() -> t)()) = :(x)
+@generated function as_effect(x, log)::(push!(log, 1); Int8)
+    :(try
+        return x
+    finally
+        push!(log, 2)
+    end)
+end
+partial(x)::Int = if @generated; :(x) else x end
+@generated closure_in_local_type(x) = :(local y::((() -> 1)(); Int); y = x; y)
+
+@test as_global(1.0) === Int8(1)
+Base.delete_binding(@__MODULE__, :Deletable)
+@test_throws UndefVarError as_global(1.0)
+
+const R = Float16
+@testset "generated return annotations" begin
+    @test as_int(2.0) === 2
+    @test_throws InexactError as_int(1.5)
+    @test_throws InexactError partial(1.5)
+    @test early(1.0, Int32) === Int32(1)
+    @test as_argument(1.0, Int16) === Int16(1)
+    @test as_mutated(1) === 2
+    @test as_boxed(1) === Int8(2)
+    readers = Any[]
+    @test save_arg(1, readers) === 7
+    @test only(readers)() === 7
+    empty!(readers)
+    @test save_local(1, readers, 8, 9) === 6
+    @test only(readers)() === 6
+    empty!(readers)
+    @test save_empty(readers) === 5
+    @test only(readers)() === 5
+    empty!(readers)
+    @test save_redeclared(readers) === 2
+    @test only(readers)() === 2
+    empty!(readers)
+    @test save_nested(1, readers) === 7
+    @test only(readers)() === 1
+    @test fieldtypes(typeof(only(readers))) == (Int,)
+    if only(methods(read_local)).generator.generator isa Base.SyntaxGeneratedFunctionStub
+        @test read_local(3) === 3
+        @test read_pair(1) === 5
+        @test read_box(3) === 3
+        @test read_nested(3) === 11
+        @test read_private(3) === 11
+        @test read_both(3) === 3
+        @test read_prefix(3) === (11, 3)
+        @test update_local(0) === 7
+        @test update_local(1) === 1
+    end
+    # not pure: the closure needs a definition at top level
+    @test_throws ErrorException closure_in_local_type(1)
+    @test as_destructured_captured((1, 2)) === 3
+    @test as_destructured_read((1, 2)) === as_destructured_read((0, 2); k=2) === 4
+    @test as_destructured_type(0, ((1, 2), 3, 4)) === 7
+    @test as_destructured_set((1.0, 2)) === 3
+    @test as_closure(1, Int8) === Int8(1)
+    log = Int[]
+    @test as_effect(1.0, log) === Int8(1)
+    @test log == [1, 2]
+    let R = Int
+        @generated captured(x)::R = :(x)
+        either(x)::R = if @generated; :(x) else x end
+        @test captured(2049.0) === 2049
+        @test either(2049.0) === 2049
+        R = Int32
+        @test captured(2049.0) === Int32(2049)
+        @test either(2049.0) === Int32(2049)
+    end
+end
+end
+
 @generated function staged_t1(a,b)
     if a == Int
         return :(a+b)
@@ -574,4 +679,76 @@ let m = methods(f_generated_lno2)[1]
         @test mgen.line > f_generated_lno2_lower_bound
         @test mgen.file |> string == @__FILE__()
     end
+end
+
+# A jump past an assignment in the return type leaves the argument's name alone
+@testset "a jump in a generated function's return type" begin
+    for flisp in (false, true)
+        m = Module()
+        ex = :(@generated function f((a, b))::begin
+                   @goto skip
+                   a = 1
+                   @label skip
+                   typeof(a)
+               end
+                   :(a + b)
+               end)
+        flisp && (ex = Base.fl_lower(m, ex, Base.get_world_counter(), false,
+                                     LineNumberNode(0, :none))[1])
+        Core.eval(m, ex)
+        @test @invokelatest(m.f((1, 2))) === 3
+    end
+end
+
+# the function that makes the code can be found with a return type, too
+@generated generated_plain(x) = :(x)
+@generated generated_typed(x)::Int = :(x)
+let line(f) = only(methods(only(methods(f)).generator.gen)).line
+    @test line(generated_typed) == line(generated_plain) + 1
+    @test generated_typed(1.0) === 1
+end
+
+@testset "an argument that a function in the return annotation reads keeps its type" begin
+    # crutcher/verne#3839
+    r = Ref{Any}()
+    ordinary(x)::(() -> x; Any) = (x += 1)
+    stored(x)::(r[] = () -> x; Any) = (x += 1; x * 2)
+    twice(x)::(r[] = () -> x; Any) = (x += 1; x = x + 0.5; r[]() + x)
+    caught(x)::(r[] = () -> x; Any) = (try; x += 1; error(); catch; x += 1; end; x)
+    looped(x)::(r[] = () -> x; Any) = (for i in 1:3; x += i; end; x)
+    # The annotation or the body has a function that assigns the argument, or that also reads it.
+    writer(x)::(r[] = () -> (x += 10); Any) = (y = r[](); x + y)
+    reader(x)::(r[] = () -> x; Any) = (g = () -> (x += 1); g(); g(); x)
+    shared(x)::(r[] = () -> x; Any) = (g = () -> x; x += 1; g() + x)
+    before(x)::(x += 1; r[] = () -> x; Any) = (x += 1; x)
+    keyword(x; k=x)::(r[] = () -> (x, k); Any) = (x += 1; k += 2; (x, k))
+    @test map(ordinary, Int[]) isa Vector{Int}
+    @test map(stored, Int[]) isa Vector{Int}
+    @test map(looped, Int[]) isa Vector{Int}
+    @test map(before, Int[]) isa Vector{Int}
+    @test ordinary(1) === 2
+    @test stored(1) === 4 && r[]() === 2
+    @test twice(1) === 5.0 && r[]() === 2.5
+    @test caught(1) === 3 && r[]() === 3
+    @test looped(1) === 7 && r[]() === 7
+    @test writer(1) === 22 && r[]() === 21
+    @test reader(1) === 3 && r[]() === 3
+    @test shared(1) === 4 && r[]() === 2
+    @test before(1) === 3 && r[]() === 3
+    @test keyword(1) === (2, 3) && r[]() === (2, 3)
+end
+@generated gen_reads(x)::(() -> x; Any) = :(x)
+@generated gen_assigns(x, r)::(r[] = () -> x; Any) = :(x += 1; x * 2)
+@generated gen_captures(x, r)::(r[] = () -> x; Any) = :(x += 1; r[]() + x)
+@generated gen_before(x, r)::(x += 1; r[] = () -> x; Any) = :(x += 1; x)
+@generated gen_writer(x, r)::(r[] = () -> (x += 10); Any) = :(y = r[](); x + y)
+@testset "the same for generated functions" begin
+    r = Ref{Any}()
+    @test map(gen_reads, Int[]) isa Vector{Int}
+    @test map(x -> gen_assigns(x, r), Int[]) isa Vector{Int}
+    @test gen_reads(1) === 1
+    @test gen_assigns(1, r) === 4 && r[]() === 2
+    @test gen_captures(1, r) === 4 && r[]() === 2
+    @test gen_before(1, r) === 3 && r[]() === 3
+    @test gen_writer(1, r) === 22 && r[]() === 21
 end

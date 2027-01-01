@@ -1197,3 +1197,47 @@ DLLEXPORT int abi_probe_float16 = 0;
 
 // global variable for cglobal testing
 DLLEXPORT const int global_var = 1;
+
+#if defined(_CPU_X86_64_) && !defined(_OS_WINDOWS_)
+// An inline union occupies its payload bytes and one selector byte.
+#define TEST_INLINE_UNION(T) \
+    DLLEXPORT double store_##T(T *out, double lead, T x, double tail) { \
+        *out = x; return lead + tail; \
+    } \
+    DLLEXPORT T load_##T(double lead, const T *in) { (void)lead; return *in; } \
+    DLLEXPORT void callback_##T(T *out, const T *in, T (*cb)(T *, double, T)) { \
+        T scratch; \
+        *out = cb(&scratch, 17.5, *in); \
+    }
+#define UNION_BYTES(N) \
+    typedef struct { uint8_t bytes[N]; } union_##N; \
+    TEST_INLINE_UNION(union_##N)
+UNION_BYTES(2)
+UNION_BYTES(3)
+UNION_BYTES(4)
+UNION_BYTES(5)
+UNION_BYTES(6)
+UNION_BYTES(7)
+UNION_BYTES(8)
+UNION_BYTES(9)
+UNION_BYTES(10)
+UNION_BYTES(11)
+UNION_BYTES(12)
+UNION_BYTES(13)
+UNION_BYTES(14)
+UNION_BYTES(15)
+UNION_BYTES(16)
+typedef struct { uint8_t u[8]; double d; } union_first;
+typedef struct { float f; uint8_t u[4]; double d; } union_middle;
+typedef struct { double d; int32_t payload; uint8_t tag; } union_last;
+TEST_INLINE_UNION(union_first)
+TEST_INLINE_UNION(union_middle)
+TEST_INLINE_UNION(union_last)
+// The payload and selector are in different eightbytes.
+typedef struct { double payload; uint8_t tag; } union_float;
+typedef struct { union { double f; int64_t i; } payload; uint8_t tag; } union_mixed;
+TEST_INLINE_UNION(union_float)
+TEST_INLINE_UNION(union_mixed)
+#undef UNION_BYTES
+#undef TEST_INLINE_UNION
+#endif

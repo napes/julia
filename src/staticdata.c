@@ -2142,10 +2142,14 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 newci->time_infer_self = 0;
                 jl_atomic_store_relaxed(&newci->time_compile, 0.0);
                 jl_atomic_store_relaxed(&newci->invoke, NULL);
-                // preserve only JL_CI_FLAGS_NATIVE_CACHE_VALID and JL_CI_FLAGS_UNIQUE_BACKEDGES bits
-                jl_atomic_store_relaxed(&newci->flags, jl_atomic_load_relaxed(&newci->flags) & (JL_CI_FLAGS_NATIVE_CACHE_VALID | JL_CI_FLAGS_UNIQUE_BACKEDGES));
-                jl_atomic_store_relaxed(&newci->specptr.fptr, NULL);
                 ci_fptrs_t fptrs = ci_native_code(ci);
+                // preserve only JL_CI_FLAGS_NATIVE_CACHE_VALID and JL_CI_FLAGS_UNIQUE_BACKEDGES bits
+                uint8_t flags = jl_atomic_load_relaxed(&newci->flags) & (JL_CI_FLAGS_NATIVE_CACHE_VALID | JL_CI_FLAGS_UNIQUE_BACKEDGES);
+                // a builtin's invoke and specptr are both restored by relocations
+                if (fptrs.specptr.kind == FUNCTION_BUILTIN)
+                    flags |= JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR;
+                jl_atomic_store_relaxed(&newci->flags, flags);
+                jl_atomic_store_relaxed(&newci->specptr.fptr, NULL);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, invoke), FPTR_INVOKE, fptrs.invoke);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, specptr.fptr), 0, fptrs.specptr);
             }
@@ -2894,13 +2898,17 @@ static int strip_module(jl_module_t *m, jl_sym_t *docmeta_sym) JL_CANSAFEPOINT
             }
         }
         if (name == docmeta_sym) {
-            if (jl_atomic_load_relaxed(&b->value))
-                record_field_change((jl_value_t*)b, (jl_value_t**)&b->value, jl_nothing);
             // TODO: this is a pretty stupidly unsound way to do this, but it is way to late here to do this correctly (by calling delete_binding and getting an updated world age then dropping all partitions from older worlds)
             jl_binding_partition_t *bp = jl_atomic_load_relaxed(&b->partitions);
+            jl_binding_t *last_slot = NULL;
             // The last partition's `next` holds a backreference to `b`, so stop
             // when we reach something that is no longer a partition.
             while (bp && jl_is_binding_partition((jl_value_t*)bp)) {
+                if (bp->value_binding && bp->value_binding != last_slot) {
+                    last_slot = bp->value_binding;
+                    if (jl_atomic_load_relaxed(&last_slot->value))
+                        record_field_change((jl_value_t*)last_slot, (jl_value_t**)&last_slot->value, jl_nothing);
+                }
                 if (jl_bkind_is_defined_constant(jl_binding_kind(bp))) {
                     // XXX: bp->kind = PARTITION_KIND_UNDEF_CONST;
                     record_field_change((jl_value_t*)bp, (jl_value_t**)&bp->restriction, NULL);
@@ -3435,6 +3443,8 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
             for (i = 0; i < sizeof(pkg) / sizeof(void*); i++)
                 write_reloc(&s, &specials, ((jl_value_t**)&pkg)[i]);
         }
+        if (jl_atomic_load_relaxed(&jl_unfinished_types))
+            h->flags |= JI_FLAG_UNFINISHED_TYPES;
         h->gvar_objects = write_gvars(&s, &gvar_refs, &gvars, &external_fns);
 
         // At this point we've assigned offsets for every auxdata record (see
@@ -4386,6 +4396,9 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
     const uintptr_t *fixup_objs = (const uintptr_t*)image_section(buf, h->fixup_objs);
     size_t nfixup_types = h->fixup_types.size / sizeof(uintptr_t), nfixup_objs = h->fixup_objs.size / sizeof(uintptr_t);
 
+    if (h->flags & JI_FLAG_UNFINISHED_TYPES)
+        jl_atomic_store_relaxed(&jl_unfinished_types, 1);
+
     // Finalize the provisional types/singletons.
     JL_LOCK(&typecache_lock); // Might GC--prevent other threads from changing any type caches while we inspect them all
     for (size_t i = 0; i < nimports; i++) {
@@ -4451,6 +4464,15 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_mi_record_t *rec = (jl_mi_record_t*)(records + IMPORT_PAYLOAD(imports[i]));
         jl_apply_relocs(&s, (reloc_t*)rec, sizeof(*rec) / sizeof(reloc_t));
         jl_finalize_import(&s, i, (uintptr_t)jl_specializations_get_linfo((jl_method_t*)rec->def, (jl_value_t*)rec->specTypes, (jl_svec_t*)rec->sparam_vals));
+    }
+
+    if (jl_atomic_load_relaxed(&jl_unfinished_types)) {
+        // the image may have instances of a type that this process has left unfinished until now
+        for (size_t i = 0; i < nimports; i++) {
+            if (IMPORT_TYPE(imports[i]) == IMPORT_DATATYPE &&
+                ((jl_type_record_t*)(records + IMPORT_PAYLOAD(imports[i])))->layout)
+                jl_finish_type((jl_datatype_t*)s.imports_resolved[i]);
+        }
     }
 
     reloc_t *gvars = (reloc_t*)(image_section(buf, h->gvars));

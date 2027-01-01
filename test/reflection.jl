@@ -9,7 +9,15 @@ include(joinpath(@__DIR__,"../Compiler/test/irutils.jl"))
 # sufficient to catch segfault bugs.
 
 module ReflectionTest
+include("type_properties.jl")
 using Test, Random
+
+@testset "Base uses getfield for type metadata" begin
+    audit = TypeProperties.scan()
+    @test audit.ordinary > 0 # the scan saw real property calls
+    @test isempty(audit.failed)
+    @test isempty(audit.definite)
+end
 
 function test_ir_reflection(freflect, f, types)
     @test !isempty(freflect(f, types))
@@ -208,6 +216,35 @@ not_const = 1
 @test ismutabletype(Int) == false
 @test ismutabletype(Vector{Any}) == true
 @test ismutabletype(Union{Int, Vector{Any}}) == false
+
+# Property names on a user type can shadow every field of the type object.
+struct WithTypeProperties{T}
+    x::T
+end
+Base.getproperty(::Type{WithTypeProperties{T}}, ::Symbol) where {T} = :custom
+Base.getproperty(::Type{WithTypeProperties}, ::Symbol) = :custom
+
+@testset "reflection bypasses properties of types" begin
+    T = WithTypeProperties{Int}
+    @test T.name === WithTypeProperties.body === :custom
+    @test nameof(T) === nameof(WithTypeProperties) === :WithTypeProperties
+    @test parentmodule(T) === (@__MODULE__)
+    @test !ismutable(T(1))
+    @test !ismutabletype(WithTypeProperties)
+    @test isstructtype(T) && !isprimitivetype(T)
+    @test isbitstype(T) && isconcretetype(T)
+    @test !isabstracttype(T) && !Base.isdispatchtuple(T)
+    @test fieldnames(T) == (:x,)
+    @test fieldcount(T) == 1
+    @test fieldtypes(T) == (Int,)
+    @test Base.datatype_alignment(T) == Base.datatype_alignment(Int)
+    @test supertype(T) === Any
+    @test typejoin(T, Int) === Any
+    @test typejoin(T, WithTypeProperties{Float64}) === WithTypeProperties
+    @test eltype(Tuple{T,Int}) === Any
+    @test occursin("WithTypeProperties{Int", sprint(show, T))
+    @test Base.summarysize(T) > 0
+end
 
 ## find bindings tests
 @test ccall(:jl_get_module_of_binding, Any, (Any, Any), Base, :sin)==Base
@@ -522,6 +559,28 @@ tlayout = TLayout(5,7,11)
 @test_throws BoundsError fieldtype(TLayout, 4)
 @test_throws ArgumentError fieldname(TLayout, 4)
 @test_throws BoundsError fieldoffset(TLayout, 4)
+
+# the index is converted by its own type's method, which can have effects and read globals
+struct FieldOffsetIndex <: Integer end
+const fieldoffset_calls = Ref(0)
+fieldoffset_index::Int32 = 1
+Base.convert(::Type{Int32}, ::FieldOffsetIndex) = (fieldoffset_calls[] += 1; fieldoffset_index)
+fieldoffset_unused() = (fieldoffset(TLayout, FieldOffsetIndex()); nothing)
+fieldoffset_constant() = fieldoffset(TLayout, FieldOffsetIndex())
+fieldoffset_unused() # compiled, and perhaps evaluated by the compiler
+let n = fieldoffset_calls[]
+    fieldoffset_unused()
+    @test fieldoffset_calls[] == n + 1
+    @test fieldoffset_constant() == 0
+    global fieldoffset_index = 2
+    @test fieldoffset_constant() == 2
+end
+@test fieldoffset(TLayout, big(2)) == fieldoffset(TLayout, 0x02) == 2
+@test_throws InexactError fieldoffset(TLayout, typemax(Int64))
+for I in (Int, UInt8, Int128)
+    @test Core.Compiler.is_foldable(Base.infer_effects(fieldoffset, (DataType, I)))
+end
+@test Base.infer_return_type(() -> Val(fieldoffset(TLayout, 2))) === Val{UInt(2)}
 
 @test fieldtype(Tuple{Vararg{Int8}}, 1) === Int8
 @test fieldtype(Tuple{Vararg{Int8}}, 10) === Int8
@@ -1330,6 +1389,18 @@ end
     @test length(methods(f, (Int,), TestMod33403.Sub)) == 0
 
     @test length(methods(g, ())) == 1
+end
+
+@testset "methods covered by a union of signatures" begin
+    f(::Int) = 1
+    f(::String) = 2
+    f(::Union{Int,String}) = 3
+    @test invoke(f, Tuple{Union{Int,String}}, 1) == 3
+    @test length(methods(f)) == 3
+    @test last(methods(f)).sig == Tuple{typeof(f),Union{Int,String}}
+    @test length(methods(f, (Vararg{Any},))) == 3
+    @test length(methods(f, @__MODULE__)) == 3
+    @test length(methods(f, (Int,))) == 1
 end
 
 module BodyFunctionLookup

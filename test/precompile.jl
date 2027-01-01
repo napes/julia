@@ -6795,6 +6795,47 @@ precompile_test_harness("@ccallable name conflicts") do load_path
     @test !occursin("@ccallable", output)
 end
 
+precompile_test_harness("field types without an end") do load_path
+    write(joinpath(load_path, "GrowingFieldsA.jl"),
+        """
+        module GrowingFieldsA
+        struct F{T}; x::Union{Nothing,F{F{T}}}; end
+        next(T) = Base.nonnothingtype(fieldtype(T, 1))
+        next(T, n) = n == 0 ? T : next(next(T), n - 1)
+        build(T, n) = n == 0 ? T(nothing) : T(build(next(T), n - 1))
+        levels(x) = x === nothing ? 0 : 1 + levels(x.x)
+        const V = build(F{Int}, 2)
+        end
+        """)
+    write(joinpath(load_path, "GrowingFieldsB.jl"),
+        """
+        module GrowingFieldsB
+        using GrowingFieldsA: F, build, next
+        struct Own end
+        const V = build(F{Own}, 6)
+        const T9 = next(F{Int}, 9)
+        end
+        """)
+    Base.compilecache(Base.PkgId("GrowingFieldsB"))
+    # one has more levels than the image, and the other one fewer
+    @eval using GrowingFieldsA
+    A = invokelatest(getglobal, @__MODULE__, :GrowingFieldsA)
+    T12 = invokelatest(A.next, A.F{Int}, 12)
+    @eval using GrowingFieldsB
+    B = invokelatest(getglobal, @__MODULE__, :GrowingFieldsB)
+    invokelatest() do
+        @test A.next(B.T9, 3) === T12
+        @test A.levels(B.V) == 7
+        for T in (A.F{Int}, A.F{B.Own}, A.F{Int8})
+            for _ in 1:15
+                @test A.next(T) === A.F{T}
+                @test sizeof(T) == sizeof(Int) && T(nothing).x === nothing
+                T = A.next(T)
+            end
+        end
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

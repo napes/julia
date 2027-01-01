@@ -1029,6 +1029,213 @@ using Test
         end
         @test !isdefined(@__MODULE__, :TG_CacheFail)
         @test stale_tuple_cache_refs(:TG_CacheFail) == 0
+
+        # The same for the duplicates in a group, where another member is new
+        for x in (Int, Int8)
+            @eval typegroup
+                struct TG_CacheKept{T}
+                    t::Tuple{TG_CacheKept{Int}, TG_CacheNew}
+                    TG_CacheKept{T}(t) where {T} = new(t)
+                end
+                struct TG_CacheNew
+                    x::$x
+                end
+                struct TG_CacheOther
+                    t::Tuple{TG_CacheOther, Int}
+                    TG_CacheOther(t) = new(t)
+                end
+            end
+        end
+        @test stale_tuple_cache_refs(:TG_CacheOther, TG_CacheOther) == 0
+    end
+
+    @testset "redefinition" begin
+        get(m, names...) = map(name -> invokelatest(getglobal, m, name), names)
+
+        # the members are compared together, as they refer to each other
+        m = Module()
+        function define(x, super)
+            Core.eval(m, :(typegroup
+                struct C{T} <: $super{B{T}}; c::Union{Nothing, C{T}}; end
+                struct B{T}; a::Union{Vector{T}, A}; b::Tuple{Vararg{B}}; B{T}() where {T} = 0; end
+                mutable struct A <: Ref{B}; x::$x; end
+            end))
+            return get(m, :A, :B, :C)
+        end
+        old = define(Int, Ref)
+        @test define(Int, Ref) === old
+        # only C changes, and refers to the B that is kept
+        A, B, C = define(Int, AbstractSet)
+        @test (A, B) === old[1:2] && C !== old[3]
+        @test supertype(C{Int}) === AbstractSet{B{Int}}
+        @test fieldtype(C{Int}, :c) === Union{Nothing, C{Int}}
+        # B changes with A, and C with B
+        A2, B2, C2 = define(Int8, AbstractSet)
+        @test A2 !== A && B2 !== B && C2 !== C
+        @test fieldtype(B2{Int}, :a) === Union{Vector{Int}, A2}
+        @test supertype(C2{Int}) === AbstractSet{B2{Int}}
+        # and objects of the old types don't get into the new ones
+        @test !(invokelatest(C{Int}, nothing) isa C2{Int})
+
+        # a type that is defined already, by itself or in another group
+        Core.eval(m, :(struct D end))
+        D, = get(m, :D)
+        for _ in 1:2
+            Core.eval(m, :(typegroup
+                struct D end
+                struct E; d::D; end
+            end))
+            @test get(m, :D) === (D,)
+            @test fieldtype(get(m, :E)[1], 1) === D
+            @test invokelatest(get(m, :E)[1], invokelatest(D)) isa get(m, :E)[1]
+        end
+
+        # the same shape in another order of the parameters or of the references is a new type
+        for (F, G) in ((:(F{T,S}), :(G{S,T})), (:(F{T,S}), :(G{T,S})), (:(F{T,S}), :(F{T,S})))
+            old = isdefined(m, :F) ? get(m, :F, :G) : nothing
+            Core.eval(m, :(typegroup
+                struct F{T,S}; x::Union{Nothing, $G}; end
+                struct G{T,S}; x::Union{Nothing, $F}; end
+            end))
+            @test get(m, :F)[1] !== (old === nothing ? nothing : old[1])
+        end
+
+        # the new type of a field can violate a bound with the old H
+        Core.eval(m, :(struct Bounded{X<:Real} end))
+        for (super, x) in (Any => Int, Real => :(Bounded{H}))
+            Core.eval(m, :(typegroup
+                struct H <: $super; end
+                struct I{T}; x::$x; end
+            end))
+        end
+        H, I = get(m, :H, :I)
+        @test fieldtype(I{Int}, 1) === get(m, :Bounded)[1]{H}
+    end
+
+    @testset "definition of all types or none" begin
+        m = Module()
+        Core.eval(m, :(const kept = 1; taken = 1))
+        world = Base.get_world_counter()
+        @test_throws ErrorException Core.eval(m, :(typegroup
+            struct First; x::taken; end
+            struct taken; end
+            struct Last; end
+        end))
+        @test !invokelatest(isdefined, m, :First)
+        @test !invokelatest(isdefined, m, :Last)
+        @test invokelatest(getglobal, m, :taken) === 1
+        # an existing type stays too
+        Core.eval(m, :(struct Again; x::Int; end))
+        Again = invokelatest(getglobal, m, :Again)
+        @test_throws ErrorException Core.eval(m, :(typegroup
+            struct Again; x::taken; end
+            struct taken; end
+        end))
+        @test invokelatest(getglobal, m, :Again) === Again
+        # the types of a group become visible in the same world
+        Core.eval(m, :(typegroup
+            struct W1; x::Union{Nothing, W2}; end
+            struct W2; x::Union{Nothing, W1}; end
+        end))
+        first_world(name) = Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(m, name)).min_world
+        @test first_world(:W1) == first_world(:W2)
+    end
+
+    @testset "field types without an end, through a supertype" begin
+        m = Module()
+        Core.eval(m, :(abstract type AbsV{T} end))
+        Core.eval(m, Expr(:typegroup, quote
+            struct G{T}; x::Union{Nothing, HG{G{T}}}; end
+            struct HG{T} <: AbsV{G{T}}; y::Int; end
+        end))
+        Core.eval(m, :(struct Q <: AbsV{G{G{G{G{G{G{Q}}}}}}}; q::Int; end))
+        AbsV, G, HG, Q = (invokelatest(getglobal, m, s) for s in (:AbsV, :G, :HG, :Q))
+        elt(::Type{<:AbsV{T}}) where {T} = T
+        complete(T) = invokelatest(sizeof, T) == sizeof(Int) && invokelatest(T, nothing).x === nothing
+        T = G{Int}
+        for _ in 1:12
+            E = elt(Base.nonnothingtype(fieldtype(T, 1)))
+            @test E === G{T}
+            @test complete(E)
+            T = E
+        end
+        T = G{Int8}
+        for _ in 1:6
+            T = G{T}
+            @test complete(elt(HG{T}))
+        end
+        @test complete(elt(Q))
+        # with unfinished types around, a layout that leads back to its type while it is made
+        Core.eval(m, Expr(:typegroup, quote
+            struct A1; x::Union{A3{String,String}, A4{Int,String}}; end
+            struct A2{A,B} <: AbsV{A1}; end
+            struct A3{A,B}; x::Vector{A2{String,String}}; y::Tuple{Union{Nothing,A2{A,A}}}; end
+            struct A4{A,B} <: AbsV{A1}; x::Tuple{Vararg{Vector{B}}}; y::Nothing; z::A4{String,B}; end
+        end))
+        A1, A2, A3 = (invokelatest(getglobal, m, s) for s in (:A1, :A2, :A3))
+        a = invokelatest(A3{String,String}, A2{String,String}[], (nothing,))
+        @test invokelatest(A1, a).x === a
+        @test sizeof(A3{Int,Int}) == 2sizeof(Int)
+    end
+
+    @testset "layouts that lead back through a bound, Type, or a supertype" begin
+        for ref in (:(Ref{X} where X<:B2{A,B}), :(Type{Vector{B2{A,B}}}))
+            m = Module()
+            Core.eval(m, Expr(:typegroup, quote
+                struct B1{A,B}; x::Tuple{B3,Int}; y::Union{B,Tuple{B,B2{String,String}}}; end
+                mutable struct B2{A,B}; x::Type{B1{String,String}}; y::A; z::B3{B,Int}; B2{A,B}() where {A,B} = new{A,B}(); end
+                struct B3{A,B}; x::$ref; B3{A,B}() where {A,B} = new{A,B}(); end
+            end))
+            B1, B2, B3 = (invokelatest(getglobal, m, s) for s in (:B1, :B2, :B3))
+            @test sizeof(B3{Int,Int}) == sizeof(Int)
+            b = invokelatest(B2{Int,Int8})
+            b.z = invokelatest(B3{Int8,Int})
+            @test b.z isa B3{Int8,Int}
+            @test invokelatest(B1{Int,Int}, (b.z, 1), 2).y === 2
+        end
+        # to make C1{A,A} makes its supertype, and the tuple in that needs the layout of C2{Int}
+        m = Module()
+        Core.eval(m, :(abstract type AbsV{T} end))
+        Core.eval(m, Expr(:typegroup, quote
+            struct C1{A,B} <: AbsV{Tuple{B,C2{Int}}}; x::Int; end
+            struct C2{A}; x::Union{A,Ref{X} where X<:C1{String,String}}; y::C1{A,A}; end
+            struct C3{T} <: AbsV{C4{T}}; x::Int; end
+            struct C4{T}; x::C3{T}; y::T; end
+        end))
+        C1, C2, C3, C4 = (invokelatest(getglobal, m, s) for s in (:C1, :C2, :C3, :C4))
+        @test supertype(C1{Int,Int8}) === m.AbsV{Tuple{Int8,C2{Int}}}
+        @test invokelatest(C2{Int}, 1, invokelatest(C1{Int,Int}, 2)).y.x === 2
+        # a mention alone needs no layout
+        @test Base.allocatedinline(C4{Int})
+    end
+
+    @testset "Vararg of a member with parameters" begin
+        m = Module()
+        ex = Expr(:typegroup, quote
+            struct V1{T}; x::Tuple{Vararg{V2{T}}}; y::Tuple{Int,Vararg{V2{T},2}}; end
+            struct V2{T}; x::T; y::Vector{Tuple{Vararg{V1{T}}}}; end
+            struct V3{T,N}; x::Tuple{Vararg{V2{T},N}}; y::Tuple{Vararg{Union{Nothing,V3{T,N}}}}; end
+            struct V4{T} <: Ref{Tuple{Vararg{V4{T}}}}; x::(Tuple{Vararg{V5{X}}} where X<:T); end
+            struct V5{T}; x::NTuple{2,V4{T}}; y::NTuple{3,V5}; end
+        end)
+        Core.eval(m, ex)
+        types = V1, V2, V3, V4, V5 = map(s -> invokelatest(getglobal, m, s), (:V1, :V2, :V3, :V4, :V5))
+        @test fieldtypes(V1{Int}) === (Tuple{Vararg{V2{Int}}}, Tuple{Int,V2{Int},V2{Int}})
+        @test fieldtypes(V2{Int}) === (Int, Vector{Tuple{Vararg{V1{Int}}}})
+        @test fieldtypes(V3{Int,2}) === (Tuple{V2{Int},V2{Int}}, Tuple{Vararg{Union{Nothing,V3{Int,2}}}})
+        @test supertype(V4{Int}) === Ref{Tuple{Vararg{V4{Int}}}}
+        @test fieldtype(V4{Real}, 1) == (Tuple{Vararg{V5{X}}} where X<:Real)
+        @test fieldtypes(V5{Int}) === (Tuple{V4{Int},V4{Int}}, Tuple{V5,V5,V5})
+        v = invokelatest(V2{Int}, 1, [])
+        @test invokelatest(V1{Int}, (v, v, v), (1, v, v)).x === (v, v, v)
+        Core.eval(m, ex)
+        @test map(s -> invokelatest(getglobal, m, s), (:V1, :V2, :V3, :V4, :V5)) === types
+        for bad in (:(Vararg{V2{T},Int8}), :(Vararg{V2{T},-1}), :(Vararg{V2{T},1,2}))
+            @test_throws Union{TypeError,ErrorException,ArgumentError} Core.eval(Module(), Expr(:typegroup, quote
+                struct V1{T}; x::Tuple{$bad}; end
+                struct V2{T}; x::T; end
+            end))
+        end
     end
 
 end

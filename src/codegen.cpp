@@ -1437,6 +1437,14 @@ static const auto jlgetnthfieldchecked_func = new JuliaFunction<TypeFnContextAnd
             Attributes(C, {Attribute::NonNull}),
             {}); },
 };
+static const auto jlloadfieldtypes_func = new JuliaFunction<>{
+    XSTR(jl_load_field_types),
+    [](LLVMContext &C) {
+        auto T_prjlvalue = JuliaType::get_prjlvalue_ty(C);
+        return FunctionType::get(T_prjlvalue, {T_prjlvalue}, false);
+    },
+    nullptr,
+};
 static const auto jlfieldindex_func = new JuliaFunction<>{
     XSTR(jl_field_index),
     [](LLVMContext &C) {
@@ -2236,6 +2244,7 @@ public:
     Value *pgcstack = NULL;
     Instruction *topalloca = NULL;
     Value *world_age_at_entry = NULL;
+    AllocaInst *toplevel_world = nullptr;
 
     // `AllocaInst *` used as stack temporaries. This opts in to optimization via LLVM's StackColoring pass.
     SmallVector<WeakVH, 0> stack_temporaries;
@@ -3885,7 +3894,7 @@ static jl_cgval_t emit_globalref_partition(jl_codectx_t &ctx, jl_binding_partiti
         return mark_julia_const(ctx, constval);
     }
     jl_value_t *ty = kind == PARTITION_KIND_DECLARED ? nullptr : bpart->restriction;
-    Value *bpval = julia_binding_pvalue(ctx, julia_binding_gv(ctx, bnd));
+    Value *bpval = julia_binding_pvalue(ctx, julia_binding_gv(ctx, bpart->value_binding));
     if (ty == nullptr)
         ty = (jl_value_t*)jl_any_type;
     return update_julia_type(ctx, emit_checked_var(ctx, bpval, name, (jl_value_t*)mod, false, ctx.alias().binding, order), ty);
@@ -3974,7 +3983,6 @@ static jl_cgval_t emit_globalop(jl_codectx_t &ctx, jl_binding_t *bnd, jl_binding
 {
     jl_module_t *mod = bnd->globalref->mod;
     jl_sym_t *sym = bnd->globalref->name;
-    Value *bp = julia_binding_gv(ctx, bnd);
     const char *fname = store_kind_name(op, "global");
     if (bpart && jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL && bpart->restriction) {
         jl_value_t *ty = bpart->restriction;
@@ -3984,11 +3992,13 @@ static jl_cgval_t emit_globalop(jl_codectx_t &ctx, jl_binding_t *bnd, jl_binding
             if (rval.typ == jl_bottom_type)
                 return jl_cgval_t();
         }
+        Value *bp = julia_binding_gv(ctx, bpart->value_binding);
         return typed_store(ctx, julia_binding_pvalue(ctx, bp), rval, cmp, ty,
                            ctx.alias().binding, nullptr, bp, /*isboxed*/true,
                            Order, FailOrder, 0, nullptr, op, /*maybe_null*/true,
                            modifyop, fname, mod, sym);
     }
+    Value *bp = julia_binding_gv(ctx, bnd);
     Value *r = emit_globalop_runtime_call(ctx, op, bp, bpart, mod, sym, rval, cmp, modifyop);
     switch (op) {
     case StoreKind::Set:
@@ -4542,8 +4552,8 @@ static jl_cgval_t emit_isdefinedglobal_partition(jl_codectx_t &ctx, jl_binding_p
     assert(globalref_partition_is_inlinable(bpart));
     if (!jl_bkind_is_some_global(kind))
         return mark_julia_const(ctx, jl_bkind_is_defined_constant(kind) ? jl_true : jl_false);
-    // A typed or weakly-declared global: the binding's own value slot.
-    Value *bp = julia_binding_gv(ctx, jl_binding_partition_owner(bpart));
+    // A typed or weakly-declared global uses the slot of this declaration.
+    Value *bp = julia_binding_gv(ctx, bpart->value_binding);
     bp = julia_binding_pvalue(ctx, bp);
     LoadInst *v = ctx.builder.CreateAlignedLoad(ctx.types().T_prjlvalue, bp, Align(sizeof(void*)));
     jl_aliasinfo_t ai = ctx.alias().binding;
@@ -5549,6 +5559,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
 
     else if (f == BUILTIN(_svec_len) && nargs == 1) {
         const jl_cgval_t &obj = argv[1];
+        emit_typecheck(ctx, obj, (jl_value_t*)jl_simplevector_type, "_svec_len");
         Value *len;
         if (obj.constant && jl_is_svec(obj.constant)) {
             len = ConstantInt::get(ctx.types().T_size, jl_svec_len(obj.constant));
@@ -5898,9 +5909,14 @@ isdefined_unknown_idx:
     }
 
     else if (f == BUILTIN(compilerbarrier) && (nargs == 2)) {
-        emit_typecheck(ctx, argv[1], (jl_value_t*)jl_symbol_type, "compilerbarrier");
         const jl_cgval_t &setting = argv[1];
-        if (setting.constant && setting.constant == (jl_value_t*)jl_symbol("blackbox")) {
+        // Leave a setting that isn't known to be valid to the builtin, which checks it
+        if (!setting.constant || !(setting.constant == (jl_value_t*)jl_symbol("type") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("const") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("conditional") ||
+                                   setting.constant == (jl_value_t*)jl_symbol("blackbox")))
+            return false;
+        if (setting.constant == (jl_value_t*)jl_symbol("blackbox")) {
             const jl_cgval_t &obj = argv[2];
             if (obj.V) {
                 Value *V = obj.V;
@@ -7620,7 +7636,10 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
         return jl_cgval_t((jl_value_t*)jl_nothing_type);
     }
     else if (head == jl_latestworld_sym && !jl_is_method(ctx.linfo->def.method)) {
-        emit_tls_world_age_store(ctx, emit_world_counter_load(ctx));
+        Value *world = emit_world_counter_load(ctx);
+        emit_tls_world_age_store(ctx, world);
+        if (ctx.toplevel_world)
+            ctx.builder.CreateAlignedStore(world, ctx.toplevel_world, ctx.types().alignof_ptr, true);
         return jl_cgval_t((jl_value_t*)jl_nothing_type);
     }
     else {
@@ -9701,6 +9720,13 @@ static jl_llvm_functions_t
         last_age = emit_tls_world_age_load(ctx);
     }
 
+    // Keep the last explicit increment across longjmp, even in nested handlers.
+    // The throwing call may have temporarily switched to a different world.
+    if (!jl_is_method(ctx.linfo->def.method) && !ctx.phic_slots_for_catch.empty()) {
+        ctx.toplevel_world = emit_static_alloca(ctx, ctx.types().T_size, ctx.types().alignof_ptr, false);
+        ctx.builder.CreateAlignedStore(emit_tls_world_age_load(ctx), ctx.toplevel_world, ctx.types().alignof_ptr, true);
+    }
+
     // step 7. allocate local variables slots
     // must be in the first basic block for the llvm mem2reg pass to work
     auto allocate_local = [&ctx, &dbuilder, &debugcache, topdebugloc, va, debug_enabled](jl_varinfo_t &varinfo, jl_sym_t *s, int i) JL_CANSAFEPOINT {
@@ -10565,6 +10591,11 @@ static jl_llvm_functions_t
                 ctx.builder.CreateCondBr(isz, tryblk, catchpop);
                 ctx.builder.SetInsertPoint(catchpop);
                 {
+                    if (ctx.toplevel_world) {
+                        Value *world = ctx.builder.CreateAlignedLoad(ctx.types().T_size, ctx.toplevel_world, ctx.types().alignof_ptr, true);
+                        Value *saved = emit_ptrgep(ctx, ehbuff, offsetof(jl_handler_t, world_age));
+                        ctx.builder.CreateAlignedStore(world, saved, ctx.types().alignof_ptr);
+                    }
                     ctx.builder.CreateCall(prepare_call(jlleave_func), {get_current_task(ctx), ConstantInt::get(getInt32Ty(ctx.builder.getContext()), 1)});
                     ctx.builder.CreateLifetimeEnd(ehbuff);
                     ctx.builder.CreateBr(handlr);
@@ -11227,6 +11258,7 @@ static void init_jit_functions(void)
     add_named_global("jl_adopt_thread", &jl_adopt_thread);
     add_named_global(jlgetcfunctiontrampoline_func, &jl_get_cfunction_trampoline);
     add_named_global(jlgetnthfieldchecked_func, &jl_get_nth_field_checked);
+    add_named_global(jlloadfieldtypes_func, &jl_load_field_types);
     add_named_global(jlfieldindex_func, &jl_field_index);
     add_named_global(diff_gc_total_bytes_func, &jl_gc_diff_total_bytes);
     add_named_global(sync_gc_total_bytes_func, &jl_gc_sync_total_bytes);

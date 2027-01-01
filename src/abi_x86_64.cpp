@@ -113,6 +113,22 @@ struct Classification {
     }
 };
 
+// All members of an inline union overlap. Merge their classes at the same
+// offset, including any fields that extend into the second eightbyte.
+void classifyUnionMember(Classification& accum, jl_value_t *ty, uint64_t offset) const JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(ty)) {
+        jl_uniontype_t *u = (jl_uniontype_t*)ty;
+        classifyUnionMember(accum, u->a, offset);
+        classifyUnionMember(accum, u->b, offset);
+    }
+    else {
+        ty = normalize_typeofbottom_layout_alias(ty);
+        assert(jl_is_datatype(ty));
+        classifyType(accum, (jl_datatype_t*)ty, offset);
+    }
+}
+
 /*else if (ty == jl_float80_type) { //if this is ever added
         accum.addField(offset, X87);
         accum.addField(offset+8, X87Up);
@@ -170,13 +186,20 @@ void classifyType(Classification& accum, jl_datatype_t *dt, uint64_t offset) con
             if (jl_field_size(dt, i) == 0)
                 continue;
             jl_value_t *ty = jl_field_type(dt, i);
+            uint64_t field_offset = offset + jl_field_offset(dt, i);
             if (jl_field_isptr(dt, i))
                 ty = (jl_value_t*)jl_voidpointer_type;
-            else if (!jl_is_datatype(ty)) { // inline union
-                accum.addField(offset, Memory);
+            else if (jl_is_uniontype(ty)) {
+                classifyUnionMember(accum, ty, field_offset);
+                // The selector follows the payload and may be in a different eightbyte.
+                accum.addField(field_offset + jl_field_size(dt, i) - 1, Integer);
                 continue;
             }
-            classifyType(accum, (jl_datatype_t*)ty, offset + jl_field_offset(dt, i));
+            else if (!jl_is_datatype(ty)) {
+                accum.addField(field_offset, Memory);
+                continue;
+            }
+            classifyType(accum, (jl_datatype_t*)ty, field_offset);
         }
     }
     else {

@@ -2578,3 +2578,125 @@ vararg_sret() = @ccall libccalltest.test_va_sret(1.5::Cdouble; 2::Cint)::LargeVa
         @test occursin(r"call void \(ptr, double, \.\.\.\)", ir)
     end
 end
+
+module ForeignOperandOrder
+using Test
+firstcb(a,b) = Cint(10a+b)
+secondcb(a,b) = Cint(100a+b)
+const p = @cfunction(firstcb, Cint, (Any, Cint))
+const q = @cfunction(secondcb, Cint, (Any, Cint))
+one(a) = Cint(10+a)
+two(a) = Cint(20+a)
+const p1 = @cfunction(one, Cint, (Any,))
+const q1 = @cfunction(two, Cint, (Any,))
+@testset "ccall reads Any and Core.Any arguments in the same order" begin
+    f = p
+    a = 1
+    v = ccall(f, Cint, (Any,Cint), a, (f=q; a=2; 3))
+    @test v == 103
+    f = p
+    a = 1
+    @test ccall(f, Cint, (Core.Any,Cint), a, (f=q; a=2; 3)) == v
+    @test f === q
+    f = p1
+    @test ccall(f, Cint, (Any,), (f=q1; 1)) == 21
+    local u
+    @test_throws UndefVarError ccall(p, Cint, (Any,Cint), u, (u=2; 2))
+end
+end
+
+module InlineUnionABI
+using Test
+if Sys.ARCH === :x86_64 && !Sys.iswindows()
+    const libccalltest = "libccalltest"
+    const Bytes{N} = Union{NTuple{N,UInt8},NTuple{N,Int8}}
+    struct Packed{N}
+        u::Bytes{N}
+    end
+    struct First
+        u::Bytes{7}
+        d::Float64
+    end
+    struct Middle
+        f::Float32
+        u::Bytes{3}
+        d::Float64
+    end
+    struct Last
+        d::Float64
+        u::Union{Int32,Float32}
+    end
+
+    struct FloatPayload
+        u::Union{Float64,Tuple{Float64}}
+    end
+    struct MixedPayload
+        u::Union{Float64,Int64}
+    end
+
+    # Compare payload and selector without reading a potentially invalid union tag.
+    function bytes(x::T, n) where T
+        b = Vector{UInt8}(undef, n)
+        ccall(:memcpy, Ptr{Cvoid}, (Ptr{UInt8}, Ref{T}, Csize_t), b, x, n)
+        return b
+    end
+    const received = Ref{Any}()
+    const reply = Ref{Any}()
+    function exchange(::Ptr{Cvoid}, lead, x::T) where T
+        received[] = (lead, x)
+        return reply[]::T
+    end
+
+    for (name, T) in ([(n+1, Packed{n}) for n in 1:15]..., (:first, First),
+                      (:middle, Middle), (:last, Last), (:float, FloatPayload),
+                      (:mixed, MixedPayload))
+        store = QuoteNode(Symbol(:store_union_, name))
+        load = QuoteNode(Symbol(:load_union_, name))
+        callback = QuoteNode(Symbol(:callback_union_, name))
+        @eval function checkone(x::$T, y::$T, n)
+            # Occupy xmm0 before passing the struct. Use a pointer for the result
+            # so mismatched argument and return conventions cannot cancel out.
+            out = Ref(y)
+            @test ccall(($store, libccalltest), Float64,
+                        (Ref{$T}, Float64, $T, Float64), out, 17.5, x, 1.5) == 19.0
+            @test bytes(out[], n) == bytes(x, n)
+            r = ccall(($load, libccalltest), $T, (Float64, Ref{$T}), 17.5, x)
+            @test bytes(r, n) == bytes(x, n)
+
+            # Return a different value from the one received. The extra pointer
+            # provides writable storage if a broken ABI expects a hidden result.
+            received[] = nothing
+            reply[] = y
+            cb = @cfunction(exchange, $T, (Ptr{Cvoid}, Float64, $T))
+            out[] = x
+            ccall(($callback, libccalltest), Cvoid,
+                  (Ref{$T}, Ref{$T}, Ptr{Cvoid}), out, x, cb)
+            @test received[][1] == 17.5
+            @test bytes(received[][2], n) == bytes(x, n)
+            @test bytes(out[], n) == bytes(y, n)
+        end
+    end
+
+    # Exercise both selector values in each direction.
+    function check(x, y, n=sizeof(x))
+        checkone(x, y, n)
+        checkone(y, x, n)
+    end
+
+    @testset "SysV x86-64 inline unions" begin
+        a(n) = ntuple(i -> UInt8(0x30 + i), n)
+        b(n) = ntuple(i -> Int8(-i), n)
+        for n in 1:15
+            @test sizeof(Packed{n}) == n + 1
+            check(Packed{n}(a(n)), Packed{n}(b(n)))
+        end
+        check(First(a(7), 7.5), First(b(7), -8.5))
+        check(Middle(2.5f0, a(3), 7.5), Middle(-3.5f0, b(3), -8.5))
+        # Skip the three trailing padding bytes.
+        check(Last(-42.75, Int32(5)), Last(3.25, -1.5f0), 13)
+        # A selector in the next eightbyte must leave a floating payload in XMM.
+        check(FloatPayload(-42.75), FloatPayload((3.25,)), 9)
+        check(MixedPayload(-42.75), MixedPayload(Int64(5)), 9)
+    end
+end
+end

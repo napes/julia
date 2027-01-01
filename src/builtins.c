@@ -1381,7 +1381,9 @@ static jl_value_t *get_fieldtype(jl_value_t *t, jl_value_t *f, int dothrow) JL_C
         JL_GC_POP();
         return ft;
     }
+    jl_finish_type(st);
     jl_svec_t *types = jl_get_fieldtypes(st);
+    jl_finish_field_types(st);
     int nf = jl_svec_len(types);
     if (nf > 0 && field_index >= nf-1 && st->name == jl_tuple_typename) {
         jl_value_t *ft = jl_field_type(st, nf-1);
@@ -1876,8 +1878,7 @@ JL_CALLABLE(jl_f_declare_const)
 {
     JL_NARGS(declare_const, 2, 3);
     JL_TYPECHK(declare_const, module, args[0]);
-    if (nargs == 3)
-        JL_TYPECHK(declare_const, symbol, args[1]);
+    JL_TYPECHK(declare_const, symbol, args[1]);
     jl_binding_t *b = jl_get_module_binding((jl_module_t *)args[0], (jl_sym_t *)args[1], 1);
     jl_value_t *val = nargs == 3 ? args[2] : NULL;
     jl_declare_constant_val(b, (jl_module_t *)args[0], (jl_sym_t *)args[1], val);
@@ -2010,6 +2011,7 @@ JL_CALLABLE(jl_f_apply_type)
 {
     JL_NARGSV(apply_type, 1);
     int i;
+    jl_finish_params(&args[1], nargs - 1);
     if (args[0] == (jl_value_t*)jl_anytuple_type) {
         for(i=1; i < nargs; i++) {
             jl_value_t *pi = args[i];
@@ -2711,6 +2713,10 @@ int references_name(jl_value_t *p, jl_typename_t *name, int affects_layout, int 
         return (T && references_name(T, name, affects_layout, freevars)) ||
                (N && references_name(N, name, affects_layout, freevars));
     }
+    if (jl_is_typeeq(p)) {
+        // a pointer, but making the type `T` can need the layout of its parameters (Type{Vector{T}})
+        return making_needs_layout_of(((jl_typeeq_t*)p)->T, name, NULL);
+    }
     if (jl_is_typevar(p))
         return 0; // already checked by unionall, if applicable
     if (jl_is_datatype(p)) {
@@ -2785,14 +2791,196 @@ JL_CALLABLE(jl_f__typebody)
     return args[0];
 }
 
+// The types in a definition (one, or a whole typegroup) that redefine an existing type
+typedef struct {
+    size_t n;
+    jl_datatype_t **old_types; // NULL where there is no old type to compare with
+    jl_datatype_t **new_types;
+    uint8_t *equiv; // whether the new type is assumed to be equivalent to the old one
+} jl_redefinition_t;
+
+static int new_type_index(jl_typename_t *tn, jl_redefinition_t *redef) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < redef->n; i++) {
+        if (redef->new_types[i]->name == tn)
+            return redef->equiv[i] ? (int)i : -1;
+    }
+    return -1;
+}
+
+static int references_new_type_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    jl_redefinition_t *redef = (jl_redefinition_t*)ctx;
+    if (jl_is_datatype(t)) {
+        for (size_t i = 0; i < redef->n; i++) {
+            if (redef->new_types[i]->name == ((jl_datatype_t*)t)->name)
+                return 1;
+        }
+    }
+    return 0;
+}
+JL_TYPE_WALKER(references_new_type_walk, references_new_type_visit)
+
+// Is `b`, from the declaration of a new type, the same type as `a`, from the declaration of the
+// type that it redefines? Each new type in `redef` that is assumed to be equivalent to its old
+// type stands for that one here, and `env` pairs the type variables of `a` with those of `b`.
+// This makes no types, since those could violate a bound, or get cached with the new types in them.
+static int equiv_declared_type(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env, jl_redefinition_t *redef) JL_CANSAFEPOINT
+{
+    if (a == b && (env == NULL || !jl_has_free_typevars(a)))
+        return 1;
+    if (jl_is_typevar(a) || jl_is_typevar(b)) {
+        for (jl_typeenv_t *pe = env; pe != NULL; pe = pe->prev) {
+            if ((jl_value_t*)pe->var == a || pe->val == b)
+                return (jl_value_t*)pe->var == a && pe->val == b;
+        }
+        return a == b;
+    }
+    if (jl_is_vararg(a) && jl_is_vararg(b)) {
+        jl_vararg_t *va = (jl_vararg_t*)a;
+        jl_vararg_t *vb = (jl_vararg_t*)b;
+        if (!va->T != !vb->T || !va->N != !vb->N)
+            return 0;
+        return (!va->T || equiv_declared_type(va->T, vb->T, env, redef)) &&
+               (!va->N || equiv_declared_type(va->N, vb->N, env, redef));
+    }
+    if (!jl_is_type(a) || !jl_is_type(b))
+        return jl_egal(a, b);
+    if (!jl_has_free_typevars(a) && !jl_has_free_typevars(b) && !references_new_type_walk(b, 0, NULL, redef))
+        return jl_types_equal(a, b);
+    if (jl_is_uniontype(a) && jl_is_uniontype(b)) {
+        // The order of the members can depend on whether they were complete when the union was made
+        size_t na = jl_count_union_components(a), nb = jl_count_union_components(b);
+        if (na != nb)
+            return 0;
+        for (int swap = 0; swap < 2; swap++) {
+            for (size_t i = 0; i < na; i++) {
+                int found = 0;
+                for (size_t k = 0; !found && k < na; k++) {
+                    size_t j = (i + k) % na; // they are mostly in the same order
+                    found = equiv_declared_type(jl_nth_union_component(a, swap ? j : i),
+                                                jl_nth_union_component(b, swap ? i : j), env, redef);
+                }
+                if (!found)
+                    return 0;
+            }
+        }
+        return 1;
+    }
+    if (jl_typetagof(a) != jl_typetagof(b))
+        return 0;
+    if (jl_is_datatype(a)) {
+        jl_datatype_t *dta = (jl_datatype_t*)a;
+        jl_datatype_t *dtb = (jl_datatype_t*)b;
+        if (dta->name != dtb->name) {
+            int i = new_type_index(dtb->name, redef);
+            if (i < 0 || dta->name != redef->old_types[i]->name)
+                return 0;
+        }
+        size_t n = jl_nparams(dta);
+        if (jl_nparams(dtb) != n)
+            return 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!equiv_declared_type(jl_tparam(dta, i), jl_tparam(dtb, i), env, redef))
+                return 0;
+        }
+        return 1;
+    }
+    if (jl_is_unionall(a)) {
+        jl_unionall_t *ua = (jl_unionall_t*)a;
+        jl_unionall_t *ub = (jl_unionall_t*)b;
+        if (!equiv_declared_type(ua->var->lb, ub->var->lb, env, redef) ||
+            !equiv_declared_type(ua->var->ub, ub->var->ub, env, redef))
+            return 0;
+        jl_typeenv_t e = { ua->var, (jl_value_t*)ub->var, env };
+        return equiv_declared_type(ua->body, ub->body, &e, redef);
+    }
+    if (jl_is_some_Type(a))
+        return equiv_declared_type(jl_some_Type_T(a), jl_some_Type_T(b), env, redef);
+    if (jl_is_intersecttype(a))
+        return equiv_declared_type(((jl_uniontype_t*)a)->a, ((jl_uniontype_t*)b)->a, env, redef) &&
+               equiv_declared_type(((jl_uniontype_t*)a)->b, ((jl_uniontype_t*)b)->b, env, redef);
+    return 0;
+}
+
+// A supertype can have different syntax for the same type, e.g. two independent
+// `where` variables in the opposite order. Compare with the same free parameters
+// on both sides. Closing each side separately would also allow swapping them.
+static int equal_supertype(jl_redefinition_t *redef, size_t i) JL_CANSAFEPOINT
+{
+    jl_datatype_t *old_dt = redef->old_types[i];
+    jl_datatype_t *new_dt = redef->new_types[i];
+    jl_value_t *super = (jl_value_t*)new_dt->super;
+    if (old_dt->super->name != new_dt->super->name)
+        return 0;
+    // Replace self references before instantiation. In a group, replacing
+    // names one at a time could cache a type containing another new member.
+    for (size_t j = 0; j < redef->n; j++) {
+        jl_redefinition_t member = { 1, NULL, &redef->new_types[j], NULL };
+        if (j != i && references_new_type_walk(super, 0, NULL, &member))
+            return 0;
+    }
+    JL_GC_PUSH1(&super);
+    JL_TRY {
+        super = jl_substitute_datatype(super, new_dt, old_dt);
+        super = jl_instantiate_type_in_env(super, (jl_unionall_t*)new_dt->name->wrapper,
+                                           jl_svec_data(old_dt->parameters));
+    }
+    JL_CATCH {
+        // A changed supertype can make a bound invalid with the old type.
+        super = jl_bottom_type;
+    }
+    int equal = jl_types_equal((jl_value_t*)old_dt->super, super);
+    JL_GC_POP();
+    return equal;
+}
+
+// Do the new type `i` in `redef` and the type that it redefines declare the same supertype, and,
+// with `fields`, the same field types?
+static int equiv_declaration(jl_redefinition_t *redef, size_t i, int fields) JL_CANSAFEPOINT
+{
+    jl_datatype_t *old_dt = redef->old_types[i];
+    jl_datatype_t *new_dt = redef->new_types[i];
+    size_t np = jl_nparams(new_dt);
+    // The parameters of the two types are the same variables: compared as types that each bring
+    // their own, `Super{A,B}` and `Super{B,A}` would be equal.
+    jl_typeenv_t *env = (jl_typeenv_t*)alloca((np + 1) * sizeof(jl_typeenv_t));
+    for (size_t k = 0; k < np; k++) {
+        env[k].var = (jl_tvar_t*)jl_tparam(old_dt, k);
+        env[k].val = jl_tparam(new_dt, k);
+        env[k].prev = k == 0 ? NULL : &env[k - 1];
+    }
+    env = np == 0 ? NULL : &env[np - 1];
+    if (!equiv_declared_type((jl_value_t*)old_dt->super, (jl_value_t*)new_dt->super, env, redef) &&
+        !equal_supertype(redef, i))
+        return 0;
+    if (!fields || old_dt->types == NULL || new_dt->types == NULL)
+        return 1;
+    size_t nf = jl_svec_len(new_dt->types);
+    if (jl_svec_len(old_dt->types) != nf)
+        return 0;
+    for (size_t j = 0; j < nf; j++) {
+        if (!equiv_declared_type(jl_svecref(old_dt->types, j), jl_svecref(new_dt->types, j), env, redef))
+            return 0;
+    }
+    return 1;
+}
+
 // this is a heuristic for allowing "redefining" a type to something identical
-int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
+// (except for the types that it declares, which `equiv_declaration` compares)
+static int equiv_type_head(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
 {
     jl_datatype_t *dta = (jl_datatype_t*)jl_unwrap_unionall(ta);
     if (!jl_is_datatype(dta))
         return 0;
     jl_datatype_t *dtb = (jl_datatype_t*)jl_unwrap_unionall(tb);
+    // A specialization bound to the name has arguments in place of the
+    // variables that the new supertype refers to.
+    if (ta != dta->name->wrapper && jl_has_free_typevars((jl_value_t*)dtb->super))
+        return 0;
+    // The constant may name the type of another module, which this one doesn't define again
     if (!(jl_typetagof(dta) == jl_typetagof(dtb) &&
+          dta->name->module == dtb->name->module &&
           dta->name->name == dtb->name->name &&
           dta->name->abstract == dtb->name->abstract &&
           dta->name->mutabl == dtb->name->mutabl &&
@@ -2813,13 +3001,6 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
     jl_value_t *a=NULL, *b=NULL;
     int ok = 1;
     JL_GC_PUSH2(&a, &b);
-    a = jl_rewrap_unionall((jl_value_t*)dta->super, dta->name->wrapper);
-    b = jl_rewrap_unionall((jl_value_t*)dtb->super, dtb->name->wrapper);
-    // if tb recursively refers to itself in its supertype, assume that it refers to ta
-    // before checking whether the supertypes are equal
-    b = jl_substitute_datatype(b, dtb, dta);
-    if (!jl_types_equal(a, b))
-        goto no;
     {
         JL_TRY {
             a = jl_apply_type(dtb->name->wrapper, jl_svec_data(dta->parameters), jl_nparams(dta));
@@ -2849,10 +3030,40 @@ int equiv_type(jl_value_t *ta, jl_value_t *tb) JL_CANSAFEPOINT
     return 0;
 }
 
+// Find which of the `n` new types can be replaced by the existing types that they redefine, and
+// set `equiv` for these. The types may refer to each other, so they are compared all at once: each
+// is first taken for its old type, as long as nothing shows that they differ. Where one does
+// differ, those that refer to it are different types too. Returns how many are equivalent.
+size_t jl_find_equiv_types(jl_value_t **old_types, jl_datatype_t **new_types, uint8_t *equiv, size_t n)
+{
+    size_t nequiv = 0;
+    jl_datatype_t **olds = (jl_datatype_t**)alloca(n * sizeof(jl_datatype_t*));
+    for (size_t i = 0; i < n; i++) {
+        equiv[i] = equiv_type_head(old_types[i], new_types[i]->name->wrapper);
+        olds[i] = equiv[i] ? (jl_datatype_t*)jl_unwrap_unionall(old_types[i]) : NULL;
+        nequiv += equiv[i];
+    }
+    jl_redefinition_t redef = { n, olds, new_types, equiv };
+    size_t before;
+    do {
+        before = nequiv;
+        for (size_t i = 0; i < n; i++) {
+            if (equiv[i] && !equiv_declaration(&redef, i, 1)) {
+                equiv[i] = 0;
+                nequiv--;
+            }
+        }
+    } while (nequiv != before && nequiv != 0);
+    return nequiv;
+}
+
 JL_CALLABLE(jl_f__equiv_typedef)
 {
     JL_NARGS(_equiv_typedef, 2, 2);
-    return equiv_type(args[0], args[1]) ? jl_true : jl_false;
+    jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(args[1]);
+    JL_TYPECHK(_equiv_typedef, datatype, (jl_value_t*)dt);
+    uint8_t equiv;
+    return jl_find_equiv_types(&args[0], &dt, &equiv, 1) ? jl_true : jl_false;
 }
 
 // IntrinsicFunctions ---------------------------------------------------------

@@ -1008,10 +1008,12 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
     jl_array_t *copy = NULL;
     jl_value_t *stmt_copy = NULL;
     jl_svec_t *sparam_vars = jl_outer_unionall_vars(m->sig);
-    JL_GC_PUSH4(&copy, &stmt_copy, &sparam_vars, &src);
+    jl_value_t *gen_value = NULL;
+    JL_GC_PUSH5(&copy, &stmt_copy, &sparam_vars, &src, &gen_value);
     assert(jl_typetagis(src->code, jl_array_any_type));
     jl_array_t *stmts = (jl_array_t*)src->code;
     size_t i, n = jl_array_nrows(stmts);
+    size_t gen_ret = n;
     size_t foreign_id_k = 0;
     copy = jl_alloc_vec_any(n);
     for (i = 0; i < n; i++) {
@@ -1065,9 +1067,13 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
                 }
                 st = jl_nothing;
             }
-            else if (nargs == 2 && jl_exprarg(st, 0) == (jl_value_t*)jl_generated_sym) {
+            else if ((nargs == 2 || nargs == 3) && jl_exprarg(st, 0) == (jl_value_t*)jl_generated_sym) {
                 if (m->generator != NULL)
                     jl_error("duplicate @generated function body");
+                if (nargs == 3) {
+                    gen_ret = i;
+                    gen_value = jl_exprarg(st, 2);
+                }
                 jl_value_t *gexpr = jl_exprarg(st, 1);
                 // the frontend would put (new (core GeneratedFunctionStub) funcname argnames sp) here, for example
                 jl_gc_write(m, m->generator, jl_value_t, jl_toplevel_eval(m->module, gexpr));
@@ -1104,6 +1110,12 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
         src->nargs = m->nargs;
     assert(m->nargs == src->nargs);
     jl_gc_write(src, src->code, jl_array_t, copy);
+    if (gen_ret != n) {
+        jl_datatype_t *wrapper = (jl_datatype_t*)jl_get_global(jl_core_module, jl_symbol("GeneratedWithReturnType"));
+        stmt_copy = jl_box_long(gen_ret);
+        jl_gc_write(m, m->generator, jl_value_t,
+                    jl_new_struct(wrapper, m->generator, src, stmt_copy, gen_value));
+    }
     jl_gc_write(m, m->slot_syms, jl_value_t, jl_compress_argnames(src->slotnames));
     if (gen_only) {
         m->source = NULL;

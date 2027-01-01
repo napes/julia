@@ -391,6 +391,8 @@ jl_method_t *jl_mk_builtin_func(jl_datatype_t *dt, jl_sym_t *sname, jl_fptr_args
         0, 1, ~(size_t)0, 0, jl_nothing, di, edges);
     jl_atomic_store_relaxed(&codeinst->specptr.fptr1, fptr);
     jl_atomic_store_relaxed(&codeinst->invoke, jl_fptr_args);
+    // `jl_read_codeinst_invoke` waits for this flag once it sees a specptr
+    jl_atomic_store_relaxed(&codeinst->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
     jl_mi_cache_insert(mi, codeinst);
 
     newentry = jl_typemap_alloc(tuptyp, NULL, jl_emptysvec,
@@ -2589,6 +2591,16 @@ static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **is
 }
 
 
+static int method_in_interferences(jl_method_t *m2, jl_method_t *m) JL_NOTSAFEPOINT;
+
+// does `m2` replace `m`? Both stay in the table, since deleting `m2` brings `m` back
+static int method_replaces(jl_method_t *m2, jl_method_t *m) JL_CANSAFEPOINT
+{
+    return !(jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_WHICH) &&
+           method_in_interferences(m2, m) && !method_in_interferences(m, m2) &&
+           jl_types_equal(m->sig, m2->sig);
+}
+
 // check if `type` is replacing `m` with an ambiguity here, given other methods in `d` that already match it
 static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_t *const *d, size_t n, jl_value_t *isect, jl_value_t *isect2, char *morespec) JL_CANSAFEPOINT
 {
@@ -2598,18 +2610,17 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // see if m2 also fully covered this intersection
         if (m == m2 || !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
-        if (morespec[k])
-            // not actually shadowing this--m2 will still be better
+        // a replaced method was not a previous match: its replacement was
+        size_t r = 0;
+        while (r < n && !method_replaces(d[r], m2))
+            r++;
+        if (r < n)
+            continue;
+        // Specificity is not transitive. Even if m2 beats the new method,
+        // the latter can block m. Skip only if m could not win before
+        // and the new method cannot win now.
+        if ((morespec[k] || ambig) && !jl_type_morespecific(m->sig, m2->sig))
             return 0;
-        // if type is not more specific than m (thus now dominating it)
-        // then there is a new ambiguity here,
-        // since m2 was also a previous match over isect,
-        // see if m was previously dominant over all m2
-        // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
-            // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
-            return 0;
-        }
     }
     return 1;
 }
@@ -3370,7 +3381,7 @@ jl_typemap_entry_t *jl_method_table_add(jl_methtable_t *mt, jl_method_t *method,
     return newentry;
 }
 
-static int has_key(jl_genericmemory_t *keys, jl_value_t *key)
+static int has_key(jl_genericmemory_t *keys, jl_value_t *key) JL_NOTSAFEPOINT
 {
     for (size_t l = keys->length, i = 0; i < l; i++) {
         jl_value_t *k = jl_genericmemory_ptr_ref(keys, i);
@@ -3438,6 +3449,12 @@ static int admissible_cover(jl_method_t *m, jl_method_t *m2, jl_array_t *t, arra
     return 1;
 }
 
+// Whether the signature `sig` matches every call with arguments of the type `ti`
+static int sig_covers(jl_value_t *ti, jl_value_t *sig) JL_CANSAFEPOINT
+{
+    return jl_subtype(ti, sig) && !jl_calls_vary_in_kind(ti, sig);
+}
+
 // Whether `ti` is contained in the union of the signatures of the `n` methods
 // in `ms` (trivially false for an empty list).
 static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n) JL_CANSAFEPOINT
@@ -3452,7 +3469,7 @@ static int union_of_sigs_covers(jl_value_t *ti, jl_method_t **ms, size_t n) JL_C
     JL_GC_PUSH1(&u);
     u = jl_type_union((jl_value_t**)sigs.items, sigs.len);
     arraylist_free(&sigs);
-    int result = jl_subtype(ti, u);
+    int result = sig_covers(ti, u);
     JL_GC_POP();
     return result;
 }
@@ -3585,7 +3602,7 @@ static int check_dominance_transfer(jl_method_t *D, jl_value_t *ti, jl_method_t 
 // ambiguity-reporting consumers still see it.
 //
 // The return value certifies whether to drop m from the reported matches.
-static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t *t, arraylist_t *visited, jl_method_t *minmaxm, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
+static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t *t, arraylist_t *visited, jl_method_t *minmaxm, int union_covers, int include_ambiguous, int *has_ambiguity) JL_CANSAFEPOINT
 {
     // Outcome of the cover analysis for one match `m` over its region `ti`, in
     // increasing strength -- each step of the analysis only ever raises it:
@@ -3605,7 +3622,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     // probe it directly before scanning the interference set in storage order.
     int probed_minmax = 0;
     if (minmaxm != NULL && method_morespecific_recorded(minmaxm, m) &&
-        jl_subtype(ti, (jl_value_t*)minmaxm->sig)) {
+        sig_covers(ti, (jl_value_t*)minmaxm->sig)) {
         probed_minmax = 1;
         // m can never win dispatch here.
         // Drop m if minmaxm also takes over the roles m had in the sort:
@@ -3630,10 +3647,11 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
         jl_method_t *m2 = (jl_method_t*)jl_genericmemory_ptr_ref(interferences, i);
         if (!admissible_cover(m, m2, t, visited))
             continue;
-        arraylist_push(&covers, (void*)m2);
+        if (union_covers)
+            arraylist_push(&covers, (void*)m2);
         if (probed_minmax && m2 == minmaxm)
             continue; // its transfer already failed above
-        if (!jl_subtype(ti, (jl_value_t*)m2->sig))
+        if (!sig_covers(ti, (jl_value_t*)m2->sig))
             continue;
         status = (prove_transfer && !check_dominance_transfer(m, ti, &m2, 1, t)) ?
                  COVER_AMBIGUOUS : COVER_CERTIFIED;
@@ -3707,7 +3725,7 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
         }
         if (include_ambiguous)
             break; // the rest of the scan could only set *has_ambiguity again
-        if (jl_subtype(ti, m2->sig)) {
+        if (sig_covers(ti, m2->sig)) {
             result = 1;
             break;
         }
@@ -3783,13 +3801,7 @@ static void invalidate_method_dispatch(struct activate_env *env, jl_method_t *m,
         if ((jl_value_t*)mi == jl_nothing)
             continue;
         if (jl_type_intersection2(type, mi->specTypes, &isect, &isect2)) {
-            // Replacing a method--see if this really was the selected method previously
-            // over the intersection (not ambiguous) and the new method will be selected now (morespec).
-            // TODO: this only checks pair-wise for ambiguities, but the ambiguities could arise from the interaction of multiple methods
-            // and thus might miss a case where we introduce an ambiguity between`.u two existing methods
-            // We could instead work to sort this into 3 groups `morespecific .. ambiguous .. lesspecific`, with `type` in ambiguous,
-            // such that everything in `morespecific` dominates everything in `ambiguous`, and everything in `ambiguous` dominates everything in `lessspecific`
-            // And then compute where each isect falls, and whether it changed group--necessitating invalidation--or not.
+            // Could the new method change the winner or introduce an ambiguity?
             int replaced_dispatch = is_replacing(ambig, type, m, d, n, isect, isect2, morespec);
             invalidate_specialization(env, mi, type, m, d, n, replaced_dispatch, ambig, morespec, oldmi);
         }
@@ -3909,8 +3921,24 @@ static int collect_intersect_visitor(jl_typemap_entry_t *oldentry, struct typema
     return 1;
 }
 
+// Drop leafcache and search mc->cache and drop anything that might overlap with the new method.
+// This is very cheap, so we don't mind being very conservative at over-approximating this.
+static void invalidate_shadowed_cache(jl_methcache_t *mc, jl_array_t *shadowed, jl_value_t *type, size_t max_world) JL_CANSAFEPOINT
+{
+    struct invalidate_mt_env mt_cache_env;
+    mt_cache_env.max_world = max_world;
+    mt_cache_env.shadowed = shadowed;
+    mt_cache_env.newentry_sig = type;
+
+    jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
+    invalidate_leafcache(mc, max_world);
+}
+
 // A caller whose lookup dropped `deleted` from its matches (e.g. as ambiguous) holds edges
 // only to the methods that remained, so walk their backedges as an insertion at `deleted->sig` would.
+// If `deleted` had replaced a method whose equal signature is written differently, then that one is
+// back, and can order differently against the methods that `deleted` lost to. So walk these as well,
+// and drop what the dispatch cache has for them.
 static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_world) JL_CANSAFEPOINT
 {
     jl_method_t *method = deleted->func.method;
@@ -3920,11 +3948,28 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     if (shadowed == NULL)
         return 0;
     struct activate_env env = {max_world, 0, 0, /* .invalidated = */ 0, /* .why = */ "jl_method_table_disable"};
-    JL_GC_PUSH1(&shadowed);
-    for (size_t j = 0, n = jl_array_nrows(shadowed); j < n; j++) {
+    jl_array_t *oldmi = NULL;
+    JL_GC_PUSH2(&shadowed, &oldmi);
+    size_t j, n = jl_array_nrows(shadowed);
+    for (j = 0; j < n && oldmi == NULL; j++) {
         jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(shadowed, j);
-        if (!jl_type_morespecific(m->sig, type)) // otherwise m wins wherever both match
-            invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, NULL);
+        if (!jl_egal(m->sig, type) && jl_types_equal(m->sig, type))
+            oldmi = jl_alloc_vec_any(0);
+    }
+    for (j = 0; j < n; j++) {
+        jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(shadowed, j);
+        if (oldmi == NULL && jl_type_morespecific(m->sig, type))
+            continue; // m wins wherever both match
+        jl_method_instance_t *unspec = jl_atomic_load_relaxed(&m->unspecialized);
+        if (oldmi && unspec)
+            jl_array_ptr_1d_push(oldmi, (jl_value_t*)unspec);
+        invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, oldmi);
+    }
+    if (oldmi && jl_array_nrows(oldmi)) {
+        jl_methcache_t *mc = jl_method_table->cache;
+        JL_LOCK(&mc->writelock);
+        invalidate_shadowed_cache(mc, oldmi, type, max_world);
+        JL_UNLOCK(&mc->writelock);
     }
     JL_GC_POP();
     return env.invalidated;
@@ -4054,13 +4099,15 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         env.dispatch_bits &= ~METHOD_SIG_NO_LOSERS;
         // Clear METHOD_SIG_LATEST_WHICH bit
         jl_atomic_store_relaxed(&m->dispatch_status, 0);
-        // Take over the interference list from the replaced method.
-        // (TODO: we should consider recomputing it instead, since type-equal
-        // doesn't imply more-specific-equal: an inherited edge may misstate
-        // this method's specificity against a third method, making the
-        // interference records incorrect.
+        // Take over the interference list from the replaced method, if the signatures are
+        // identical. Equal ones that are written differently can order differently against
+        // a third method, so then it is computed below, as for a new method.
+        int same_order = jl_egal(m->sig, type);
         jl_genericmemory_t *m_interferences = jl_atomic_load_relaxed(&m->interferences);
-        if (interferences->length == 0) {
+        if (!same_order) {
+            // nothing to take over
+        }
+        else if (interferences->length == 0) {
             interferences = jl_genericmemory_copy(m_interferences);
         }
         else {
@@ -4078,7 +4125,7 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         jl_gc_write_atomic(m, m->interferences, jl_genericmemory_t, m_interferences, release);
         // over every intersecting method, replayed and scanned alike (a replayed
         // method could not be the replaced one: the worker would have refused it)
-        for (j = 0; j < n; j++) {
+        for (j = 0; j < n && same_order; j++) {
             jl_method_t *m2 = d[j];
             if (!m2 || m == m2)
                 continue;
@@ -4101,10 +4148,36 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
         jl_method_instance_t *unspec = jl_atomic_load_relaxed(&m->unspecialized);
         if (unspec)
             jl_array_ptr_1d_push(oldmi, (jl_value_t*)unspec);
-        d = NULL;
-        n = 0;
+        if (same_order) {
+            d = NULL;
+            n = 0;
+        }
+        else {
+            // Compare with the methods of other signatures only. Those of this one that were
+            // replaced earlier are still in the table, and this method beats them all.
+            size_t kept = rn;
+            for (j = rn; j < n; j++) {
+                jl_method_t *m2 = d[j];
+                if (m2 == m)
+                    continue;
+                if (!(jl_atomic_load_relaxed(&m2->dispatch_status) & METHOD_SIG_LATEST_WHICH) &&
+                    jl_types_equal(m2->sig, type)) {
+                    if (!method_in_interferences(method, m2)) {
+                        jl_genericmemory_t *m2_interferences = jl_atomic_load_relaxed(&m2->interferences);
+                        ssize_t idx;
+                        size_t m2_max = jl_idset_max(m2_interferences);
+                        m2_interferences = jl_idset_put_key(m2_interferences, (jl_value_t*)method, &m2_max, &idx);
+                        jl_gc_write_atomic(m2, m2->interferences, jl_genericmemory_t, m2_interferences, release);
+                    }
+                    continue;
+                }
+                jl_array_ptr_set((jl_array_t*)oldvalue, kept++, (jl_value_t*)m2);
+            }
+            jl_array_del_end((jl_array_t*)oldvalue, n - kept);
+            n = kept;
+        }
     }
-    else if (n > 0) {
+    if (n > 0) {
         char *morespec = (char*)alloca(n);
         char *ambigs = (char*)alloca(n);
         // the specificity of the replayed head, as the worker's scan found it: a method
@@ -4121,7 +4194,9 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
     contributor_tag_method(mt, method, contributor_tag_for(method));
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
-    struct _typename_invalidate_backedge typename_env = {type, &isect, &isect2, d, n, max_world, env.invalidated};
+    // A call that was ambiguous between a replaced method and another one can now select that
+    // other one, even where it is more specific than the new method: so give no method then.
+    struct _typename_invalidate_backedge typename_env = {type, &isect, &isect2, replaced ? NULL : d, replaced ? 0 : n, max_world, env.invalidated};
     invalidate_missing_backedges(&typename_env);
     env.invalidated |= typename_env.invalidated;
     if (oldmi && jl_array_nrows(oldmi)) {
@@ -4132,15 +4207,7 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
             }
         }
         else {
-            // drop leafcache and search mc->cache and drop anything that might overlap with the new method
-            // this is very cheap, so we don't mind being very conservative at over-approximating this
-            struct invalidate_mt_env mt_cache_env;
-            mt_cache_env.max_world = max_world;
-            mt_cache_env.shadowed = oldmi;
-            mt_cache_env.newentry_sig = type;
-
-            jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
-            invalidate_leafcache(mc, max_world);
+            invalidate_shadowed_cache(mc, oldmi, type, max_world);
         }
     }
     JL_UNLOCK(&mc->writelock);
@@ -4260,7 +4327,9 @@ jl_method_instance_t *jl_builtin_method_lookup(jl_value_t *builtin)
 //
 // lim is the max # of methods to return. if there are more, returns jl_nothing.
 // Negative values stand for no limit.
-// Unless lim == -1, remove matches that are unambiguously covered by earlier ones
+// For methods(f), a signature covered only by a union of other signatures
+// can still be called with invoke. Keep it in the listing.
+#define METHOD_LIST_ALL (-2)
 JL_DLLEXPORT jl_value_t *jl_matching_methods(jl_tupletype_t *types, jl_value_t *mt, int lim, int include_ambiguous,
                                              size_t world, size_t *min_valid, size_t *max_valid, int *ambig)
 {
@@ -5782,11 +5851,11 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
         }
         closure->lim--;
     }
+    int covers = closure->match.issubty && !jl_calls_vary_in_kind(closure->match.type, (jl_value_t*)ml->sig);
     closure->matc = make_method_match((jl_tupletype_t*)closure->match.ti,
-        closure->match.env, meth,
-        closure->match.issubty);
+        closure->match.env, meth, covers);
     size_t len = jl_array_nrows(closure->t);
-    if (closure->match.issubty && only) {
+    if (covers && only) {
         if (len == 0)
             closure->t = (jl_value_t*)jl_alloc_vec_any(1);
         else if (len > 1)
@@ -5969,7 +6038,8 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
             case STATE_CHECK_COVERS: {
                 // There is some probability that this method is already fully covered
                 // now, and we can delete this vertex now without anyone noticing.
-               if (check_interferences_covers(current->m, current->ti, t, visited, minmaxm, include_ambiguous, has_ambiguity)) {
+                if (check_interferences_covers(current->m, current->ti, t, visited, minmaxm,
+                                               lim != METHOD_LIST_ALL, include_ambiguous, has_ambiguity)) {
                     visited->items[current->idx] = (void*)1;
                 }
                 else if (check_fully_ambiguous(current->m, current->ti, t, include_ambiguous, has_ambiguity)) {
@@ -6017,7 +6087,7 @@ static int sort_mlmatches(jl_array_t *t, size_t idx, arraylist_t *visited, array
                         continue;
                     assert(visited->items[childidx] == (void*)(2 + i));
                     visited->items[childidx] = (void*)1;
-                    if (lim == -1 || result->len < lim)
+                    if (lim < 0 || result->len < lim)
                         arraylist_push(result, (void*)childidx);
                     else {
                         final_result = -1;
@@ -6076,6 +6146,29 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
 {
     int has_ambiguity = 0;
     size_t i, j, len = jl_array_nrows(t);
+
+    // A method that was replaced stays in the table (deleting its replacement brings it
+    // back). Where the replacement matches too, the replaced method can't be selected and
+    // must not keep another method from being selected either.
+    for (i = 0; i < len && len > 1; ) {
+        jl_method_t *m = ((jl_method_match_t*)jl_array_ptr_ref(t, i))->method;
+        j = len;
+        if (!(jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_WHICH)) {
+            for (j = 0; j < len; j++) {
+                jl_method_t *m2 = ((jl_method_match_t*)jl_array_ptr_ref(t, j))->method;
+                if (i != j && method_replaces(m2, m))
+                    break;
+            }
+        }
+        if (j < len) {
+            jl_array_ptr_set(t, i, jl_array_ptr_ref(t, len - 1));
+            jl_array_del_end(t, 1);
+            len--;
+        }
+        else {
+            i++;
+        }
+    }
     size_t len_in = len;
 
     // the 'minmax' method is a method that (1) fully-covers the queried type, and (2) is
@@ -6181,7 +6274,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
     }
     if (len > 1) {
         arraylist_t stack, visited, result;
-        arraylist_new(&result, lim != -1 && lim < len ? lim : len);
+        arraylist_new(&result, lim >= 0 && lim < len ? lim : len);
         arraylist_new(&stack, 0);
         arraylist_new(&visited, len);
         arraylist_grow(&visited, len);
@@ -6202,7 +6295,7 @@ static ssize_t sort_method_matches(jl_array_t *t, int lim, int include_ambiguous
             has_ambiguity = 1;
         for (i = 0; i < len; i++) {
             assert(visited.items[i] == (void*)0 || visited.items[i] == (void*)1);
-            int child_cycle = sort_mlmatches(t, i, &visited, &stack, &result, lim == -1 || minmax == NULL ? lim : lim - 1, include_ambiguous, minmaxm, &has_ambiguity);
+            int child_cycle = sort_mlmatches(t, i, &visited, &stack, &result, lim < 0 || minmax == NULL ? lim : lim - 1, include_ambiguous, minmaxm, &has_ambiguity);
             if (child_cycle == -1) {
                 arraylist_free(&visited);
                 arraylist_free(&stack);

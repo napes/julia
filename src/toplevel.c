@@ -315,16 +315,22 @@ void jl_declare_global(jl_module_t *m, jl_value_t *arg, jl_value_t *set_type, in
         global_type = (jl_value_t*)jl_any_type;
     int replaced = 0; // whether a new partition was installed (so the world must be bumped)
     int update_partition = 0;
-    int update_in_place = 0;
     bpart = jl_get_binding_partition(b, new_world);
     enum jl_partition_kind kind = jl_binding_kind(bpart);
+    // Qualified assignment and setglobal! can fill a weak declaration
+    // without promoting it. Its type is then fixed at Any.
+    if (set_type && (kind == PARTITION_KIND_GLOBAL ||
+                     (kind == PARTITION_KIND_DECLARED && jl_atomic_load_acquire(&bpart->value_binding->value)))) {
+        jl_value_t *old_ty = kind == PARTITION_KIND_GLOBAL ? bpart->restriction : (jl_value_t*)jl_any_type;
+        JL_GC_PROMISE_ROOTED(old_ty);
+        if (!jl_types_equal(set_type, old_ty)) {
+            jl_errorf("cannot set type for global %s.%s. It already has a value or is already set to a different type.",
+                    jl_symbol_name(gm->name), jl_symbol_name(gs));
+        }
+    }
     if (kind != PARTITION_KIND_GLOBAL) {
         if (jl_bkind_is_some_implicit(kind) || kind == PARTITION_KIND_DECLARED) {
-            if (kind != new_kind) {
-                check_safe_newbinding(gm, gs);
-                update_partition = 1;
-                update_in_place = jl_atomic_load_relaxed(&bpart->min_world) == new_world;
-            }
+            update_partition = kind != new_kind;
         }
         else if (set_type) {
             if (jl_bkind_is_some_constant(kind)) {
@@ -337,22 +343,23 @@ void jl_declare_global(jl_module_t *m, jl_value_t *arg, jl_value_t *set_type, in
             }
         }
     }
-    else if (set_type) {
-        jl_value_t *old_ty = bpart->restriction;
-        JL_GC_PROMISE_ROOTED(old_ty);
-        if (!jl_types_equal(set_type, old_ty)) {
-            jl_errorf("cannot set type for global %s.%s. It already has a value or is already set to a different type.",
-                    jl_symbol_name(gm->name), jl_symbol_name(gs));
-        }
+    else if (set_type && (bpart->kind & PARTITION_GLOBAL_UNTYPED)) {
+        // Even an explicit ::Any rules out a subsequent constant.
+        update_partition = 1;
     }
 
     if (update_partition) {
-        if (update_in_place) {
-            bpart->kind = new_kind | jl_carried_binding_flags(bpart);
+        check_safe_newbinding(gm, gs);
+        size_t new_bits = new_kind | jl_carried_binding_flags(bpart);
+        if (strong && !set_type)
+            new_bits |= PARTITION_GLOBAL_UNTYPED;
+        if (jl_atomic_load_relaxed(&bpart->min_world) == new_world) {
+            jl_init_global_slot(b, bpart, bpart, global_type);
+            bpart->kind = new_bits;
             jl_gc_write(bpart, bpart->restriction, jl_value_t, global_type);
         }
         else {
-            jl_replace_binding_locked(b, bpart, global_type, new_kind, new_world);
+            jl_replace_binding_locked2(b, bpart, global_type, new_bits, new_world);
             replaced = 1;
         }
     }

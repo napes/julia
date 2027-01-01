@@ -73,7 +73,7 @@ extern void JL_GC_ENABLEFRAME(interpreter_state*) JL_NOTSAFEPOINT;
 
 
 static jl_value_t *eval_value(jl_value_t *e, interpreter_state *s) JL_CANSAFEPOINT;
-static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, int toplevel) JL_CANSAFEPOINT;
+static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, size_t *toplevel_world) JL_CANSAFEPOINT;
 
 // method definition form
 
@@ -605,13 +605,13 @@ static int coverage_visit_stmt(jl_code_info_t *src, jl_module_t *module,
     return 1;
 }
 
-static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, int toplevel)
+static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, size_t *toplevel_world)
 {
     jl_handler_t __eh;
     size_t ns = jl_array_nrows(stmts);
     jl_task_t *ct = jl_current_task;
     // Top-level coverage is recorded in jl_toplevel_eval_flex.
-    int track_coverage = !toplevel && jl_options.code_coverage != JL_LOG_NONE &&
+    int track_coverage = !toplevel_world && jl_options.code_coverage != JL_LOG_NONE &&
                          !jl_generating_output() && s->src->debuginfo != NULL;
     coverage_frames_t coverage_frames[2];
     coverage_frames_t *prev_coverage = &coverage_frames[0];
@@ -700,7 +700,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                 ct->scope = new_scope;
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
                     ct->eh = &__eh;
-                    eval_body(stmts, s, next_ip, toplevel);
+                    eval_body(stmts, s, next_ip, toplevel_world);
                     jl_unreachable();
                 }
                 JL_GC_POP();
@@ -708,7 +708,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             else {
                 if (!jl_setjmp(__eh.eh_ctx, 0)) {
                     ct->eh = &__eh;
-                    eval_body(stmts, s, next_ip, toplevel);
+                    eval_body(stmts, s, next_ip, toplevel_world);
                     jl_unreachable();
                 }
             }
@@ -720,6 +720,10 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                 continue;
             }
             else { // a real exception
+                // An explicit world increment lasts for the whole top-level thunk,
+                // including outer catches, but a throwing invokelatest is temporary.
+                if (toplevel_world)
+                    __eh.world_age = *toplevel_world;
                 jl_eh_restore_state(ct, &__eh);
                 ip = catch_ip;
                 assert(jl_enternode_catch_dest(stmt) != 0);
@@ -787,7 +791,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                 size_t prev_state = jl_unbox_ulong(eval_value(jl_exprarg(stmt, 0), s));
                 jl_restore_excstack(ct, prev_state);
             }
-            else if (toplevel) {
+            else if (toplevel_world) {
                 if (head == jl_method_sym && jl_expr_nargs(stmt) > 1) {
                     jl_value_t *res = eval_methoddef((jl_expr_t*)stmt, s);
                     s->locals[jl_source_nslots(s->src) + s->ip] = res;
@@ -797,7 +801,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
                     s->locals[jl_source_nslots(s->src) + s->ip] = res;
                 }
                 else if (head == jl_latestworld_sym) {
-                    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+                    *toplevel_world = ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
                 }
                 else if (jl_is_toplevel_only_expr(stmt)) {
                     jl_toplevel_eval(s->module, stmt);
@@ -848,7 +852,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
             assert(n <= jl_source_nslots(s->src) && n > 0);
             s->locals[n - 1] = NULL;
         }
-        else if (toplevel && jl_is_linenode(stmt)) {
+        else if (toplevel_world && jl_is_linenode(stmt)) {
             jl_atomic_store_relaxed(&jl_lineno, jl_linenode_line(stmt));
         }
         else {
@@ -975,7 +979,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
     s->mi = mi;
     s->ci = ci;
     JL_GC_ENABLEFRAME(s);
-    jl_value_t *r = eval_body(stmts, s, 0, 0);
+    jl_value_t *r = eval_body(stmts, s, 0, NULL);
     JL_GC_POP();
     return r;
 }
@@ -1034,7 +1038,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
         s->locals[defargs - 1] = jl_f_tuple(NULL, &args[defargs - 2], nargs + 2 - defargs);
     }
     JL_GC_ENABLEFRAME(s);
-    jl_value_t *r = eval_body(code->code, s, 0, 0);
+    jl_value_t *r = eval_body(code->code, s, 0, NULL);
     locals[0] = r; // GC root
     JL_GC_PROMISE_ROOTED(r);
     ct->world_age = last_age;
@@ -1057,7 +1061,8 @@ jl_value_t *NOINLINE jl_interpret_toplevel_thunk(jl_module_t *m, jl_code_info_t 
     s->mi = NULL;
     s->ci = NULL;
     JL_GC_ENABLEFRAME(s);
-    jl_value_t *r = eval_body(stmts, s, 0, 1);
+    size_t world = jl_current_task->world_age;
+    jl_value_t *r = eval_body(stmts, s, 0, &world);
     JL_GC_POP();
     return r;
 }

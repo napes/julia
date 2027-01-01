@@ -368,6 +368,13 @@ module UnboundDetect
     # so every match genuinely pins `T` — an accepted false positive: the
     # arm-must-be-exposed refinement is deliberately not implemented
     unbound15(x::Type{Union{Nothing, Vector{T}}}) where {T} = T
+    # `{S, T>:S}` is another spelling of `{T, S<:T}`
+    bound16(x::S, y::T) where {S, T>:S} = T
+    bound17(x::Type{S}, y::T) where {S, T>:S} = T
+    bound18(x::S) where {S, T>:S} = T
+    # but nothing tells `S` here, and a type in the bound is a part of each value
+    unbound18(x::T) where {S, T>:S} = T
+    unbound19(x::S, y::T) where {S, T>:Union{S, Int}} = T
     # the calls that would leave the parameter unbound all dispatch to a more
     # specific method
     shadowed1(x::Type{<:AbstractArray{T}}) where {T} = T
@@ -448,7 +455,7 @@ let unbound = Set{Method}(detect_unbound_args(UnboundDetect; ambiguous_bottom=tr
         @test (m in unbound_nobottom) == (should_flag && name ∉ bottom_only) context=name
         tested += 1
     end
-    @test tested == 39
+    @test tested == 44
     let ms = filter(m -> m.sig isa UnionAll, collect(methods(UnboundDetect.Foo54893)))
         @test only(ms) in unbound
         @test only(ms) in unbound_nobottom
@@ -1414,13 +1421,28 @@ let A1 = AmbigNoBeatAll.A1, B1 = AmbigNoBeatAll.B1,
     end
 end
 
+# A new method can lose to one old match and still block the previous winner.
+module AmbigAfterInsert
+f(::Real, ::Any) = 1
+f(::Integer, ::Vararg) = 2
+g(::T, ::AbstractString) where T = 1
+g(::Any, ::String) = 2
+caller(x, y) = g(x, y)
+end
+@test AmbigAfterInsert.f(1, "b") == 2
+@test AmbigAfterInsert.caller("a", "a") == 2
+@test AmbigAfterInsert.g("a", "a") == 2
+@eval AmbigAfterInsert f(::T, ::T) where {T>:Union{Int,String}} = 3
+@eval AmbigAfterInsert g(::T, ::Vararg{T,1}) where T = 3
+@test_throws MethodError AmbigAfterInsert.f(1, "b")
+@test_throws MethodError AmbigAfterInsert.caller("a", "a")
+@test_throws MethodError AmbigAfterInsert.g("a", "a")
+
 # Adding a method that some existing method is more specific than cannot turn an
 # ambiguous call into a resolved one: selection requires beating every applicable
 # method, and the new method is one more thing to beat. That is what lets the
 # method table backedges skip invalidation here, so a caller compiled while the
-# call was ambiguous (and therefore inferred to always throw) stays valid. n.b.
-# the converse direction is not covered: a new method can turn a resolved call
-# ambiguous without `is_replacing` noticing, which is a pre-existing hole.
+# call was ambiguous (and therefore inferred to always throw) stays valid.
 module AmbigResolveByExclusion
 abstract type Top end
 abstract type MidA <: Top end
@@ -1657,5 +1679,131 @@ let ambig = Ref{Int32}(0),
     @test length(ms) == 2 && ambig[] == 1
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
+
+# a method replaced by one whose signature is equal but written differently: the order against a
+# third method is that of the new signature, and a method replaced earlier has no say
+module ReplacedOrder
+r(x::Tuple{Bool,Any}) = 1
+r(x::Tuple{Union{Bool,Int},Bool}) = 3
+r(x::Union{Tuple{Bool,Bool},Tuple{Int,Bool}}) = 2
+f(::T, ::T) where {T} = 1
+f(::AbstractString, ::S) where {S} = 2
+f(::AbstractString, ::Any) = 3
+h(::Real, ::Vararg) = 1
+h(::T, ::T) where {T>:Union{Int,String}} = 2
+h(::T, ::Any) where {T>:Union{Int,String}} = 3
+three(::Real, ::T) where {T} = 1
+three(::S, ::Any) where {S<:Real} = 2
+three(::Real, ::Any) = 3
+end
+@test length(methods(ReplacedOrder.r)) == 2
+@test ReplacedOrder.r((true, true)) == 2
+@test_throws MethodError ReplacedOrder.f("a", "b")
+@test ReplacedOrder.f("a", 1) == 3
+@test ReplacedOrder.h(true, "b") == 1
+@test length(methods(ReplacedOrder.three)) == 1
+@test ReplacedOrder.three(1, 2) == 3
+# neither does it keep code for a call that another method makes ambiguous
+module ReplacedStale
+g(::Union{Int,String}, ::Any) = 1
+g(::Union{Int,String}, ::Any) = 2
+before = g(1, "b")
+g(::Any, ::String) = 3
+end
+@test ReplacedStale.before == 2
+@test_throws MethodError ReplacedStale.g(1, "b")
+# a call that was ambiguous between the replaced method and a third one can now have a winner, even
+# one more specific than the new method, so a caller compiled to always throw must be compiled again
+module ReplacedAmbiguous
+f(::T, ::T) where {T} = 1
+f(::T, ::Any) where {T<:Union{Int,String}} = 2
+g(a, b) = f(a, b)
+before = try; g(1, 1); catch err; err; end
+f(::Vararg{T,2}) where {T} = 3
+end
+@test ReplacedAmbiguous.before isa MethodError
+@test ReplacedAmbiguous.f(1, 1) == 2
+@test ReplacedAmbiguous.g(1, 1) == 2
+# and deleting the new method makes the call ambiguous again, also for what was compiled or looked up since
+Base.delete_method(only(m for m in methods(ReplacedAmbiguous.f) if m.isva))
+@test_throws MethodError ReplacedAmbiguous.f(1, 1)
+@test_throws MethodError ReplacedAmbiguous.g(1, 1)
+@test ReplacedAmbiguous.f(1.0, 1.0) == 1
+
+
+# Which method a call runs doesn't depend on the order of the definitions, also where
+# `typeintersect` doesn't see what the signatures have in common. (If it does by now,
+# a pair needs a replacement here.)
+let pairs = [
+        (:(f(::Vector{Tuple{B,B} where B<:Vector{A}}) where {A} = 1),
+         :(f(::Vector{Tuple{B,B}} where B<:Vector{A}) where {A} = 2), Tuple{Vector{Int},Vector{Int}}[]),
+        (:(f(::Type{>:Tuple{Any,T}}) where {T<:Union{}} = 1), :(f(::Type{>:Tuple{Int,Int}}) = 2), Any),
+    ]
+    result(m, name, x) = try
+        Base.invokelatest(Base.invokelatest(getglobal, m, name), x)
+    catch err
+        err isa MethodError ? :ambiguous : rethrow()
+    end
+    for (a, b, x) in pairs
+        results = Any[]
+        for (first, second) in ((a, b), (b, a)), between in ((), (x,))
+            m = Module(:OrderOfDefinition)
+            Core.eval(m, first)
+            Core.eval(m, :(g(x) = f(x)))
+            for y in between, name in (:f, :g) # fill the caches
+                result(m, name, y)
+            end
+            Core.eval(m, second)
+            push!(results, result(m, :f, x), result(m, :g, x))
+        end
+        @test allequal(results) context=(a, b, results)
+    end
+end
+
+# The intersection of these signatures is a union of tuple types, as the tail of a tuple in the
+# signature can be empty. `isambiguous` looks at each part.
+module AmbigInnerTails
+f1(::Tuple{Any,Vararg{T}}, ::Tuple{T}) where {T<:Union{Int,String}} = 1
+f1(::Tuple{Vararg{Integer}}, ::Tuple{Any}) = 2
+f2(::Tuple{Vararg{Int}}, ::Tuple{Any,Vararg{Int}}) = 1
+f2(::Tuple{Vararg{T}}, ::Tuple{Union{Int,T}}) where {T} = 2
+# only one of the two directions of the intersection has a part that is in both signatures
+f3(::Tuple{Ref{T},Vararg{T}}, ::Tuple{Vararg{String}}, ::Vararg{Tuple{Ref{T},Vararg{Ref{T}}}}) where {T<:Union{Int,String}} = 1
+f3(::Tuple{Vararg{Union{Int,T}}}, ::Vararg{Tuple{Vararg{T}}}) where {T<:Ref} = 2
+end
+for f in (AmbigInnerTails.f1, AmbigInnerTails.f2, AmbigInnerTails.f3)
+    m1, m2 = methods(f)
+    @test Base.isambiguous(m1, m2)
+    @test Base.isambiguous(m2, m1)
+end
+@test_throws MethodError AmbigInnerTails.f1((1,), ("a",))
+@test_throws MethodError AmbigInnerTails.f2((), ("a",))
+@test_throws MethodError AmbigInnerTails.f3((Ref(1),), ())
+@test length(detect_ambiguities(AmbigInnerTails)) == 3
+
+# `isambiguous` needs a type that is in both signatures (crutcher/verne#4312)
+module AmbigIntersections
+# a variable in a union in a tail
+f1(::Tuple{Int,Vararg{Any}}) = 1
+f1(::Tuple{Union{Int,T},Vararg{Union{Int,T}}}) where {T} = 2
+# the intersection is a union
+f2(::Tuple{T,Vararg{T}}) where {T<:Integer} = 1
+f2(::Tuple{Union{Int,T},Vararg{Union{Int,String}}}, ::Vararg{Int}) where {T} = 2
+# the intersection is wider than the first signature, but not for `T == Int`
+f3(::Tuple{Union{Int,T},Vararg{Integer}}, ::Tuple{Vararg{Any}}, ::Vararg{T}) where {T} = 1
+f3(::Union{Int,T}, ::Tuple{Int,Vararg{T}}, ::Vararg{Union{Int,String}}) where {T} = 2
+end
+let m = collect(methods(AmbigIntersections.f1))
+    @test Base.isambiguous(m[1], m[2]) && Base.isambiguous(m[2], m[1])
+    @test_throws MethodError AmbigIntersections.f1((1, "a"))
+end
+let m = collect(methods(AmbigIntersections.f2))
+    @test Base.isambiguous(m[1], m[2]) && Base.isambiguous(m[2], m[1])
+    @test_throws MethodError AmbigIntersections.f2((1,))
+end
+let m = collect(methods(AmbigIntersections.f3))
+    @test Base.isambiguous(m[1], m[2]) && Base.isambiguous(m[2], m[1])
+    @test_throws MethodError AmbigIntersections.f3((1,), (1,))
+end
 
 nothing

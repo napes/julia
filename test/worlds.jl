@@ -609,6 +609,47 @@ else
     @test !Base.invoke_in_world(before_backdate_age, isdefinedglobal, @__MODULE__, :FooBackdated)
 end
 
+# A later constant may be backdated for direct access, but cannot change
+# which exports participated in an earlier implicit lookup.
+module BackdatedExport
+    using Test
+    module Left; export z; const z = 1; end
+    module Right; export z; const z = 2; end
+    module A; using ..Left, ..Right; export x, y, z; global y; end
+    module Other; export x, y, z; const x = 7; const y = 8; const z = 9; end
+    module Seen; using ..A; end
+    module Unseen; using ..A; f() = x; end
+    module Both; using ..A, ..Other; end
+    module Cold; using ..A, ..Other; end
+    @test !isdefined(Seen, :x)
+    @test Both.x == 7
+    @test !isdefined(Both, :y)
+    @test !isdefined(Both, :z)
+    w = Base.get_world_counter()
+    @eval A const x = 11
+    @eval A const y = 12
+    @eval A const z = 13
+    if Base.JLOptions().depwarn <= 1
+        @test Base.invoke_in_world(w, Unseen.f) == 11
+    end
+    for m in (Seen, Unseen)
+        if Base.JLOptions().depwarn <= 1
+            @test Base.invoke_in_world(w, isdefined, m, :x)
+            @test Base.invoke_in_world(w, getglobal, m, :x) == 11
+        else
+            @test !Base.invoke_in_world(w, isdefined, m, :x)
+            @test_throws UndefVarError Base.invoke_in_world(w, getglobal, m, :x)
+        end
+        @test m.x == 11
+    end
+    for m in (Both, Cold)
+        @test Base.invoke_in_world(w, getglobal, m, :x) == 7
+        @test !Base.invoke_in_world(w, isdefined, m, :y) # already ambiguous
+        @test !Base.invoke_in_world(w, isdefined, m, :z) # ambiguous in A
+        @test !isdefined(m, :x)
+    end
+end
+
 # Showing a function from a world prior to its definition should use its backdated
 # binding without warning or erroring
 before_backdate_age = Base.tls_world_age()
@@ -679,6 +720,50 @@ end
 
 # Test that the hash function works without world age issues
 @test hash(bar59429, UInt(0)) isa UInt
+end
+
+# A top-level catch resumes in the world reached by this evaluation.
+# Neither the world at try entry nor that of a throwing invokelatest is right.
+module CatchWorld
+    using Test
+    f(::Any) = 1
+    try
+        global x = 42
+        @eval f(::Number) = 2
+        Core.eval(@__MODULE__, :(f(::Int) = 3))
+        Base.invokelatest(error, "stop")
+    catch
+        @test x == 42
+        @test f(1) == 2
+    end
+    @test f(1) == 3
+
+    # Force compilation of a top-level thunk and unwind nested handlers.
+    g(::Any) = 1
+    try
+        try
+            ccall(:strlen, Csize_t, (Cstring,), "x")
+            @eval g(::Number) = 2
+            error("stop")
+        catch
+            @test g(1) == 2
+            rethrow()
+        end
+    catch
+        @test g(1) == 2
+    end
+
+    h(::Any) = 1
+    function ordinary()
+        try
+            @eval h(::Number) = 2
+            error("stop")
+        catch
+            return h(1)
+        end
+    end
+    @test ordinary() == 1
+    @test h(1) == 2
 end
 
 # jl_eval_thunk should update the world after resolving definition effects but

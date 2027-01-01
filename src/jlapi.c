@@ -719,7 +719,10 @@ JL_DLLEXPORT jl_value_t *(jl_typeof)(jl_value_t *v)
  */
 JL_DLLEXPORT jl_value_t *(jl_get_fieldtypes)(jl_value_t *v) JL_CANSAFEPOINT
 {
-    return (jl_value_t*)jl_get_fieldtypes((jl_datatype_t*)v);
+    jl_finish_type((jl_datatype_t*)v);
+    jl_svec_t *types = jl_get_fieldtypes((jl_datatype_t*)v);
+    jl_finish_field_types((jl_datatype_t*)v);
+    return (jl_value_t*)types;
 }
 
 /**

@@ -364,6 +364,20 @@ for bottom in (Tuple{Type{T}, Integer, Vector{T}} where T<:Union{},
     @test !args_morespecific(other, bottom)
 end
 
+# A bottom bound and a literal bottom name the same singleton.
+let T = TypeVar(:T, Union{})
+    a = UnionAll(T, Type{T})
+    b = Type{Union{}}
+    @test a == b
+    @test (@ccall jl_type_morespecific_no_subtype(a::Any, b::Any)::Cint) == 0
+    @test (@ccall jl_type_morespecific_no_subtype(b::Any, a::Any)::Cint) == 0
+end
+let a = Pair{S, U} where {T<:Union{}, S<:Type{T}, U<:Integer},
+    b = Pair{R, V} where {R<:Type{Union{}}, V<:AbstractString}
+    @test !Base.morespecific(a, b)
+    @test !Base.morespecific(b, a)
+end
+
 # requires assertions enabled
 let root = NTuple
     N = root.var

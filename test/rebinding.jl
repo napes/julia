@@ -879,6 +879,41 @@ let pguard = currentpart(StaleStoreTarget, :x),
     @test invokelatest(getglobal, StaleStoreTarget, :x) === 5
 end
 
+include("globaldecl.jl")
+
+# Old code may still read and write a deleted global. Its slot cannot
+# serve the next declaration, even if the declared types are the same.
+module GlobalLifetime
+    using Test
+    global x::Int = 1
+    readx() = x
+    put(v) = (global x = v)
+    @test put(2) == readx() == 2
+    w = Base.get_world_counter()
+    p = Base.lookup_binding_partition(w, GlobalRef(@__MODULE__, :x))
+    Base.delete_binding(@__MODULE__, :x)
+    global x::String
+    @test !isdefined(@__MODULE__, :x)
+    @test_throws UndefVarError readx()
+    @test setglobalonce!(@__MODULE__, :x, "new")
+    @test Base.invoke_in_world(w, put, 3) == 3
+    @test Base.invoke_in_world(w, readx) === 3
+    @test readx() === "new"
+    @test Core.swapglobal_partition(p, 4) == 3
+    slot = Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(@__MODULE__, :x)).value_binding
+    @test repr(MIME"text/plain"(), slot) == "Global value slot"
+    @test_throws "no binding partitions" Base.lookup_binding_partition(w, slot)
+    @test readx() === "new"
+    export x
+    @test readx() === "new"
+    @test swapglobal!(@__MODULE__, :x, "live") === "new"
+    @test Base.invoke_in_world(w, readx) === 4
+    Base.delete_binding(@__MODULE__, :x)
+    global x::String
+    @test !isdefined(@__MODULE__, :x)
+    @test_throws UndefVarError readx()
+end
+
 # A module binding is always accessed atomically, and the compiled query reports the failure
 # under the same name the runtime builtin does.
 let p = currentpart(PartitionImportTarget, :ix),
@@ -1182,6 +1217,59 @@ module ImportBack
     @test NewEdition.f === 6
     @test_warn "forms a cycle" Core.eval(NewEdition, :(import .Inner: f))
     @test !isdefined(NewEdition, :f)
+end
+
+# A plain using may also get a name from the module importing it back.
+module ImportBackThroughUsing
+    using Test
+    Core.set_edition(@__MODULE__, (1, 13))
+    module Source; export f, x; f() = 1; x = 3; end
+    module Other; export f; f() = 2; end
+    module Old
+        using ..Source: f, x
+        export f, x
+        module Inner; using ..Old; end
+    end
+    @test_nowarn Core.eval(Old, :(using .Inner: f))
+    @test_nowarn Core.eval(Old, :(import .Inner: x))
+    @test Old.f === Source.f
+    @test Old.x == 3
+    Core.eval(Old.Inner, :(using ...Other))
+    @test Old.f === Source.f
+    @test !isdefined(Old.Inner, :f)
+
+    module New
+        import ..Source: f
+        export f
+        module Inner; using ..New; export f; end
+        module Relay; using ..Inner: f as g; end
+    end
+    Core.set_edition(New, (1, 14))
+    @test_warn "forms a cycle" Core.eval(New, :(import .Relay: g as f))
+    @test !isdefined(New, :f)
+    Core.eval(New.Inner, :(using ...Other))
+    @test New.f === Other.f
+
+    # A deprecated fallback only appears once the original source is gone.
+    module Fallback; export f; f() = 3; Base.deprecate(@__MODULE__, :f, 1); end
+    module Preferred
+        using ..Source: f
+        export f
+        module Inner; using ..Preferred, ...Fallback; end
+    end
+    @test Preferred.Inner.f === Source.f
+    @test_nowarn Core.eval(Preferred, :(using .Inner: f))
+    @test Preferred.f === Source.f
+
+    # A second path to the same function still supplies it after the import.
+    module Grounded
+        using ..Source: f
+        export f
+        module Inner; using ..Grounded, ...Source; end
+    end
+    Core.set_edition(Grounded, (1, 14))
+    @test_nowarn Core.eval(Grounded, :(import .Inner: f))
+    @test Grounded.f === Source.f
 end
 
 # If the binding that is imported comes from the destination through `using`, both are undefined

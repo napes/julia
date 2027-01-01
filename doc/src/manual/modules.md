@@ -370,7 +370,25 @@ julia> const x = 2 # Explicit declaration
 2
 ```
 
-However, within the explicit precedence level, replacement is syntactically disallowed:
+An assignment to an unqualified global name inside a function reserves the name
+when the function is defined. This blocks explicit imports of the same name.
+There is one exception for a constant definition. If the global has no declared
+type and no value yet, a constant can take its place.
+
+```julia-repl
+julia> f() = (global c; c = 1)
+f (generic function with 1 method)
+
+julia> const c = 2
+2
+```
+
+Calling `f()` before the constant definition would assign a value to `c` and
+prevent the definition. Declaring `global c::Any` would also prevent it.
+Calling `f()` after the definition in the new world fails because it tries to
+assign to a constant.
+
+Otherwise, within the explicit precedence level, replacement is syntactically disallowed:
 ```julia-repl
 julia> module M1; const x = 1; export x; end
 Main.M1

@@ -743,6 +743,8 @@ typedef struct _jl_ji_header_t {
 static const uint32_t JI_FLAG_INCREMENTAL = 1 << 0;
 // This .ji must be loaded from the associated native image (.so/.dylib/.dll).
 static const uint32_t JI_FLAG_SPLIT = 1 << 1;
+// This image may have types without their field types and layout (see `jl_unfinished_types`).
+static const uint32_t JI_FLAG_UNFINISHED_TYPES = 1 << 2;
 
 static void jl_image_compat(char compat[JI_COMPAT_SIZE], uint32_t flags) JL_NOTSAFEPOINT
 {

@@ -35,7 +35,7 @@ for (T, c) in (
         (Core.Memory, [:length, :ptr]),
         (Core.GenericMemoryRef, [:mem, :ptr_or_offset]),
         (Task, [:metrics_enabled]),
-        (Core.BindingPartition, [:restriction, :kind]),
+        (Core.BindingPartition, [:restriction, :kind, :value_binding]),
     )
     @test Set((fieldname(T, i) for i in 1:fieldcount(T) if isconst(T, i))) == Set(c)
 end
@@ -555,6 +555,11 @@ let T = TypeVar(:T, Vector{Real}), U = TypeVar(:U), S = TypeVar(:S, U, Real)
     @test UnionAll(U, P){Real} === ClosedParamEnv{Vector{Real}}
     @test fieldtype(ClosedParamEnv{Vector{Real}}, :x) === Vector{Real}
 end
+# a variable that a `Union` drops leaves one tuple type, not a second copy of it (crutcher/verne#2863)
+let X = Vector{Tuple{Union{A,T}} where A} where T
+    @test X === Vector{Tuple{Any}}
+    @test isempty(X())
+end
 
 # a type literal in compiled code is only swapped for its wrapper if `===` to it
 const RefAlphaRenamed = Ref{S} where S
@@ -637,8 +642,17 @@ for T in (Nothing, Missing)
 end
 
 # PR #61915: `promote_typejoin_union` must handle `Type{X}` (a `TypeEq` kind), not error
-@test Base.promote_typejoin_union(Type{Int}) === Type{Int}
+# and return an upper bound on the `typeof` of its instances, which `Type{X}` is not
+@test Base.promote_typejoin_union(Type{Int}) === Type
+@test Base.promote_typejoin_union(Type) === Type
+@test Base.promote_typejoin_union(Type{<:Integer}) === Type
+@test Base.promote_typejoin_union(Core.TypeEgal{Int}) === DataType
+@test Base.promote_typejoin_union(Core.TypeEgal{Vector}) === UnionAll
 @test Base.promote_typejoin_union(Union{Type{Int}, Type{String}}) === Type
+@test Base.promote_typejoin_union(Union{Type{Int}, Nothing}) === Union{Type, Nothing}
+@test Base.promote_typejoin_union(Tuple{Type, Int}) === Tuple{Type, Int}
+@test Base.promote_typejoin_union(Tuple{Int, Vararg{Type}}) === Tuple{Int, Vararg{Type}}
+@test Base.promote_typejoin_union(Tuple{Vector, Int}) === Any
 @test fieldtype.(Tuple{Int,Float32,Int}, [1, 2, 3]) == [Int, Float32, Int]
 @test typeof.(Any[Int, "x", 1.0]) == [DataType, String, Float64]
 # PR #61915: dispatching `::Type{Type{T}}` on a `TypeEq`-typed value (e.g. iterating a
@@ -2938,10 +2952,8 @@ macro m20524(ex)
         end
     end
 end
-# JuliaLowering rejects the unescaped `global`: "unhygienic global name `f20524`
-# conflicts with an existing local variable"
-@test_broken (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
-@test_broken f20524() === (8,1,5)
+@test (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
+@test f20524() === (8,1,5)
 @test !@isdefined b20524 # should not assign to a global
 
 # issue #6387
@@ -4863,10 +4875,9 @@ macro makefn(f,g)
     end
 end
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
-@test_broken TestMacroGlobalFunction.ff(1) == 2
-@test_broken TestMacroGlobalFunction.gg(1) == 3
+@test (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
+@test TestMacroGlobalFunction.ff(1) == 2
+@test TestMacroGlobalFunction.gg(1) == 3
 
 # issue #18672
 macro x18672()
@@ -5297,9 +5308,8 @@ macro m()
     end
 end
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(Macro_Yielding_Global_Assignment, @m()); true)
-@test_broken Macro_Yielding_Global_Assignment.x == 2
+@test (@eval(Macro_Yielding_Global_Assignment, @m()); true)
+@test Macro_Yielding_Global_Assignment.x == 2
 
 # issue #15718
 function compare_test(x, y)
@@ -5914,6 +5924,49 @@ function g26301()
 end
 @test g26301() == 1
 
+# `const` replaces a global that was only declared by an assignment in a function that never
+# ran, as the manual says. provisional, crutcher/verne#3042
+@test Core.eval(Module(), :(f() = (global x; x = 1); const x = 2; x)) == 2
+
+# Keywords don't take part in dispatch, says the manual, and calls this answer a "known bug".
+# provisional, crutcher/verne#3044
+@testset "a keyword doesn't change which method runs" begin
+    kwdispatch(x; y=0) = :general
+    kwdispatch(::Int) = :int
+    @test kwdispatch(1) === :int
+    @test_broken try kwdispatch(1; y=0); catch e; e isa MethodError; end === true
+end
+
+# `Type{X}` counts as concrete, so `<:` says yes for a call that isn't taken.
+# provisional, crutcher/verne#1140
+@testset "a signature takes the calls of its subtypes" begin
+    A, B = Vector{Int}, Vector{S} where Int<:S<:Int
+    attypes(::T, ::T) where {T} = 1
+    withtype(::Type{Vector{Int}}, ::Type{Vector{Int}}) = 1
+    @test A == B && applicable(withtype, A, B)
+    @test_broken (Tuple{Type{A},Type{A}} <: Tuple{T,T} where T) == applicable(attypes, A, B)
+end
+
+# provisional, crutcher/verne#1174
+@testset "a method replaced by an equal signature no longer counts in the order" begin
+    m = Module()
+    Core.eval(m, quote
+        r(x::Tuple{Bool,Any}) = 1
+        r(x::Tuple{Union{Bool,Int},Bool}) = 3
+    end)
+    Core.eval(m, :(r(x::Union{Tuple{Bool,Bool},Tuple{Int,Bool}}) = 2))
+    @test Core.eval(m, :(r((true, true)))) == 2
+end
+
+# provisional, crutcher/verne#3034
+@testset "an assignment in a default doesn't change what the caller gave" begin
+    given(x, y=(x = 2), z=0) = x
+    later(x, y=(x = 10; 1), z=x) = (x, y, z)
+    @test given(1) == 1
+    @test later(2) == (2, 1, 10)
+    @test later(2, 3) == (2, 3, 2)
+end
+
 # issue #10981, long argument lists
 let a = fill(["sdf"], 2*10^6), temp_vcat(x...) = vcat(x...)
     # we introduce a new function `temp_vcat` to make sure there is no existing
@@ -6347,6 +6400,104 @@ end
 # make sure in either case that the field type matches the definition
 @test fieldtype(DictLike, 1) === DictLike
 
+# A definition declares its types in terms of its own parameters, so another order of these in the
+# supertype is another type
+@testset "a constant for another module's type is not a redefinition of it" begin
+    m = Module()
+    defs = [:(struct A; x::Int; end), :(mutable struct B{T}; x::T; end), :(abstract type C{T} end),
+            :(primitive type D 8 end), Expr(:typegroup, quote struct E; x::Vector{F}; end; struct F; y::E; end; end)]
+    names = (:A, :B, :C, :D, :E, :F)
+    get(m) = map(s -> Base.unwrap_unionall(invokelatest(getglobal, m, s)).name, names)
+    Core.eval(m, Expr(:module, true, :M, Expr(:block, defs...)))
+    M = invokelatest(getglobal, m, :M)
+    for s in names
+        Core.eval(m, :(const $s = M.$s))
+    end
+    theirs = get(m)
+    @test all(tn -> tn.module === M, theirs)
+    foreach(d -> Core.eval(m, d), defs)
+    ours = get(m)
+    @test all(tn -> tn.module === m, ours)
+    @test get(M) === theirs
+    # a second time, they are the same types
+    foreach(d -> Core.eval(m, d), defs)
+    @test get(m) === ours
+    # only one of a group is an alias
+    Core.eval(m, :(const E = M.E))
+    Core.eval(m, defs[5])
+    @test all(tn -> tn.module === m, get(m))
+    @test fieldtype(m.E, 1) === Vector{m.F} && fieldtype(m.F, 1) === m.E
+end
+
+@testset "type redefinition with other parameters of the supertype" begin
+    m = Module()
+    Core.eval(m, quote
+        abstract type Super{A,B} end
+        struct Two{A,B} end
+    end)
+    for (i, (head, super, other, renamed)) in enumerate((
+            (:(struct S1{A,B} <: Any end), :(Super{A,B}), :(Super{B,A}), :(Super{A,B})),
+            (:(mutable struct S2{A,B} <: Any; x::A; end), :(Super{A,A}), :(Super{B,B}), :(Super{A,A})),
+            (:(abstract type S3{A,B} <: Any end), :(Super{A,B}), :(Super{B,A}), :(Super{A,B})),
+            (:(primitive type S4{A,B} <: Any 8 end), :(Super{A,B}), :(Super{B,A}), :(Super{A,B})),
+            (:(struct S5{A,B} <: Any end), :(Super{Union{A,Vector{B}},1}), :(Super{Union{B,Vector{A}},1}),
+             :(Super{Union{Vector{B},A},1})),
+            (:(struct S6{A,B} <: Any end), :(Super{Two{A,T} where T<:B,1}), :(Super{Two{B,T} where T<:A,1}),
+             :(Super{Two{A,S} where S<:B,1})),
+            (:(struct S7{A,B} <: Any end), :(Super{S7{A,B},1}), :(Super{S7{B,A},1}), :(Super{S7{A,B},1})),
+            (:(abstract type S8{A,B} <: Any end), :(Super{S8{A,B},1}), :(Super{S8{B,A},1}), :(Super{S8{A,B},1})),
+        ))
+        sig = head.args[head.head === :struct ? 2 : 1]
+        name = sig.args[1].args[1]
+        T = map((super, renamed, other)) do super
+            sig.args[2] = super
+            Core.eval(m, head)
+            invokelatest(getglobal, m, name)
+        end
+        @test T[1] === T[2]
+        @test T[1] !== T[3]
+        @test supertype(T[3]{Int,String}) !== supertype(T[1]{Int,String})
+    end
+    # the members of a union have no order
+    @test Core.eval(m, quote
+        struct U1{A,B}; x::Union{A,Nothing,B}; end
+        const U2 = U1
+        struct U1{A,B}; x::Union{B,Nothing,A}; end
+        U1
+    end) === invokelatest(getglobal, m, :U2)
+end
+
+@testset "equal supertypes written with different where clauses" begin
+    same = Core.eval(Module(), quote
+        abstract type Sup{X} end
+        struct PW{T} <: Sup{Pair{A,B} where {A<:T,B<:T}} end
+        struct PT{T} <: Sup{Tuple{T,Type{S}} where S} end
+        typegroup
+            struct D{A,B} <: Sup{Tuple{D{A,B},Type{S}} where S} end
+            struct E end
+        end
+        const PW1 = PW
+        const PT1 = PT
+        const D1 = D
+        struct PW{T} <: Sup{Pair{A,B} where {B<:T,A<:T}} end
+        struct PT{T} <: Sup{Tuple{T,Type}} end
+        typegroup
+            struct D{A,B} <: Sup{Tuple{D{A,B},Type}} end
+            struct E end
+        end
+        (PW === PW1, PT === PT1, D === D1)
+    end)
+    @test same == (true, true, true)
+
+    # An argument of a specialization cannot stand for a free parameter.
+    @test Core.eval(Module(), quote
+        struct P{T} <: Ref{T} end
+        const P = P{Int}
+        struct P{T} <: Ref{T} end
+        P isa UnionAll && supertype(P{String}) === Ref{String}
+    end)
+end
+
 # initialization of Vector{Core.TypeofBottom}
 let a = Vector{Core.TypeofBottom}(undef, 2)
     @test a[1] == Union{}
@@ -6585,11 +6736,10 @@ macro foo2()
 end
 
 end
-# JuliaLowering rejects the unescaped `global` (see #20524 above)
-@test_broken (@eval(M22026, @foo(Foo)); true)
-@test_broken (@eval(M22026, @foo2()); true)
-@test_broken M22026.foofunction(Int16) === Int16
-@test_broken M22026.foofunction2(3) === 6.0f0
+@test (@eval(M22026, @foo(Foo)); true)
+@test (@eval(M22026, @foo2()); true)
+@test M22026.foofunction(Int16) === Int16
+@test M22026.foofunction2(3) === 6.0f0
 
 # tests for isdefined behavior and code generation
 global undefined_variable
@@ -7749,6 +7899,8 @@ g25907b(x) = x[1]::Complex
 @test ndims(Ref(1)) === 0
 @test collect(Ref(1)) == [v for v in Ref(1)] == fill(1)
 @test axes(Ref(1)) === size(Ref(1)) === ()
+@test size(Ref(1), 1) == size(Ref(1), 3) == 1
+@test_throws BoundsError size(Ref(1), 0)
 
 # issue #23206
 g1_23206(::Tuple{Type{Int}, T}) where T = 0
@@ -9280,6 +9432,27 @@ let M = @__MODULE__
     @test Core.get_binding_type(M, :a_typed_global) == Tuple{Union{Integer,Nothing}}
 end
 
+# A qualified assignment leaves a weak declaration, but sets its value.
+module AssignedDeclaration
+    using Test
+    global x, y, z
+    AssignedDeclaration.x = 1
+    @test_throws "cannot set type for global" Core.eval(@__MODULE__, :(global x::String))
+    @test_throws "cannot set type for global" Core.eval(@__MODULE__, :(global x::Int))
+    @test Core.eval(@__MODULE__, :(global x::Any)) === nothing
+    @test x === 1
+    setglobalonce!(@__MODULE__, :y, nothing)
+    @test_throws "cannot set type for global" Core.eval(@__MODULE__, :(global y::Nothing))
+
+    # A writer from before the type declaration can still store any value.
+    put(v) = setglobal!(@__MODULE__, :z, v)
+    w = Base.get_world_counter()
+    global z::String
+    Base.invoke_in_world(w, put, 1)
+    @test !isdefined(@__MODULE__, :z)
+    @test Base.invoke_in_world(w, getglobal, @__MODULE__, :z) === 1
+end
+
 @test Base.unsafe_convert(Ptr{Int}, [1]) !== C_NULL
 
 # Test that new macros are allowed to be defined inside Expr(:toplevel) returned by macros
@@ -9736,8 +9909,9 @@ f_type_key_tag(x::S) where {S} = S
 @test (r -> f_type_key_tag(r[]))(Ref{Type{<:Real}}(Int)) === DataType
 @test (r -> f_type_key_tag(r[]))(Ref{Type{<:AbstractVector}}(Vector)) === f_type_key_tag(Vector) === UnionAll
 g_type_key_tag(x::S, y::Union{Set{S},S}) where {S} = S
+# (the union of the two keys was allowed too, but this is what 1.10 to 1.13 give)
 @test (r -> g_type_key_tag(r[], Float64))(Ref{DataType}(Int)) === g_type_key_tag(Int, Float64) ===
-    Union{Core.TypeEgal{Int},Core.TypeEgal{Float64}}
+    DataType
 
 # A call inferred for a variable number of arguments must leave a static parameter
 # that only those arguments bind undefined when there are none
@@ -9788,6 +9962,35 @@ end
 @test g2_sparam_value_62099(Type{Int}) === Type{Int}
 @test gtuple_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
 @test gvararg_sparam_value_62099(Tuple{Type{Int}}) === Type{Int}
+
+# If a static parameter is the kind of a type argument, the parameters in its bounds admit that kind
+struct ParamsInBounds{T,S<:T} end
+let f(x::S) where {T,S<:T} = (S, T),
+    fchain(x::S) where {U,T<:U,S<:T} = (S, T, U),
+    funion(x::Union{S,Nothing}) where {T,S<:Union{T,Nothing}} = (S, T),
+    fslots(x::S, y::T) where {T,S<:T} = (S, T),
+    fvararg(x::S...) where {T,S<:T} = (S, T),
+    ftype(x::S, ::Type{R}) where {T,S<:T,R<:T} = (S, R, T),
+    fdiag(x::S, y::T, z::T, ::Type{R}) where {T,S<:T,R<:T} = T,
+    fbound(x::S) where {T<:Type{Int},S<:T} = T,
+    ftail(x::S, y::T...) where {T,S<:T} = ParamsInBounds{T,S}(),
+    funions(x::Union{Vector{S},S,T}) where {T,S<:Union{T,Nothing}} = (S, T)
+    @test f(Int) === (() -> f(Int))() === f(Any[Int][1]) === (DataType, DataType)
+    @test f(Vector) === (UnionAll, UnionAll)
+    @test f(1) === (Int, Int)
+    @test fchain(Int) === (DataType, DataType, DataType)
+    @test funion(Int) === (DataType, DataType)
+    @test fslots(Int, String) === (DataType, DataType)
+    @test fslots(Int, 1) == (DataType, Union{DataType, Int})
+    @test fslots(1, Int) == (Int, Union{DataType, Int})
+    @test fvararg(Int, String) === (DataType, DataType)
+    @test ftype(Int, Type{Int}) == (DataType, Type{Int}, Union{DataType, Type{Int}})
+    @test ftail(Int) === ParamsInBounds{DataType,DataType}()
+    @test funions(Int) === (DataType, DataType)
+    # ... unless another constraint excludes it
+    @test fdiag(Int, Int, Int, Type{Int}) === Type{Int}
+    @test fbound(Int) === Type{Int}
+end
 
 # An inferred / constant-folded type must not contain a `(tvar, constrains_bool)`
 # SimpleVector pair as a type parameter. The intersection-env svec format must
@@ -10128,4 +10331,614 @@ end
     # again, now from the filled caches
     @test all(i -> Base.invokelatest(OrderedDictGrowth.f, Ts[i]()) == i, eachindex(Ts))
     @test all(i -> Base.invokelatest(OrderedDictGrowth.g, Ts[i]()) === Ts[i], eachindex(Ts))
+end
+
+# supertypes that apply the type which is being defined
+abstract type SuperOf{T,S} end
+struct SuperFixed{T,S} <: SuperOf{SuperFixed{Int,T},T} end
+@test supertype(SuperFixed{Int,Int}) === SuperOf{SuperFixed{Int,Int},Int}
+@test SuperFixed{Int,Int} <: SuperOf
+@test SuperFixed{Int,Char} <: SuperOf
+struct SuperTurn{A,B,C,D,E} <: SuperOf{SuperTurn{B,A,D,E,C},A} end
+let T = SuperTurn{1,2,3,4,5}, seen = Any[]
+    for _ in 1:6
+        push!(seen, T)
+        T = supertype(T).parameters[1]
+    end
+    @test T === SuperTurn{1,2,3,4,5}
+    @test allunique(seen)
+end
+let msg = "applies it at structurally increasing parameters"
+    @test_throws msg @eval struct SuperGrows1{T} <: SuperOf{SuperGrows1{SuperGrows1{T}},T} end
+    @test_throws msg @eval struct SuperGrows2{T} <: SuperOf{SuperGrows2{Tuple{T,T}},T}; x::T; end
+    @test_throws msg @eval abstract type SuperGrows3{T} <: SuperOf{SuperGrows3{SuperGrows3{T}},T} end
+    @test_throws msg @eval struct SuperGrows4{T,S} <: SuperOf{Union{Nothing,SuperGrows4{S,Vector{T}}},T} end
+    @test !isdefined(@__MODULE__, :SuperGrows1)
+end
+# ... inside a union, a bound, or a tuple, where making the supertype asks for a supertype of the
+# type itself. The names in the declaration answer that.
+module SuperAsksItself
+using Test
+abstract type S{X,Y} end
+abstract type S1{X} end
+abstract type Q{X} <: S1{X} end
+struct Within{X<:S1} end
+struct WithinReal{X<:Real} end
+struct Mixed{A,B} <: S{Mixed{Int,A},Union{Mixed{A,A},Nothing}} end
+struct Own{A} <: S1{Union{Own{A},Nothing}} end
+struct Param{A} <: S1{Union{Param{A},A}} end
+struct OfSuper{A} <: Q{Union{OfSuper{A},S1}} end
+struct InBound{A} <: Q{Within{InBound{A}}} end
+dispatch_in_bound(::S1) = :super
+dispatch_in_bound(::Any) = :fallback
+struct InWhere{A} <: S1{Vector{X} where X<:Union{InWhere{A},Nothing}} end
+struct InTuple{A} <: S1{Union{Tuple{InTuple{A}},Tuple{Int}}} end
+abstract type Abstract{A} <: S1{Union{Abstract{A},Real}} end
+struct NotWithin{A} <: S1{WithinReal{NotWithin{A}}} end
+struct Circular{A} <: Q{Union{Circular{A},S1{Int}}} end
+# Before the declaration has a supertype, assuming EarlyUnion{Int} <: Real would drop a union arm.
+@test_throws "circular type parameter constraint" @eval abstract type EarlyUnion{T} <: S1{Union{EarlyUnion{Int},Real}} end
+for A in (Int, Char, Vector{Int})
+    @test supertype(Mixed{A,A}) === S{Mixed{Int,A},Union{Mixed{A,A},Nothing}}
+    @test supertype(Mixed{Int8,A}) === S{Mixed{Int,Int8},Union{Mixed{Int8,Int8},Nothing}}
+    @test Mixed{A,A} <: S && !(Mixed{A,A} <: S1)
+    @test supertype(Own{A}) === S1{Union{Own{A},Nothing}}
+    @test supertype(Param{A}) === S1{Union{Param{A},A}}
+    @test supertype(OfSuper{A}) === Q{S1}
+    @test supertype(InBound{A}) === Q{Within{InBound{A}}}
+    @test dispatch_in_bound(InBound{A}()) === :super
+    @test supertype(InWhere{A}) == S1{Vector{X} where X<:Union{InWhere{A},Nothing}}
+    @test supertype(InTuple{A}) === S1{Union{Tuple{InTuple{A}},Tuple{Int}}}
+    @test supertype(Abstract{A}) === S1{Union{Abstract{A},Real}}
+    @test_throws TypeError NotWithin{A}
+    # this one depends on the parameters that are being made
+    @test_throws "circular type parameter constraint" Circular{A}
+end
+end
+# Substitution into a nested type makes each level once, not once more for each supertype
+let T = TypeVar(:T), S = TypeVar(:S)
+    for (wrap, depth) in ((X -> Vector{X}, 40), (X -> Dict{Int,X}, 40), (X -> SuperFixed{X,Int}, 40))
+        nest(X) = foldl((X, _) -> wrap(X), 1:depth; init=X)
+        N = UnionAll(T, nest(T))
+        local open
+        @test @elapsed(open = N{S}) < 1
+        @test UnionAll(S, open) == N
+        @test open.super == nest(S).super
+        @test N{Int8} === nest(Int8)
+    end
+end
+
+# a type that names itself inside `Type{...}`, in its supertype or in a field
+abstract type SelfInType{T} end
+struct SelfInType1 <: SelfInType{Type{SelfInType1}} end
+struct SelfInType2 <: SelfInType{Vector{Type{SelfInType2}}} end
+struct SelfInType3{T} <: SelfInType{Type{SelfInType3{T}}} end
+struct SelfInType4 <: SelfInType{Tuple{Type{SelfInType4},Int,Vararg{Type{SelfInType4}}}} end
+struct SelfInType5 <: SelfInType{Type{Vector{SelfInType5}}} end
+struct SelfInType6 <: SelfInType{Type{S} where S<:SelfInType6} end
+struct SelfInType7
+    kind::Type{SelfInType7}
+    n::Int
+end
+struct SelfInType8
+    kinds::Vector{Type{SelfInType8}}
+    sub::Type{<:SelfInType8}
+    SelfInType8() = new([SelfInType8], SelfInType8)
+end
+mutable struct SelfInType9 <: SelfInType{Type{SelfInType9}}
+    next::Union{Nothing,Type{SelfInType9}}
+end
+@testset "a type inside `Type{...}` in its own definition" begin
+    self(::SelfInType{Type{T}}) where {T} = T
+    @test self(SelfInType1()) === SelfInType1
+    @test SelfInType1 <: SelfInType{Type{SelfInType1}}
+    @test supertype(SelfInType2) === SelfInType{Vector{Type{SelfInType2}}}
+    @test self(SelfInType3{Int}()) === SelfInType3{Int}
+    @test supertype(SelfInType4) === SelfInType{Tuple{Type{SelfInType4},Int,Vararg{Type{SelfInType4}}}}
+    @test self(SelfInType5()) === Vector{SelfInType5}
+    @test supertype(SelfInType6) == SelfInType{Type{S} where S<:SelfInType6}
+    @test SelfInType7(SelfInType7, 1).kind === SelfInType7
+    @test fieldtype(SelfInType7, :kind) === Type{SelfInType7}
+    @test SelfInType8().kinds == [SelfInType8] && SelfInType8().sub === SelfInType8
+    @test self(SelfInType9(nothing)) === SelfInType9
+    @test SelfInType9(SelfInType9).next === SelfInType9
+end
+
+# `Type{X}` holds every spelling of `X`, and those can have different kinds. A call with two of them
+# has no `T` for a diagonal variable, although `Tuple{Type{X},Type{X}} <: Tuple{T,T} where T`.
+module TypeKindsInCalls
+using Test
+const X = Vector{Int}
+const Y = Vector{S} where Int<:S<:Int
+two(::T, ::T) where {T} = T
+kind(::T, ::T) where {T<:Type} = T
+unused(::T, ::T) where {T} = 1
+pair(::Type{T}, ::Type{T}) where {T} = T
+mix(::T, ::Type{S}) where {T,S} = T
+@noinline call(f, r, s) = f(r[], s[])
+@test X == Y
+for R in (Ref{Type{X}}, Ref{Union{Nothing,Type{X}}})
+    x, y = R(X), R(Y)
+    for f in (two, kind)
+        @test call(f, x, x) === DataType
+        @test call(f, y, y) === UnionAll
+    end
+    for f in (two, kind, unused)
+        @test_throws MethodError call(f, x, y)
+        @test_throws MethodError call(f, y, x)
+    end
+    @test call(unused, x, x) === 1
+    @test call(pair, x, y) == X
+    @test call(mix, y, x) === UnionAll
+end
+@test only(Base._methods_by_ftype(Tuple{typeof(mix),Type{X},Type{X}}, -1, Base.get_world_counter())).fully_covers
+@test !only(Base._methods_by_ftype(Tuple{typeof(two),Type{X},Type{X}}, -1, Base.get_world_counter())).fully_covers
+end
+
+@testset "instantiating a recursive field type does not overflow the stack" begin
+    # Type construction can warn about a stack overflow and still return a type.
+    code = """
+        struct F{T}
+            x::Union{Nothing,F{F{T}}}
+        end
+        F{Int}
+        """
+    errors = IOBuffer()
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=errors))
+    @test !occursin("stack overflow", String(take!(errors)))
+end
+
+# the types of the fields can have no end
+module FieldTypesWithoutEnd
+using Test
+struct F{T}; x::Union{Nothing,F{F{T}}}; end
+struct Pairs{T}; x::Union{Nothing,Pairs{Tuple{T,T}}}; v::T; end
+mutable struct M{T}; x::M{Tuple{T}}; v::T; M{T}(v) where {T} = (m = new{T}(); m.v = v; m); end
+struct Vec{T}; x::Vector{Vec{Vec{T}}}; end
+struct Opt{S}; y::Union{Nothing,S}; end
+struct Inner{T}; x::Opt{Inner{Inner{T}}}; end
+struct Phantom{S}; p::Ptr{S}; end
+struct Boxed{T}; x::Phantom{Boxed{Boxed{T}}}; end
+struct Tup{T}; x::Union{Nothing,Tuple{Tup{Tup{T}},Int}}; end
+struct Uses{T}; f::F{T}; end
+next(T) = Base.nonnothingtype(fieldtype(T, 1))
+nest(T, n) = n == 0 ? T : F{nest(T, n - 1)}
+build(T, n) = n == 0 ? T(nothing) : T(build(next(T), n - 1))
+levels(x) = x === nothing ? 0 : 1 + levels(x.x)
+
+@testset "field types without an end" begin
+    for n in (1, 7, 8, 9, 10, 17, 30)
+        T = F{Int}
+        for _ in 1:n
+            T = next(T)
+        end
+        @test T === nest(Int, n + 1)
+        @test T.types === Core.svec(Union{Nothing,F{T}})
+        @test sizeof(T) == sizeof(Int) && Base.datatype_alignment(T) == sizeof(Int)
+        v = build(F{String}, n)
+        @test levels(v) == n + 1
+        @test v === build(F{String}, n) && hash(v) == hash(build(F{String}, n))
+        @test deepcopy(v) === v
+        @test sizeof(Uses{T}) == sizeof(Int) && Uses{T}(F{T}(nothing)).f.x === nothing
+    end
+    T = Pairs{Int8}
+    for i in 0:11
+        T = next(T)
+        @test Base.datatype_layoutsize(T) >= sizeof(Int) + 2^(i + 1)
+    end
+    m = M{Int}(1)
+    for _ in 1:20
+        m.x = fieldtype(typeof(m), 1)((m.v,))
+        m = m.x
+        @test !isdefined(m, :x)
+    end
+    v = Vec{Int}([])
+    for _ in 1:20
+        push!(v.x, eltype(v.x)([]))
+        v = only(v.x)
+    end
+    @test isempty(v.x)
+    T = Inner{Int}
+    B = Boxed{Int}
+    U = Tup{Int}
+    for _ in 1:25
+        @test T(Opt{Inner{T}}(nothing)).x.y === nothing
+        T = fieldtype(T, 1).parameters[1]
+        @test sizeof(B) == sizeof(Int)
+        B = fieldtype(B, 1).parameters[1]
+        N = next(U)
+        U = fieldtype(N, 1)
+        @test N((U(nothing), 3))[2] === 3
+    end
+    @test Base.infer_return_type(x -> x.x, (F{Int},)) == Union{Nothing,F{F{Int}}}
+    # a type that is only read from the fields of `DataType`s, and then called
+    T = F{Int16}
+    for _ in 1:20
+        T = T.types[1].b
+        @test T(nothing).x === nothing
+    end
+end
+
+# These lead to many types inside each other, but not without an end
+struct Turn{A,B,C,D,E,G}; x::Union{Nothing,Turn{B,C,D,E,G,A}}; y::A; end
+struct Shift{A,B,C,D,E,G}; x::Union{Nothing,Shift{Vector{B},Vector{C},Vector{D},Vector{E},Vector{G},Int}}; y::A; end
+struct Collect{A,B,C,D,E,G}; x::Union{Nothing,Collect{Union{A,G},A,B,C,D,E}}; y::A; end
+struct Bind{A,B,C,D,E,G}; x::Union{Nothing,Bind{B,C,D,E,G,A}}; w::Type{Bind{S,Vector{B},C,D,E,G}} where S; y::A; end
+abstract type Super{T} end
+struct Up{A,B,C,D,E,G} <: Super{Tuple{A}}; x::Vector{Up{B,C,D,E,G,A}}; y::A; end
+struct TurnType{A,B,C,D,E,G}; y::A; x::Type{TurnType{B,C,D,E,G,A}}; end
+struct TurnInto{T,F}; x::Union{Nothing,F}; y::T; end
+struct Through{A,B,C,D,E,G}; x::TurnInto{A,Through{B,C,D,E,G,A}}; end
+
+# All concrete types that can be reached from `start`, and how many of these aren't complete.
+function reach(@nospecialize(start))
+    todo = Any[start]
+    seen = IdDict{Any,Nothing}()
+    unfinished = 0
+    while !isempty(todo)
+        t = pop!(todo)
+        if t isa DataType
+            haskey(seen, t) && continue
+            seen[t] = nothing
+            push!(todo, t.super)
+            for p in t.parameters
+                push!(todo, p)
+            end
+            isconcretetype(t) || continue
+            if !isdefined(t, :types) || t.layout == C_NULL
+                unfinished += 1
+            else
+                for p in t.types
+                    push!(todo, p)
+                end
+            end
+        elseif t isa Union
+            push!(todo, t.a, t.b)
+        elseif t isa UnionAll
+            push!(todo, t.var.ub, t.body)
+        elseif t isa Core.TypeEq
+            push!(todo, t.T)
+        end
+    end
+    return unfinished, length(seen)
+end
+
+@testset "field types that end after many levels" begin
+    params = (Int8, Int16, Int32, Int64, Float32, Float64)
+    for W in (Turn, Shift, Collect, Bind, Up, TurnType, Through)
+        unfinished, n = reach(W{params...})
+        @test unfinished == 0
+        @test n > 12
+    end
+    T5 = Turn{params...}.types[1].b.types[1].b.types[1].b.types[1].b.types[1].b
+    @test T5(nothing, 1.5).y === 1.5
+    @test T5 === Turn{Float64,Int8,Int16,Int32,Int64,Float32}
+    T6 = Shift{params...}.types[1].b.types[1].b.types[1].b.types[1].b.types[1].b.types[1].b
+    @test T6(nothing, fieldtype(T6, 2)()).y == [] && T6.types[1].b === T6
+    # parameters that turn in circles of different lengths, so that it takes long until all are back
+    function circles(lengths...)
+        vars = [Symbol(:T, i) for i in 1:sum(lengths)]
+        next = Symbol[]
+        for n in lengths
+            own = vars[length(next) .+ (1:n)]
+            append!(next, own[2:end], own[1:1])
+        end
+        m = Module()
+        Core.eval(m, :(struct Circles{$(vars...)}; x::Union{Nothing,Circles{$(next...)}}; y::T1; end))
+        return invokelatest(getglobal, m, :Circles){(Val{i} for i in eachindex(vars))...}
+    end
+    T = circles(3, 5, 7)
+    unfinished, n = reach(T)
+    @test unfinished == 0
+    @test n > 105
+    # these are 13860, more than there is stack for
+    T = circles(4, 5, 7, 9, 11)
+    for i in 0:3000
+        T.parameters[1] === Val{mod(i, 4) + 1} || error("wrong type")
+        T = Base.nonnothingtype(fieldtype(T, 1))
+    end
+    @test invokelatest(T, nothing, Val(2)).y === Val(2)
+    # two tasks that make the same types, while others that have no end are made as well
+    code = """
+        struct Turn{A,B,C,D,E,G}; x::Union{Nothing,Turn{B,C,D,E,G,A}}; y::A; end
+        struct F{T}; x::Union{Nothing,F{F{T}}}; end
+        function run(n, go)
+            Threads.atomic_sub!(go, 1)
+            while go[] > 0; end
+            ok = 0
+            for i in 1:n
+                T = Turn{Val{i},Int8,Int16,Int32,Int64,Char}
+                for _ in 1:5
+                    T = T.types[1].b
+                    ok += isdefined(T, :types) && T.layout != C_NULL
+                end
+                ok += T(nothing, 'a').y === 'a'
+                ok += F{Val{i}}(F{F{Val{i}}}(nothing)).x.x === nothing
+            end
+            return ok
+        end
+        go = Threads.Atomic{Int}(2)
+        tasks = [Threads.@spawn(run(200, go)) for _ in 1:2]
+        print(fetch(tasks[1]), " ", fetch(tasks[2]))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t2 -e $code`) == "1400 1400"
+end
+end
+
+# These look as if they had no end, but have one: at a bound, at the length zero, at a parameter that
+# isn't a type, or as the values get too large
+module FieldTypesWithLateEnd
+using Test
+using ..FieldTypesWithoutEnd: reach
+struct Bounded{Z,A<:Integer,B,C,D,E,G}; x::Union{Nothing,Bounded{Z,B,C,D,E,G,Ref{A}}}; end
+struct Length{N,A,B,C,D,E}; x::Union{Nothing,Length{N,B,C,D,E,NTuple{N,A}}}; y::A; end
+struct Large{Z,T}; x::Union{Nothing,Large{Z,Tuple{T,T}}}; v::T; w::T; u::T; end
+struct Boxed{S}; y::Union{Nothing,S}; end
+struct TooMuchMemory{N}; x::NTuple{N,Int}; end
+struct Inside{A<:Integer,B,C,D,E,G}; x::Boxed{Inside{B,C,D,E,G,Val{A}}}; end
+Core.eval(@__MODULE__, Expr(:typegroup, Expr(:block,
+    :(struct Left{A<:Integer,B,C,D,E,G}; x::Union{Nothing,Right{B,C,D,E,G,Ref{A}}}; end),
+    :(struct Right{A,B,C,D,E,G}; x::Vector{Left{A,B,C,D,E,Vector{G}}}; end))))
+params = (Int8, Int16, Int32, Int64, UInt8, UInt16)
+@noinline loaded(@nospecialize T) = T.types
+@noinline loaded(@nospecialize(T), s) = getfield(T, s)
+asked(@nospecialize T) = Core.svec(fieldtype(T, 1))
+types_index = Base.fieldindex(DataType, :types)
+
+@testset "field types that end late" begin
+    for types in (loaded, asked, T -> loaded(T, :types), T -> loaded(T, types_index), Base.datatype_fieldtypes)
+        # new types for each way to read them, as the first one completes them
+        P = Val{types}
+        T = Bounded{P,params...}
+        for i in 1:5
+            @test T(nothing).x === nothing
+            T = types(T)[1].b
+            @test sizeof(T) == sizeof(Int) && isdefined(T, :types) && T.layout != C_NULL
+        end
+        @test types(T)[1] === Union{}
+        T = Length{0,P,params[1:4]...}
+        for i in 1:7
+            T = Base.nonnothingtype(types(T)[1])
+        end
+        @test T === Length{0,ntuple(Returns(Tuple{}), 5)...} && types(T)[1] === Union{Nothing,T}
+        @test T(nothing, ()).y === ()
+        for (start, len) in ((Int8, 30), (NTuple{3,Int8}, 28), (NTuple{5,Int16}, 27))
+            T = Large{P,start}
+            n = 0
+            while types(T)[1] !== Union{}
+                T = Base.nonnothingtype(types(T)[1])
+                n += 1
+            end
+            @test n == len
+            @test T.types[1] === Union{}
+        end
+    end
+    @test reach(Bounded{Int,params...})[1] == 0
+    @test reach(Inside{params...})[1] == 0
+    @test reach(Left{params...})[1] == 0
+    @test reach(Length{0,Int,params[1:4]...})[1] == 0
+end
+
+@testset "loads of field types" begin
+    @test loaded(Tuple{Int,Char}) === Core.svec(Int, Char)
+    @test loaded(@NamedTuple{a::Int}) === Core.svec(Int)
+    @test loaded(Some{Int}) === Core.svec(Int)
+    @test getfield(Some{Int}, :types, :acquire) === Core.svec(Int)
+    @test_throws ConcurrencyViolationError getfield(Some{Int}, :types, :not_atomic)
+    # an instance with a free variable has none
+    @test_throws UndefRefError loaded(Some{TypeVar(:T)})
+    @test_throws UndefRefError loaded(Some{TypeVar(:T)}, :types)
+    @test_throws UndefRefError loaded(Some{TypeVar(:T)}, types_index)
+    @test Base.infer_return_type(T -> T.types, (DataType,)) == Core.SimpleVector
+end
+
+@testset "several tasks complete the same types" begin
+    code = """
+        struct E{N,A,B,C,D,G}; x::Union{Nothing,E{N,B,C,D,G,NTuple{N,A}}}; end
+        struct F{T}; x::Union{Nothing,F{F{T}}}; end
+        function run(n, go)
+            Threads.atomic_sub!(go, 1)
+            while go[] > 0; end
+            ok = 0
+            for i in 1:n
+                T = E{0,Val{i},Int8,Int16,Int32,Int64}
+                S = F{Val{i}}
+                for _ in 1:7
+                    T = T.types[1].b
+                    S = S.types[1].b
+                    ok += T.layout != C_NULL && isdefined(T, :types) && sizeof(T) == sizeof(Int)
+                    ok += S.layout != C_NULL && isdefined(S, :types) && sizeof(S) == sizeof(Int)
+                end
+            end
+            return ok
+        end
+        go = Threads.Atomic{Int}(4)
+        tasks = [Threads.@spawn(run(200, go)) for _ in 1:4]
+        print(join(fetch.(tasks), " "))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t4 -e $code`) == "2800 2800 2800 2800"
+end
+
+# Start a program with an interrupt that is pending, and comes up as soon as `held` is 0
+const pending_interrupt = """
+    Base.exit_on_sigint(false)
+    const ptls = ccall(:jl_get_ptls_states, Ptr{Cint}, ())
+    const pending = cglobal(:jl_signal_pending, Cint)
+    words() = Cint[unsafe_load(ptls, i) for i in 1:2000]
+    hold() = ccall(:jl_sigatomic_begin, Cvoid, ())
+    # where the thread counts what holds interrupts back
+    const held = let a = words(), b = (hold(); words()), c = (hold(); words())
+        ptls + sizeof(Cint) * (only(findall(i -> (a[i], b[i], c[i]) == (0, 1, 2), eachindex(a))) - 1)
+    end
+    function interrupt()
+        hold()
+        ccall(:kill, Cint, (Cint, Cint), getpid(), 2)
+        while unsafe_load(pending) == 0
+            Libc.systemsleep(0.001)
+        end
+        GC.safepoint() # the next ones don't throw it any more
+    end
+    """
+with_interrupt(code) = readchomp(`$(Base.julia_cmd()) --startup-file=no -t1,0 -e $(pending_interrupt * code)`)
+
+# The interrupt is pending before the load, and is thrown at the end of the lock that completes a type
+Sys.isunix() && @testset "an interrupt while a load completes a type" begin
+    code = """
+        struct F{T}; x::Union{Nothing,F{F{T}}}; end
+        @noinline load(@nospecialize T) = (T::DataType).types
+        function interrupted(@nospecialize T)
+            try
+                for _ in 1:7
+                    unsafe_store!(held, Cint(0)) # `jl_sigatomic_end` would throw it here
+                    types = load(T)
+                    hold()
+                    T = (types[1]::Union).b
+                end
+                return "no interrupt"
+            catch e
+                hold()
+                return string(typeof(e), " ", all(S -> S isa Union, load(T)))
+            end
+        end
+        run() = (interrupt(); print(interrupted(F{Int})))
+        run()
+        """
+    @test with_interrupt(code) == "InterruptException true"
+end
+
+# In a definition, no lock holds the interrupt back while the field types are made for the instances
+# that exist already. It was taken for a field type that can't be made.
+Sys.isunix() && @testset "an interrupt while a type is defined" begin
+    code = """
+        # `struct D{T}; x::Some{Pair{T,Val{T}}}; end` in steps, with `D{Int8}` before the last one
+        const T = TypeVar(:T)
+        const D = Core._structtype(Main, :D, Core.svec(T), Core.svec(:x), Core.svec(), false, 1)
+        const D1 = Base.unwrap_unionall(D)
+        Core._setsuper!(D1, Any)
+        const instance = D{Int8}
+        const fields = Core.svec(Some{Pair{T,Val{T}}})
+        @noinline types(@nospecialize T) = isdefined(T, :types) ? T.types : nothing
+        function define()
+            interrupt()
+            try
+                unsafe_store!(held, Cint(0))
+                Core._typebody!(D1, fields)
+                hold()
+                print("no interrupt")
+            catch e
+                hold()
+                print(typeof(e))
+            end
+            print(" ", types(instance) === Core.svec(Union{}))
+        end
+        define()
+        """
+    @test with_interrupt(code) == "InterruptException false"
+end
+
+# This takes so much memory that it can't be made, and that isn't the end of the type
+@test let T = TooMuchMemory{2^45}
+    fieldtype(T, 1) === Union{} && isconcretetype(T)
+end skip=(Sys.WORD_SIZE != 64)
+end
+
+# A mention in `Type{...}` only hinders inline storage if making that type needs the layout
+module InlineWithTypeField
+using Test
+struct Pointer{T}; x::Ptr{T}; end
+struct Nested{T}; x::Pointer{T}; y::Type{T}; end
+struct Turn{S,T}; x::Ptr{Turn{T,S}}; y::Ptr{S}; end
+struct Value{T}; x::T; end
+struct TurnValue{S,T}; x::Ptr{TurnValue{T,S}}; y::S; end
+struct Deep{T}; x::Ptr{Tuple{T}}; end
+abstract type Abstract{T} end
+struct Super{T} <: Abstract{Tuple{T}}; end
+function check(def, ref, inline)
+    m = Module()
+    for name in (:Pointer, :Nested, :Turn, :Value, :TurnValue, :Deep, :Abstract, :Super)
+        Core.eval(m, :(const $name = $(getglobal(@__MODULE__, name))))
+    end
+    Core.eval(m, def(:(struct A{T}; x::T; y::Type{$ref}; end)))
+    A = invokelatest(getglobal, m, :A){Int}
+    @test Base.allocatedinline(A) == inline
+    @test Base.elsize(Vector{A}) == (inline ? 2 : 1) * sizeof(Int)
+    @test sizeof(Tuple{A,Int}) == (inline ? 3 : 2) * sizeof(Int)
+    a = invokelatest(A, 7, Base.type_parameter(fieldtype(A, 2)))
+    @test (fill(a, 3)[3], 1)[1].x === 7
+end
+@testset "inline storage with a field Type{...}" begin
+    group(ds...) = Expr(:typegroup, Expr(:block, ds...))
+    for def in (identity, group, d -> group(d, :(struct B{T}; x::Type{A{T}}; y::T; end)))
+        for ref in (:(A{T}), :(Pointer{A{T}}), :(Nested{A{T}}), :(Turn{Int,A{T}}), :(Turn{A{T},Int}), :(Value{Pointer{A{T}}}),
+                    :(Abstract{A{T}}), :(Ref{A{T}}), :(Array{A{T},N} where N), :(Tuple{Pointer{A{T}},T}),
+                    :(Tuple{Union{Nothing,A{T}},T}), :(Tuple{A{T},Abstract{T}}), :(Super{Union{Nothing,A{T}}}))
+            check(def, ref, true)
+        end
+        # these need the layout of `A{T}` while its field types are made
+        for ref in (:(Vector{A{T}}), :(Tuple{A{T}}), :(Value{A{T}}), :(Turn{Int,Value{A{T}}}), :(TurnValue{A{T},Int}),
+                    :(TurnValue{Int,A{T}}), :(Deep{A{T}}), :(Super{A{T}}), :(Abstract{Tuple{A{T}}}), :(Value{Union{Nothing,A{T}}}))
+            check(def, ref, false)
+        end
+    end
+    # another member stores an instance that is made with the definition
+    for ft in (:(A{Int}), :(Union{Nothing,A{Int}}), :(Union{Nothing,A{Int8}})), ref in (:(Ref{B{T}}), :(Vector{B{T}}))
+        check(d -> group(d, :(struct B{T}; x::T; y::$ft; end)), ref, true)
+        # here `A{Int}` is made before the fields of `A` are known
+        ft == :(Union{Nothing,A{Int8}}) || check(d -> group(:(struct B{T}; x::T; y::$ft; end), d), ref, false)
+    end
+end
+end
+
+@testset "field types that lead back through Type" begin
+    m = Module()
+    ev(x) = Core.eval(m, x)
+    ev(:(struct A{T}; x::Type{A{T}}; end)); ev(:(mutable struct B{T}; x::Union{Nothing,Type{B{T}}}; B{T}() where T = new{T}(nothing); end))
+    ev(:(struct C{T,S}; x::Type{C{S,T}}; y::T; end)); ev(:(struct D{T}; x::Type{Union{Nothing,D{T}}}; z::D{T}; D{T}() where T = new{T}(Union{Nothing,D{T}}); end))
+    ev(:(struct E{T}; x::Type{Vector{E{T}}}; y::T; end)); ev(:(struct F{T}; x::Tuple{Type{F{T}},T}; end)); ev(:(struct G{T}; x::Type{G{Vector{T}}}; y::Type{G{Int}}; end))
+    ev(Expr(:typegroup, Expr(:block, :(struct H{T}; x::Type{I{T}}; y::T; end), :(struct I{T}; x::Type{H{T}}; end))))
+    A,B,C,D,E,F,G,H,I = (invokelatest(getglobal, m, s) for s in (:A,:B,:C,:D,:E,:F,:G,:H,:I))
+    @test invokelatest(A{Int}, A{Int}).x === A{Int} && sizeof(A{Int}) == 8
+    @test invokelatest(B{Int}).x === nothing
+    @test invokelatest(C{Int,Char}, C{Char,Int}, 3).y === 3 && fieldtype(C{Int,Char},1) === Type{C{Char,Int}}
+    @test invokelatest(D{Int}).x === Union{Nothing,D{Int}}
+    @test invokelatest(E{Int}, Vector{E{Int}}, 2).y === 2
+    @test fieldtype(F{Int}, 1) === Tuple{Type{F{Int}},Int}
+    @test invokelatest(G{Int}, G{Vector{Int}}, G{Int}).y === G{Int}
+    @test invokelatest(H{Int8}, I{Int8}, Int8(1)).y === Int8(1) && sizeof(H{Int8}) == 16 && sizeof(I{Int8}) == 8
+end
+
+# Forwarding a call must agree with dispatch even when inference sees a Vararg tail.
+module EqualBoundDispatch
+using Test
+f(::Tuple{A,B}, ::Any) where {A,A<:B<:A} = 1
+g(x...) = f(x...)
+@test g((1, ""), Int) == f((1, ""), Int) == 1
+end
+
+# a static parameter that is only bounded by another one, as in `Array{Int,M} where {B,M<:B}`
+module BoundedByParameter
+using Test
+f(::Array{Int, M}) where {B, M<:B} = 1
+f(::Any) = 2
+call_f(r::Ref{Array{Int}}) = f(r[])
+@test (f([1]), call_f(Ref{Array{Int}}([1]))) === (1, 1)
+
+g(::Array{Int}) = 1
+g(::Array{Int, M}) where {B, M<:B} = 2
+@test length(methods(g)) == 1
+@test g([1]) === 2
+
+h(::Array{Int, M}) where {B, M<:B} = M
+call_h(r::Ref{Array{Int}}) = h(r[])
+@test (h([1]), call_h(Ref{Array{Int}}([1]))) === (1, 1)
+end
+
+# The name has to be a symbol, with a value and without one
+let m = Module()
+    for name in ("x", 1, nothing), args in ((), (1,))
+        @test_throws TypeError Core.declare_const(m, name, args...)
+    end
+    @test Core.declare_const(m, :x) === nothing
+    @test Core.declare_const(m, :y, 1) === 1
+    @test invokelatest(getglobal, m, :y) === 1
 end

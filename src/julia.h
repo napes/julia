@@ -681,7 +681,9 @@ typedef struct JL_GC_TRACKED_TYPE {
     // fields after them, an opaque layout, or trailing variable-sized data), so only
     // the runtime's own constructor may allocate them
     uint8_t hiddenfields:1;
-    uint8_t _unused:4;
+    // the types that the fields of an instance lead to are too many to make them all at once
+    uint8_t manyfieldtypes:1;
+    uint8_t _unused:3;
     _Atomic(uint8_t) cache_entry_count; // (approximate counter of TypeMapEntry for heuristics)
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
@@ -839,7 +841,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_weakref_t {
 // However, not all transitions are allowed syntactically. We have the following rules for SYNTACTIC invalidation:
 // 1. It is always syntactically permissible to replace a weaker binding by a stronger binding
 // 2. Implicit bindings can be syntactically changed to other implicit bindings by changing the `using` set.
-// 3. Finally, we syntactically permit replacing one PARTITION_KIND_CONST(_IMPORT) by another of a different value.
+// 3. We syntactically permit replacing one PARTITION_KIND_CONST(_IMPORT) by another of a different value.
+// 4. A constant may replace an untyped global introduced by assignment before the
+//    first store. The old global remains writable in its original worlds.
 //
 // We may make this list more permissive in the future.
 //
@@ -909,6 +913,11 @@ enum jl_partition_kind {
 static const uint8_t PARTITION_MASK_KIND = 0x0f;
 static const uint16_t PARTITION_MASK_FLAG = 0x1f0;
 
+// An assignment without a type reserves a global with restriction Any. Distinguish
+// this from an explicit `global x::Any`. Keep this bit outside PARTITION_MASK_FLAG
+// so it stays with that declaration when the binding is replaced.
+static const uint16_t PARTITION_GLOBAL_UNTYPED = 0x200;
+
 //// These are flags that get anded into the above
 //
 // _EXPORTED: This binding partition is exported. In the world ranges covered by this partitions,
@@ -957,6 +966,10 @@ typedef struct JL_GC_TRACKED_TYPE JL_ALIGNED_ATTR(8) _jl_binding_partition_t {
     // the chain can be walked circularly.
     _Atomic(struct _jl_binding_partition_t *) next; // more precisely, _Atomic( union { jl_binding_partition_t *pb; jl_binding_t *b; } )
     size_t kind;
+    // For a mutable global, the binding whose value slot this partition uses.
+    // The owner supplies the first slot. Later declarations after deletion
+    // need a separate slot because old code can still write the first one.
+    struct _jl_binding_t *value_binding;
 } jl_binding_partition_t;
 
 STATIC_INLINE enum jl_partition_kind jl_binding_kind(jl_binding_partition_t *bpart) JL_NOTSAFEPOINT
@@ -971,7 +984,8 @@ enum jl_binding_flags {
     BINDING_FLAG_PUBLICP                              = 0x4,
     // Set if any methods defined in this module implicitly reference
     // this binding. If not, invalidation is optimized.
-    BINDING_FLAG_ANY_IMPLICIT_EDGES                   = 0x8
+    BINDING_FLAG_ANY_IMPLICIT_EDGES                   = 0x8,
+    BINDING_FLAG_USED_VALUE_SLOT                      = 0x10
 };
 
 typedef struct JL_GC_TRACKED_TYPE _jl_binding_t {

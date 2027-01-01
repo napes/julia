@@ -1035,6 +1035,9 @@ static size_t jl_static_show_x_(JL_STREAM *out, jl_value_t *v, jl_datatype_t *vt
         n += jl_printf(out, "Binding(");
         n += jl_static_show_x(out, (jl_value_t*)b->globalref, depth, ctx);
         n += jl_printf(out, ", value=");
+        jl_binding_partition_t *bp = jl_atomic_load_relaxed(&b->partitions);
+        if (bp && jl_bkind_is_some_global(jl_binding_kind(bp)))
+            b = bp->value_binding;
         n += jl_static_show_x(out, jl_atomic_load_relaxed(&b->value), depth, ctx);
         n += jl_printf(out, ")");
         // drops partitions and backedges fields

@@ -76,6 +76,55 @@ function test_2()
         Tuple{Int, Int, Vararg{Int}}
     }
 
+    # a tuple of any length can be covered by several members of a union
+    @test issub_strict(Tuple{Vararg{Int}}, Union{Tuple{},Tuple{Int,Vararg{Integer}}})
+    @test issub_strict(Tuple{Int,Vararg{Int}}, Union{Tuple{Any},Tuple{Int,Int},Tuple{Int,Int,Integer,Vararg}})
+    @test issub_strict(Tuple{Vararg{Int}}, Union{Tuple{},Tuple{T,Vararg{T}} where T<:Integer})
+    @test issub_strict(Tuple{Tuple{Vararg{Int}}}, Tuple{Union{Tuple{},Tuple{Int,Vararg{Integer}}}})
+    @test issub_strict(Ref{Tuple{Vararg{Int}}}, Ref{<:Union{Tuple{},Tuple{Int,Vararg{Integer}}}})
+    @test issub_strict(Union{Int,Tuple{Vararg{Int}}}, Union{Int,Tuple{},Tuple{Int,Vararg{Integer}}})
+    let A = Tuple{Vararg{Int}}, B = Union{Tuple{},Tuple{Int,Vararg{Integer}}}
+        @test Union{A,Tuple{Int,Vararg{Integer}}} == B
+        @test issub_strict(Tuple{A}, Union{Tuple{B},Tuple{Nothing}})
+        @test issub_strict(Tuple{Vararg{A}}, Union{Tuple{Vararg{B}},Tuple{Nothing}})
+    end
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Integer}})
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{Integer},Tuple{Int,Int,Vararg{Integer}}})
+    @test !(Tuple{Vararg{Int}} <: Union{Tuple{},Tuple{Int,Int,Vararg{Integer}}})
+    # also if the members share a variable
+    let All = Tuple{Vararg{Any}}, Same = Tuple{Vararg{B}} where B, IF = Union{Int,Float64}
+        Y = Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:Union{Int,A})}} where A
+        @test Vector{Union{Tuple{Any,Vararg{Any}},Same}} <: Y{Any} <: Y
+        @test Vector{All} <: Y
+        @test Vector{All} <: Vector{Union{(Tuple{Vararg{B}} where B<:Union{Int,A}),Tuple{A,Vararg{A}}}} where A
+        @test Vector{All} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A>:Int
+        @test !(Vector{All} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A<:Integer)
+        @test Vector{Tuple{Vararg{IF}}} <: Vector{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)}} where A
+        @test Vector{Tuple{Int,Vararg{Any}}} <: Vector{Union{Tuple{Int,A,Vararg{A}},(Tuple{Int,Vararg{B}} where B<:A)}} where A
+        @test Vector{All} <: Vector{Union{Tuple{A,A,Vararg{A}},Tuple{A},Tuple{}}} where A
+        @test !(Vector{All} <: Vector{Union{Tuple{A,A,Vararg{A}},Tuple{A}}} where A)
+        @test Pair{All,Any} <: Pair{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)},A} where A
+        @test !(Pair{All,Int} <: Pair{Union{Tuple{A,Vararg{A}},(Tuple{Vararg{B}} where B<:A)},A} where A)
+        @test (Tuple{Vararg{A}} where A) <: Union{Tuple{},Tuple{B,Vararg{B}} where B}
+        @test !(All <: Union{Tuple{},Tuple{A,Vararg{A}}} where A)
+        @test Tuple{Tuple{Vararg{Int}},Vector{Int}} <: Tuple{Union{Tuple{},Tuple{A,Vararg{Integer}}},Vector{A}} where A
+        @test !(Tuple{Tuple{Vararg{Int}},Vector{Float64}} <: Tuple{Union{Tuple{},Tuple{A,Vararg{Integer}}},Vector{A}} where A)
+        # ... also for another spelling of the same type, with a variable of its own
+        @test Vector{Tuple{Vararg{B}} where B<:IF} <: Vector{Union{(Tuple{B,Vararg{B}} where B<:A),Tuple{A},Tuple{}}} where A
+        @test Vector{Tuple{Vararg{B}} where B<:IF} <: Vector{Union{(Tuple{B,Vararg{B}} where B<:Union{Int,A}),Tuple{Vararg{A}}}} where A
+        # ... without losing an answer that is found with the tuple as a whole
+        @test Ref{Union{Tuple{Ref{Int}},Tuple{Vararg{Int}}}} <: Ref{Union{Tuple{Vararg{A}},Tuple{Ref{A}}}} where A
+        @test Vector{Union{Tuple{},Tuple{Int,Vararg{Int}},Tuple{Int,Int,Float64,Int}}} <:
+            Vector{Union{Tuple{A,A,Float64,A},Tuple{A,Vararg{A}},Tuple{}}} where A
+        @test Pair{Union{Tuple{Int,Any,Int},Tuple{Int,Int,Vararg{Int}}},Vector{Int}} <:
+            Pair{Union{Tuple{A,A,Vararg{A}},Tuple{A,Any,A}},Vector{A}} where {Int<:A<:Any}
+        @test Ref{Union{Tuple{Vararg{Integer}},Tuple{Any,Vararg{Any}}}} <:
+            Ref{Union{Tuple{A,Vararg{C}},Tuple{Vararg{Integer}}}} where {A>:Union{Int,String},C}
+        # ... or taking very long if both sides have variables
+        @test !((Vector{Tuple{Vararg{S}}} where S) <: Vector{Union{Tuple{Vararg{Union{Int,A}}},Tuple{A,A,Vararg{A}},
+            (Tuple{B,Vararg{B}} where B<:Union{Int,A})}} where A<:Integer)
+    end
+
     @test issub_strict(Tuple{Tuple{Int,Int},Tuple{Int,Int}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
     @test !issub(Tuple{Tuple{Int,Int},Tuple{Int,}}, Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
     @test NTuple{0} === Tuple{}
@@ -137,6 +186,61 @@ function test_diagonal()
     @test  issub(Tuple{Tuple{Int, Int}, Int},
                  Tuple{S, T} where {T, S<:Tuple{T, T}})
 
+    # A union compared with a variable stands in the outer body itself, so the
+    # occurrences of `A` in it do count there, also when types are compared for equality.
+    let L = Tuple{A,Union{Int,A}} where A, R = Tuple{Union{Int,A},A} where A
+        @test !((1.0, "a") isa L)
+        @test (1.0, "a") isa Tuple{Any,Any}
+        for T in (L, R)
+            @test issub_strict(T, Tuple{Any,Any})
+            @test !issub(Vector{T}, Vector{Tuple{A,A}} where A)
+            @test !issub(Vector{T}, Vector{Tuple{A,B}} where {A,B})
+            @test !issub(Ref{T}, Ref{Tuple{A,A}} where A)
+            @test !issub(Vector{T}, Vector{Tuple{A,Any}} where A)
+        end
+        # two occurrences beside the union are enough
+        @test !issub(Vector{Tuple{A,A,Union{Int,A}} where A}, Vector{Tuple{A,A,A}} where A)
+        # `A` also occurs in invariant position, so it isn't diagonal, and this is `Tuple{Any,Any}`
+        let T = Tuple{A,Union{Vector{A},A}} where A
+            @test (1.0, "a") isa T
+            @test isequal_type(T, Tuple{Any,Any})
+            @test issub(Vector{T}, Vector{Tuple{A,A}} where A)
+        end
+        # here `B` may be concrete, as `A` takes the other element, whichever stands first in the union
+        for (A, B) in ((TypeVar(:A), TypeVar(:B)), (TypeVar(:A, Real), TypeVar(:B, Real))),
+            U in (Union{A,B}, Union{B,A}, Union{Float64,B,A}), T in (Tuple{U,B}, Tuple{B,U})
+            @test isequal_type(UnionAll(A, UnionAll(B, T)), Tuple{A.ub,B.ub})
+            @test issub(Type{UnionAll(A, UnionAll(B, T))}, UnionAll(A, UnionAll(B, Type{T})))
+            @test issub(Type{UnionAll(A, UnionAll(B, T))}, Type{Tuple{A,A}} where A)
+        end
+        let T = Tuple{Union{A,B},Union{A,B}} where {A,B}
+            @test isequal_type(T, Tuple{Any,Any})
+            @test issub(Type{T}, Type{Tuple{Union{A,B},Union{A,B}}} where {A,B})
+        end
+        # a union of two concrete types can be split up, and then `A` takes one of them
+        for (S, U) in ((Int, Union{Int,Nothing}), (Float64, Union{Int,Float64}))
+            A = TypeVar(:A, U)
+            for (V, W, R) in ((Tuple{Union{S,A},Union{S,A}}, Tuple{U,U}, Type{Tuple{B,B}} where B),
+                              (Tuple{Vararg{Union{S,A}}}, Tuple{Vararg{U}}, Type{Tuple{Vararg{B}}} where B))
+                @test isequal_type(UnionAll(A, V), W)
+                @test issub(Type{UnionAll(A, V)}, UnionAll(A, Type{V}))
+                @test issub(Type{UnionAll(A, V)}, R)
+            end
+        end
+        # a tail counts twice, also if both times are compared with the same union
+        let T = Tuple{Vararg{Union{Int,A}}} where A
+            @test !(("a", 1.0) isa T)
+            @test !issub(Ref{T}, Ref{Tuple{Vararg{A}}} where A)
+            @test !issub(Type{T}, Type{Tuple{Vararg{A}}} where A)
+        end
+        # but not if `A` can't take all of it
+        let T = Tuple{Union{B,A},B} where {A<:Integer,B<:Real}
+            @test (1, 2.0) isa T
+            @test !((2.0, 1) isa T)
+            @test !issub(Type{T}, Type{Tuple{Union{B,A},B}} where {A<:Integer,B<:Real})
+        end
+    end
+
     # don't consider a diagonal variable concrete if it already has an abstract lower bound
     @test isequal_type(Tuple{Vararg{A}} where A>:Integer,
                        Tuple{Vararg{A}} where A>:Integer)
@@ -149,6 +253,34 @@ function test_diagonal()
     @test !issub(Tuple{T, T, Ref{T}} where T>:Int, Tuple{S, S, Ref{Q} where Q} where S)
     @test !issub(Tuple{T, T, Ref{T}} where T>:Integer, Tuple{S, S, Ref{Q} where Q} where S)
     @test !issub(Tuple{T, T, Ref{T}} where T>:Any, Tuple{S, S, Ref{Q} where Q} where S)
+
+    # the same if the scope of the variable on the left ends first
+    @test !issub(Tuple{Tuple{T, T, Ref{T}} where T}, Tuple{Tuple{S, S, Ref}} where S)
+    @test  issub(Tuple{Tuple{T, T, Ref{T}} where T<:Int}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{T, T, Ref{T}} where T>:Int}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{T, T} where T>:Integer}, Tuple{Tuple{S, S}} where S)
+    @test !issub(Tuple{Tuple{T, Ref{T}} where T>:Integer, Integer}, Tuple{Tuple{S, Ref}, S} where S)
+    @test !issub(Tuple{Tuple{Ref{T}, Vararg{T}} where T}, Tuple{Tuple{Ref, Vararg{S}}} where S)
+    @test  issub(Tuple{Tuple{T, T, T} where T}, Tuple{Tuple{S, S, S}} where S)
+    @test  issub(Tuple{Tuple{T, Ref{T}} where T}, Tuple{Tuple{S, Ref}} where S)
+    # `V` is `Vector{T}` or `Union{}`, but `Tuple{T}` can be abstract
+    @test  issub(Tuple{Tuple{V, V, Ref{V}} where {T, V<:Vector{T}}}, Tuple{Tuple{S, S, Ref}} where S)
+    @test !issub(Tuple{Tuple{V, V, Ref{V}} where {T, V<:Tuple{T}}}, Tuple{Tuple{S, S, Ref}} where S)
+    # `S` is above the second `T` only for the first member of the union, which doesn't match
+    @test  issub(Tuple{Tuple{T, T} where T<:Real, Tuple{Tuple{T, Ref{T}} where T>:Real, String}},
+                 Tuple{Tuple{S, S}, Q} where {S, Q<:Union{Tuple{Tuple{S, Any}, Int}, Tuple{Any, V} where V>:String}})
+
+    # `T` isn't diagonal in `X` and `Y`: (1, 1, 2.0) isa X
+    let X = Tuple{S, S, T} where {T, S<:T}, Y = Tuple{T, S, S} where {T, S<:T}
+        @test  issub(Tuple{Int, Int, Float64}, X)
+        @test !issub(X, Tuple{R, R, R} where R)
+        @test !issub(Tuple{X}, Tuple{Tuple{R, R, R}} where R)
+        @test !issub(Tuple{Y}, Tuple{Tuple{R, R, R}} where R)
+        @test !issub(Tuple{X, Int}, Tuple{Tuple{Vararg{R}}, Int} where R)
+        @test !issub(Tuple{Tuple{X}}, Tuple{Tuple{Tuple{R, R, R}}} where R)
+        @test  issub(Tuple{X}, Tuple{Tuple{R, R, Q}} where {R, Q})
+        @test  issub(Tuple{X{Int}}, Tuple{Tuple{R, R, R}} where R)
+    end
 
     @test  issub(Tuple{T, T} where Int<:T<:Int, Tuple{T, T} where Int<:T<:Int)
     @test  issub(Tuple{T, T} where T>:Int, Tuple{T, T} where T>:Int)
@@ -198,6 +330,17 @@ function test_diagonal()
     # non-types
     @test issub_strict(Tuple{3,3}, NTuple)
     @test !issub(Tuple{3,4}, NTuple)
+end
+
+struct ChainedFieldType
+    x::(Tuple{S, S, T} where {T, S<:T})
+end
+same_types(::NTuple{N, R}) where {N, R} = true
+same_types(::Tuple) = false
+call_same_types(b) = same_types(b.x)
+@testset "method for a field whose type has a non-diagonal variable" begin
+    @test call_same_types(ChainedFieldType((1, 1, 2)))
+    @test !call_same_types(ChainedFieldType((1, 1, 2.0)))
 end
 
 # level 3: UnionAll
@@ -630,6 +773,19 @@ function test_old()
         @test !(Core.TypeEq <: Type{Type{T}})
         @test Type{Type{T}} <: Core.TypeEq
     end
+    # `Type{A} == Type{B}` compares `A` with `B` like any other invariant parameter
+    for F in (T -> Type{T}, T -> Type{Vector{T}}, T -> Type{Type{T}}, T -> Vector{T}, T -> Type{Union{Int,T}})
+        T, S, U = TypeVar(:T), TypeVar(:S), TypeVar(:U, Int, Any)
+        for G in (T -> Type{T}, T -> Ref{T}, T -> Vector{T})
+            one = UnionAll(T, G(F(T)))
+            two = UnionAll(T, UnionAll(S, G(F(Union{T,S}))))
+            @test one <: two
+            @test two <: one
+            @test UnionAll(U, G(F(U))) <: UnionAll(T, G(F(Union{Int,T})))
+        end
+    end
+    @test !((Type{Type{T}} where T) <: (Type{Type{Union{Int,T}}} where T))
+    @test !((Type{Type{T}} where T) <: (Type{Type{Vector{T}}} where T))
     # a `Type{X}` never lies in a single kind, even when instantiated: its
     # members include `UnionAll` spellings such as `Ref{S} where Int<:S<:Int`
     @test !((Type{Ref{T}} where T<:Real) <: DataType)
@@ -1086,13 +1242,11 @@ function test_intersection()
     # issue #21118
     A = Tuple{Ref, Vararg{Any}}
     B = Tuple{Vararg{Union{Z,Ref,Nothing}}} where Z<:Union{Ref,Nothing}
-    @test B <: _type_intersect(A, B)
-    # TODO: this would be a better version of that test:
-    #let T = _type_intersect(A, B)
-    #    @test T <: A
-    #    @test T <: B
-    #    @test Tuple{Ref, Vararg{Union{Ref,Nothing}}} <: T
-    #end
+    let T = _type_intersect(A, B)
+        @test T <: A
+        @test T <: B
+        @test Tuple{Ref, Vararg{Union{Ref,Nothing}}} <: T
+    end
     @testintersect(Tuple{Int,Any,Vararg{A}} where A>:Integer,
                    Tuple{Any,Int,Vararg{A}} where A>:Integer,
                    Tuple{Int,Int,Vararg{A}} where A>:Integer)
@@ -1218,6 +1372,12 @@ test_intersection_properties()
     @test B′ <: A′
     @test !(A′ <: B′)
     @test A′ != B′
+end
+
+@testset "tuple lengths N + 1 and N cannot satisfy a shared Vararg count" begin
+    unequal = Tuple{Tuple{Int,Vararg{Int,N}}, Tuple{Vararg{Int,N}}} where N
+    equal = Tuple{NTuple{N,Int}, NTuple{N,Int}} where N
+    @test !(unequal <: equal)
 end
 
 @testset "diagonal counting through active bound frames" begin
@@ -1379,6 +1539,132 @@ ftwoparams(::TwoParams{<:Real,<:Real}) = 3
 
 # tolerate non-types in Tuples
 @test typeintersect(Tuple{0}, Tuple{T} where T) === Tuple{0}
+
+@testset "unions on the left of a union of tuples" begin
+    A, B, C = Int8, Int16, Int32
+    AB, BC, AC, U = Union{A,B}, Union{B,C}, Union{A,C}, Union{A,B,C}
+    # a member of the right can accept a union without a choice between its members, and
+    # another one not, but a choice has to belong to the same union for both of them
+    @test !(Tuple{AB,AB} <: Union{Tuple{AB,A},Tuple{B,AB}})
+    @test Tuple{AB,AC} <: Union{Tuple{Integer,C},Tuple{AB,A}}
+    @test !(Tuple{Tuple{AB},Tuple{Union{C,Int64}}} <: Union{Tuple{Tuple{B},Any},Tuple{Any,Tuple{Int64}}})
+    @test !(Tuple{AC,A,AC} <: Union{Tuple{AC,A,C},Tuple{S,S,T} where {S,T}})
+    # a variable that repeats has a single choice, also inside its bound and under another `where`
+    let E = Tuple{T,T} where T<:AC
+        @test Tuple{E,BC} <: Union{Tuple{Tuple{Integer,Integer},C},Tuple{Tuple{C,C},B},Tuple{Tuple{A,A},B}}
+    end
+    @test (Tuple{T,T} where T<:Tuple{AC}) <: Union{Tuple{Tuple{C},Any},Tuple{Any,Tuple{A}}}
+    @test (Tuple{T,T,S} where {T<:AB,S<:C}) <: Union{Tuple{A,Any,Any},Tuple{Any,B,Any}}
+    @test (Tuple{T,T,S} where {S<:C,T<:AB}) <: Union{Tuple{A,Any,Any},Tuple{Any,B,Any}}
+    # a diagonal variable with a `Union` bound, in either order of the `where` (crutcher/verne#1146)
+    let Y = Union{Tuple{Int,Int,Ref},Tuple{String,String,Ref}}
+        @test (Tuple{T,T,Ref{S}} where {T<:Union{Int,String},S}) <: Y
+        @test (Tuple{T,T,Ref{S}} where {S,T<:Union{Int,String}}) <: Y
+    end
+    # intersection asks such queries too, about variables of its own
+    let x = Tuple{T,Vector{S},R,Vector{Q},P} where {T,S<:Union{T,Int},R<:Union{S,Int},Q<:Union{R,Int},P<:Union{Q,Int}},
+        y = Tuple{Union{Int,String},Vector{<:Real},Union{Int,String},Vector{<:Real},Union{Int,String}}
+        @test Tuple{Int,Vector{Int},Int,Vector{Int},Int} <: typeintersect(x, y)
+        @test Tuple{Int,Vector{Int},Int,Vector{Int},Int} <: typeintersect(y, x)
+    end
+    # but not if it need not be concrete
+    @test !((Tuple{T,T,Ref{T}} where T<:Tuple{AC}) <: Union{Tuple{Tuple{C},Any,Any},Tuple{Any,Tuple{A},Any}})
+    @test !((Tuple{S,T} where {T<:Tuple{AC},S<:T}) <: Union{Tuple{Tuple{C},Any},Tuple{Any,Tuple{A}}})
+    # it can take one of several equal elements to miss each member of the right
+    @test !(Tuple{U,U,U} <: Union{Tuple{AB,AB,AB},Tuple{BC,BC,BC},Tuple{AC,AC,AC}})
+    @test !(Tuple{Vararg{U}} <: Union{Tuple{Vararg{AB}},Tuple{Vararg{BC}},Tuple{Vararg{AC}}})
+    @test !(Tuple{Vararg{U}} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test !(Tuple{Vararg{Integer}} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test !(Tuple{U,U,U} <: (Tuple{Vararg{Union{S,T}}} where {S,T}))
+    @test !(Tuple{U,U,U} <: (Tuple{Union{S,T},Union{S,T},Union{S,T}} where {S<:U,T<:U}))
+    @test Tuple{U,U} <: (Tuple{Union{S,T},Union{S,T}} where {S<:U,T<:U})
+    @test !(Tuple{Integer,Integer,Integer} <: (Tuple{Union{S,T},Union{S,T},Union{S,T}} where {S,T}))
+    # each variable with a lower bound can take one element of another type
+    let y = Tuple{Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}, z = Tuple{Union{S,T},Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}
+        @test Tuple{C,C} <: y
+        @test !(Tuple{C,C,C} <: y)
+        @test !(Tuple{Vararg{C}} <: y)
+        @test Tuple{Vararg{A}} <: y
+        @test Tuple{Vararg{Union{A,B}}} <: y
+        @test Tuple{C,C} <: z
+        # ... which doesn't matter for a variable outside of a type parameter
+        @test (Ref{Ref{Tuple{Union{Real,S},Vararg{Union{C,Tuple{Vararg{S}}}}}}} where S>:B) <:
+            Ref{Ref{Tuple{Union{Real,S},Vararg{Union{Tuple{Vararg{S}},T}}}}} where {S>:B,T<:C}
+        @test !(Tuple{C,C,C} <: z)
+        @test z <: Tuple{Union{Nothing,S,T},Vararg{Union{S,T}}} where {A<:S<:U,B<:T<:U}
+    end
+    # An unbounded run needs one reusable arm, even with many lower bounds.
+    let y = Tuple{Vararg{Union{S1,S2,S3,S4,S5,S6,S7,S8}}} where {
+            S1>:Int8, S2>:Int16, S3>:Int32, S4>:Int64,
+            S5>:UInt8, S6>:UInt16, S7>:UInt32, S8>:UInt64}
+        @test Tuple{Vararg{Float64}} <: Union{y,Tuple{Vararg{AbstractFloat}}}
+        @test Tuple{Vararg{UInt64}} <: y
+        @test NTuple{8,Float64} <: y
+    end
+    # with k variables it can take 2^k different elements, any fewer of which fit
+    let P = Any[Pair{Ref{a},Ref{b}} for a in (A,B) for b in (A,B)]
+        y = Tuple{Vararg{Union{Pair{Ref{S},R} where R, Pair{R,Ref{T}} where R}}} where {S,T}
+        @test !(Tuple{Vararg{Union{P...}}} <: y)
+        @test all(i -> Tuple{Vararg{Union{P[1:4 .!= i]...}}} <: y, 1:4)
+    end
+    # a member can be a tuple of unions, or have its own variable
+    let y = Tuple{Vararg{Union{S,T}}} where {S,T}
+        for E in (Tuple{AB}, Tuple{R,R} where R<:AB)
+            @test Tuple{Vararg{E}} <: y
+            @test Tuple{E,Vararg{E}} <: y
+        end
+        @test !(Tuple{Vararg{Tuple{U}}} <: y)
+        @test !(Tuple{Vararg{Tuple{R,R} where R<:U}} <: y)
+    end
+    # a variable that only some of these tuples use is not known, though the hardest one uses it
+    for (X, Y) in ((A, B), (B, A))
+        E = intersection_env(Tuple{Vararg{AB}}, Tuple{Vararg{Union{X,T}}} where T)[2]
+        @test E[1] isa Core.SimpleVector && E[1][2] === false
+    end
+    # nor is one that all of them use, except `Tuple{}`
+    let E = intersection_env(Tuple{Vararg{Union{Ref{A},Val{A}}}}, Tuple{Vararg{Union{Ref{T},Val{T}}}} where T)[2]
+        @test E[1] isa Core.SimpleVector && E[1][2] === false
+    end
+    # equal elements before a `Vararg` need no choice of their own, but others do
+    @test Tuple{U,U,Vararg{AB}} <: Union{Tuple{Vararg{AB}},Tuple{C,Vararg},Tuple{Any,C,Vararg}}
+    @test Tuple{U,U,U} <: Union{Tuple{Vararg{Union{S,T}}} where {S,T},Tuple{C,U,U},Tuple{U,C,U},Tuple{U,U,C}}
+    @test (Tuple{T,Vararg{T}} where T<:AB) <: Union{Tuple{A,Vararg{A}},Tuple{B,Vararg{B}}}
+    @test Tuple{U,U} <: Union{Tuple{AB,AB},Tuple{BC,BC},Tuple{AC,AC}}
+    # a concrete member is not enough for a variable that also has a lower bound
+    let U = Union{Int,Float64}, Y = Tuple{Vararg{Union{Int,T}}} where {Int<:T<:U}
+        @test !((1.0, 2.0) isa Y)
+        @test !(Tuple{Vararg{U}} <: Y)
+        @test !(Tuple{Vararg{Union{Float64,String}}} <: (Tuple{Vararg{Union{String,T}}} where T>:String))
+        @test Tuple{Vararg{U}} <: (Tuple{Vararg{Union{Int,T}}} where T<:U)
+    end
+    # the order of the members doesn't matter
+    let x = Tuple{U,U,Vararg{U}}, W = Tuple{U,U,Vararg{BC}}
+        a, b, c = (Tuple{T,U,Vararg{U}} for T in (A,B,C))
+        @test x <: Union{a,b,c,W}
+        @test x <: Union{W,a,b,c}
+    end
+    # neither many choices nor deep nesting take long
+    let Ts = Any[Val{i} for i in 1:40]
+        y = Union{(NTuple{4,Union{Ts[1:end .!= i]...}} for i in 1:40)...}
+        @test NTuple{4,Union{Ts...}} <: y
+    end
+    @test NTuple{8,AB} <: Union{(Tuple{t...} for t in Iterators.product(ntuple(_ -> (A, B), 8)...))...}
+    @test NTuple{40000,AB} <: Union{Tuple{Vararg{AbstractString}},Tuple{Vararg{Signed}}}
+    # no single `I` covers a long tuple of pairs (crutcher/verne#1149)
+    let X = Tuple{(Union{Pair{2i-1,Int},Pair{2i,Int}} for i in 1:32_768)..., Pair{0,String}}
+        @test !(X <: (Tuple{Vararg{Pair{I,T} where I}} where T))
+    end
+    let Ts = Any[Val{i} for i in 1:40]
+        @test !(Tuple{Vararg{Union{Ts...}}} <: (Tuple{Vararg{Union{P,Q,R,S}}} where {P,Q,R,S}))
+        @test !(Tuple{Vararg{Union{Ts...}}} <: Union{(Tuple{Vararg{Union{Ts[1:end .!= i]...}}} for i in 1:40)...})
+    end
+    let X = Tuple{AB}, Y = Tuple{A}
+        for _ in 1:8
+            X, Y = Tuple{X,Int}, Union{Tuple{Y,Int},Tuple{Y,Char}}
+        end
+        @test !(X <: Y)
+    end
+end
 
 # TypeVars deduced as non-type constants (#20869)
 @testintersect(Tuple{Val{0}, Val{Val{N}}} where N, Tuple{Val{N}, Val{Val{N}}} where N, Tuple{Val{0},Val{Val{0}}})
@@ -1703,6 +1989,54 @@ f26405(::Type{T}) where {T<:Union{Integer, Missing}} = T
 # issue #24748
 abstract type Foo24748{T1,T2,T3} end
 @test !(Foo24748{Int,Float64,Ref{Integer}} <: Foo24748{<:T,<:T,Ref{T}} where T)
+
+# the declared bounds of a variable constrain the outer variables in them
+let F = Float64
+    @test !(Tuple{String,Ref{F}} <: Tuple{S,Ref{T}} where {S,S<:T<:F})
+    @test !(Tuple{String,F} <: Tuple{S,T} where {S,S<:T<:F})
+    @test Tuple{Int,Ref{Real}} <: Tuple{S,Ref{T}} where {S,S<:T<:Real}
+    @test !(Tuple{Char,Int,Int} <: Tuple{S,T,T} where {T<:Int,F<:S<:Union{Char,T}})
+    @test Tuple{Char,F,F} <: Tuple{S,T,T} where {T<:F,F<:S<:Union{Char,T}}
+    @test !(Tuple{Int,Ref{String}} <: Tuple{T,Ref{S}} where {S,Int<:T<:S})
+    @test !(Tuple{Ref{String},Union{Char,F}} <: Tuple{Ref{S},Union{Char,R}} where {T<:F,R<:T,String<:S<:T})
+    # ... also through another variable
+    @test !(Tuple{String,Int,Ref{Int}} <: Tuple{S,T,Ref{R}} where {S,R,S<:T<:R})
+    # ... without making a diagonal variable abstract
+    @test Tuple{Int,Int,Int} <: Tuple{R,R,T} where {S,R,S<:T<:R}
+    # ... or following bounds in a circle
+    @test !(Tuple{F,Ref{Union{F,Int}}} <: Tuple{S,Ref{T}} where {T<:Int,T<:R<:T,T<:S<:Union{Char,R}})
+    # ... or if they are closed, and nothing is between them
+    @test !(Tuple{Int} <: Tuple{T} where F<:T<:Union{Char,Int})
+    @test !(Tuple{Ref{W} where W>:Real,Int} <: Tuple{Ref{W} where W>:S,S} where F<:S<:Union{Char,Int})
+    # ... but a type without instances is still a subtype of the same type
+    @test (Ref{T} where Int<:T<:String) <: Union{Int,Ref{T} where Int<:T<:String}
+    @test (Tuple{T,Int} where Int<:T<:String) <: (Tuple{T,Any} where Int<:T<:String)
+    @test (Tuple{S,T} where {S<:Int,String<:T<:S}) <: Union{Int,Tuple{S,T} where {S<:Int,String<:T<:S}}
+    # a variable on the left can be more restricted than its own bounds say
+    @test (Tuple{S,Ref{T}} where {S,S<:T<:F}) <: (Tuple{S,Ref{T}} where {S,S<:T<:Real})
+    @test (Tuple{S,T} where {S,S<:T<:F}) <: (Tuple{S,T} where {S,S<:T<:Real})
+    @test (Pair{S,T} where {S,Int<:T<:S}) <: (Pair{S,T} where {S,Int<:T<:Union{S,String}})
+    @test (Tuple{S,T,T,Ref{S}} where {T<:Real,Int<:S<:T}) <: (Tuple{S,T,T,Ref{S}} where {T,Int<:S<:T})
+    @test (Tuple{Pair{T,R} where S<:R<:T,Ref{<:S}} where {S<:Int,T}) <: (Tuple{Pair{T,R} where S<:R<:T,Ref{<:S}} where {S,T})
+end
+let f(x::S, y::Ref{T}) where {S,S<:T<:Real} = (S, T),
+    g(x::S, y::Ref{T}) where {S,S<:T<:Type} = (S, T),
+    h(x::T...) where {S,Int<:T<:S} = @isdefined(S)
+    @test f(1, Ref{Real}(1)) == (Int, Real)
+    @test_throws MethodError f("a", Ref{Real}(1))
+    @test g(Int, Ref{Type}(Int)) == (DataType, Type)
+    @test !h()
+end
+# a method whose bounds nothing satisfies doesn't match (crutcher/verne#1150)
+let f(::Union{Type{T},T}...) where {Type{Int}<:T<:Int} = 1
+    @test_throws MethodError f(Int, Int, 1)
+end
+# a static parameter that a call doesn't determine gets no value from an earlier call (crutcher/verne#1151)
+let g(::Tuple{Vararg{T}}...) where {T<:Real} = T
+    @test_throws UndefVarError g((), (), ())
+    g((), (1,), ())
+    @test_throws UndefVarError g((), (), ())
+end
 
 # issue #26129
 @test !(Tuple{Type{Union{Missing, Float64}}, Type{Vector{Missing}}} <: Tuple{Type{T}, Type{Vector{T}}} where T)
@@ -2683,7 +3017,7 @@ abstract type P47654{A} end
     #issue 39099
     A = Tuple{Tuple{Int, Int, Vararg{Int, N}}, Tuple{Int, Vararg{Int, N}}, Tuple{Vararg{Int, N}}} where N
     B = Tuple{NTuple{N, Int}, NTuple{N, Int}, NTuple{N, Int}} where N
-    @test_broken !(A <: B)
+    @test !(A <: B)
 
     #issue 35698
     @test typeintersect(Type{Tuple{Vector{T} where T}}, UnionAll) != Union{}
@@ -2897,6 +3231,29 @@ let S = Type{T53371{A, B, C, D, E}} where {A, B<:R53371{A}, C<:R53371{A}, D<:R53
     @test !(S <: T)
 end
 
+module RecursiveSupertype
+using Test
+
+abstract type Root end
+abstract type A{T} <: Root end
+struct F <: A{Union{A{F}, Int}} end
+@test !(F <: A{F})
+@test F <: A{Union{A{F}, Int}}
+@test typeintersect(F, A{F}) === Union{}
+f(::Union{F,A{F}}) = 1
+@test f(F()) == 1
+
+# The forward comparison succeeds via Root. The reverse asks about G again
+# before reaching the second tuple element.
+struct G{T} <: A{Tuple{A{Union{Tuple{G{T},T},Tuple{Root,String}}},String}} end
+B{T} = Union{Tuple{G{T},T},Tuple{Root,String}}
+@test !(G{Int} <: A{B{Int}})
+@test !(G{Int} <: (A{B{T}} where T))
+@test !(G <: (A{B{T}} where T))
+@test G{Int} <: A{Tuple{A{B{Int}},String}}
+@test G{Int} <: Union{A{B{Int}},G{Int}}
+end
+
 #issue 54356
 let S = Tuple{Val{Val{Union{Val{A2}, A2}}}, Val{Val{Union{Val{A2}, Val{A4}, A4}}}} where {A2, A4<:Union{Val{A2}, A2}},
     T = Tuple{Vararg{Val{V}}} where {V}
@@ -3090,6 +3447,11 @@ let f(x::T, y::T) where {T<:Type{<:Real}} = T === DataType,
     @test Base.infer_return_type(r -> h(r[]), (Base.RefValue{Any},)) <: Type{<:Type{<:Real}}
     @test Base.infer_return_type(r -> k(r[]), (Base.RefValue{Any},)) <: Type{<:Type}
 end
+# nor if there is only one argument (crutcher/verne#979)
+let h(x::S) where {S<:Type{<:Integer}} = S === DataType,
+    k(r) = h(r[])
+    @test h(Int) === k(Ref{Any}(Int))
+end
 
 let
     A = Tuple{Union{Type{Vector}, Type{Int64}}, Union{Type{Matrix}, Type{Float64}}}
@@ -3131,6 +3493,71 @@ end
     Tuple{Tuple{Integer},Any},
     Tuple{Tuple{Integer},Tuple{T3,T3}} where {T3<:Tuple{Any}}
 )
+# A failed diagonal match must leave the next union arm unconstrained.
+let A = Ref{Tuple{Tuple{T,T},Ref{T},Integer}} where T,
+    B = Ref{Union{Tuple{Tuple{S,S} where S<:R,Ref{R},Int},Tuple{Tuple{R,R},Ref{R},Integer}}} where R
+    @test A <: B
+    @test applicable((::Ref{<:B}) -> nothing, Base.RefValue{A}())
+    @test !(A{Int} <: B{Int8})
+end
+
+# An intersection also has to see that a tuple of any length lies in a union as a whole
+f_split_isect(::Any) = "other"
+f_split_isect(::Ref{Ref{Tuple{Vararg{S}}}}) where S = 1
+let V = Base.RefValue{Ref{Tuple}}
+    for Y in (Ref{Ref{Union{Tuple{Vararg{B}} where B,Tuple{A,Vararg{A}}}}} where A,
+              Ref{Ref{Union{Tuple{Vararg{B}} where B<:A,Tuple{A,Any,Vararg{A}}}}} where A,
+              Ref{Ref{Union{Tuple{Vararg{B}} where B<:A,Tuple{Any,Vararg{A}},Tuple{}}}} where A)
+        X = Ref{Ref{Tuple{Vararg{S}}}} where S
+        @test V <: X
+        @test V <: Y
+        @test V <: typeintersect(X, Y)
+        @test V <: typeintersect(Y, X)
+        g = @eval r -> f_split_isect(r[]::$Y)
+        @test Base.invokelatest(g, Ref{Any}(V(Ref{Tuple}(())))) === 1
+    end
+end
+
+# An arm of an intersection keeps what another one has found out about a variable
+let V = Pair{Tuple{Vararg{Int}},Int},
+    X = Pair{Tuple{Vararg{S}},S} where S,
+    Y = Pair{Union{(Tuple{A,Vararg{B}} where Int<:B<:Union{Int,A}),(Tuple{Vararg{B}} where B<:A)},A} where Int<:A<:Union{Int,Float64}
+    @test V <: X
+    @test V <: Y
+    @test V <: typeintersect(X, Y)
+    @test_broken V <: typeintersect(Y, X)
+end
+
+# An outer variable whose lower bound is abstract can't become concrete. Without that rule this
+# tried every combination of the choices.
+let I = Tuple{Vararg{Union{Integer,A}}} where A,
+    X = Ref{Tuple{Float64,Vararg{I}}},
+    Y = Ref{Tuple{Float64,Vararg{Tuple{Vararg{Union{Integer,A}}}}}} where A
+    @test !(X <: Y)
+    @test !(Y <: X)
+    @test typeintersect(X, Y) !== Union{}
+end
+
+# A successful diagonal match can still fail when the outer variable is checked.
+let X = Tuple{Ref{T},Ref{Tuple{T,T}}} where T,
+    Y = Tuple{Ref{R},Ref{Union{Tuple{S,S} where S<:R,Tuple{S,P} where {S<:R,P<:R}}}} where R,
+    Z = Tuple{Ref{R},Ref{Union{Tuple{S,P} where {S<:R,P<:R},Tuple{S,S} where S<:R}}} where R
+    @test X <: Y
+    @test X <: Z
+    @test Y == Z
+    @test applicable((::Ref{<:Y}) -> nothing, Base.RefValue{X}())
+end
+
+# Nor must one member of a union decide that a variable of the left side is concrete, if another
+# member fits without that. The two spellings are equal, and a type of one with the same name
+# would be cached for the other, so each gets a constructor of its own.
+let Long = Tuple{Union{Tuple{A,Union{Real,A}},A}} where A, Short = Tuple{Union{Tuple{A,A},A}} where A
+    @test Long == Short == Tuple{Any}
+    @test Ref{Long} <: Ref{Tuple{Union{Tuple{A,A},A}}} where A
+    @test Vector{Short} <: Vector{Tuple{Union{Tuple{A,A},A}}} where A
+    @test !(Set{Long} <: Set{Tuple{Union{Tuple{A,A},A}}} where A<:Real)
+end
+
 # JETLS#509 — inference hang with Union-bounded parametric types
 # subtype_ccheck leaked right-side Union choices into the shared
 # Runions statestack, causing exponential state iteration when
@@ -3159,6 +3586,31 @@ end
 # branch — body_occurs_inv(T) is structurally 1 even though dynamic occurs_inv
 # stays 0, exercising the static-`body_occurs_inv` check in env_unchanged.
 @test Tuple{NTuple{2,Int}, Int8} <: Tuple{<:Union{NTuple{2,T},Tuple{S,T},Ref{T}}, <:T} where {S,T>:Int}
+
+# The last member can force a different match for the first.
+let
+    f(::Ref{R}) where {T,S,R<:Union{Pair{T,Int},Pair{Int,S},Int8,UInt8,Ref{T}}} = (T,S)
+    @test f(Base.RefValue{Union{Pair{Int,Int},Int8,Ref{String}}}()) == (String,Int)
+    @test f(Base.RefValue{Union{Pair{Int,Int},Int8,UInt8,Ref{String}}}()) == (String,Int)
+    @test !applicable(f, Base.RefValue{Union{Pair{Int,String},Int8,UInt8,Ref{String},Ref{Int}}}())
+end
+
+# The second field fixes B, so a successful match of C may need to be revisited.
+let R = Pair{C,B} where {A,B,C<:Union{B,A}}
+    @test (Pair{Union{Int,X},X} where X) <: R
+    @test (Pair{Union{Tuple{},Float64,Int,X},X} where X) <: R
+    @test Pair{Union{Tuple{},Float64,Int,String},String} <: R
+    for n in (6, 12, 24)
+        W = Union{(Val{i} for i in 1:n)...}
+        @test (Pair{Union{W,X},X} where X) <: R
+    end
+    @test !(Pair{Union{Tuple{},Float64,Int,String},String} <: (Pair{C,B} where {A<:Real,B,C<:Union{B,A}}))
+end
+# The two constraints need opposite choices.
+let L = Tuple{Pair{Union{Tuple{},Float64,Int,X},X},Pair{Union{Tuple{},Float64,Int,Y},Y}} where {X,Y},
+    R = Tuple{Pair{C,B},Pair{F,D}} where {A,B,C<:Union{B,A},D,E,F<:Union{E,D}}
+    @test L <: R
+end
 
 # An unused typevar in a method signature's `where` clause must be
 # reported in env at its declared index, not dropped or shifted.
@@ -3395,14 +3847,16 @@ let bound_by(e, T) = e isa Core.SimpleVector && e[1] isa TypeVar && e[2]::Bool &
     end
     # Where the keys are not widened (two occurrences, which the invariant one in
     # the signature keeps from being diagonal), a kind stands for the keys of all
-    # types of that kind: `(Int, Float64)` binds `S` to the union of two keys
+    # types of that kind: `(Int, Float64)` binds `S` to `DataType`
+    # (the union of the two keys was allowed too, but this is what 1.10 to 1.13 give)
     let rhs = Tuple{S,Union{Set{S},S}} where S
         @test intersection_env(Tuple{Core.TypeEgal{Int},Core.TypeEgal{Float64}}, rhs)[2] ===
-            Core.svec(Union{Core.TypeEgal{Int},Core.TypeEgal{Float64}})
+            Core.svec(DataType)
         @test bound_by(only(intersection_env(Tuple{DataType,Core.TypeEgal{Float64}}, rhs)[2]), DataType)
     end
     # ... and so does `Type{X}` for a var that it reaches through a declared bound
-    @test bound_by(intersection_env(Tuple{Type{Int}}, Tuple{Union{Vector{S2},S2,S1}} where {S1,S2<:Union{Nothing,S1}})[2][1], Type{Int})
+    # (`S2` is the tag of `Int`, so its bound `Union{Nothing,S1}` needs that tag in `S1`)
+    @test bound_by(intersection_env(Tuple{Type{Int}}, Tuple{Union{Vector{S2},S2,S1}} where {S1,S2<:Union{Nothing,S1}})[2][1], Union{Type{Int},DataType,UnionAll})
     # An instance that lacks one of the occurrences found for the left side widens
     # its key after all: `(1.0, Float64)` binds `S` to `DataType`
     @test bound_by(only(intersection_env(Tuple{Number,Core.TypeEgal{Float64}}, Tuple{Union{Float64,S},Union{AbstractVector{S},S}} where S)[2]),
@@ -3451,11 +3905,12 @@ let optional(e, T) = e isa Core.SimpleVector && e[1] isa TypeVar && !e[2]::Bool 
         @test optional(e[1], Int) && e[2] === Vararg
     end
     # tail elements make the var diagonal, which widens the keys of type arguments
-    # to their tag; the instance without tail elements keeps its key
+    # to their tag; so does the instance without tail elements, as `S1` has to
+    # admit `S2`, which is that tag
     let rhs = Tuple{S2,Vararg{S1}} where {S1,S2<:S1}
         e = intersection_env(Tuple{Core.TypeEgal{Float64},Vararg{Core.TypeEgal{Float64}}}, rhs)[2][1]
         @test e isa Core.SimpleVector && e[2] && e[1].lb === Union{} && e[1].ub === DataType
-        @test intersection_env(Tuple{Core.TypeEgal{Float64}}, rhs)[2][1] === Core.TypeEgal{Float64}
+        @test intersection_env(Tuple{Core.TypeEgal{Float64}}, rhs)[2][1] === DataType
     end
     # `(1,)` binds `S` to `Int`, so the value that a tail element pins `S` to does
     # not hold for every instance
@@ -3627,6 +4082,16 @@ let
     @test C <: B
     @test X <: Y
 end
+# The meet node must be substituted into when a variable in it leaves scope: here `S` is
+# bounded by both the union and `W`, which is renamed once `Ref{W}` has been compared.
+let A = Tuple{Ref{W} where W>:Real, Int}
+    @test A <: Tuple{Ref{W} where W>:Int, Int}
+    @test A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,String}
+    @test A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,Float64}
+    @test !(A <: Tuple{Ref{W} where W>:S, S} where S<:Union{Float64,String})
+    # `String` is in the union, but not in every `W`
+    @test !(Tuple{Ref{W} where W>:Real, String} <: Tuple{Ref{W} where W>:S, S} where S<:Union{Int,String})
+end
 
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in
@@ -3723,6 +4188,8 @@ end
 @noinline dependent_sparams_open(::Type{T}, ::Type{S}) where {T,S>:T} = (T, S)
 @inline dependent_sparams_unpinned(::T, ::Ref{U}) where {T,S>:T,U>:Vector{S}} = S
 dependent_sparams_unpinned_caller(r) = dependent_sparams_unpinned(1, r)
+# the same signature, with the bound of `S` written from the side of `T`
+@inline dependent_sparams_unpinned_upper(::T, ::Ref{U}) where {S,T<:S,U>:Vector{S}} = S
 @generated dependent_sparams_gen(::Vector{S}, ::T) where {T,S>:Vector{T}} = Base.has_free_typevars(T)
 Base.@nospecializeinfer dependent_sparams_gen_caller(@nospecialize(x::Type)) = dependent_sparams_gen(Vector{Vector}(), x)
 @testset "dependent static parameters" begin
@@ -3732,7 +4199,7 @@ Base.@nospecializeinfer dependent_sparams_gen_caller(@nospecialize(x::Type)) = d
     let open = Union{Int, TypeVar(:X)}
         @test dependent_sparams_open(Int, open) === (Int, open)
     end
-    @test_throws UndefVarError dependent_sparams_unpinned_caller(Ref{Vector}())
+    @test dependent_sparams_unpinned_caller(Ref{Vector}()) === dependent_sparams_unpinned_upper(1, Ref{Vector}()) === Int
     _, env = intersection_env(Tuple{Vector{Vector}, Number}, Tuple{Vector{S}, T} where {T, S>:Vector{T}})
     @test env[1] !== Number
     Base.code_typed_by_type(Tuple{typeof(dependent_sparams_gen), Vector{Vector}, Type{P}} where P)
@@ -3900,6 +4367,13 @@ end
     @test !(Type{Int} <: UnionAll)
     @test Type{Int} <: Union{DataType,UnionAll}
     @test !(Type{Int} <: Union{DataType,Union})
+    # Closed arms beyond the first 32 can complete a kind cover.
+    let pad = ntuple(i -> Val{i}, 31)
+        @test Type{Int} <: Union{pad...,DataType,UnionAll}
+        @test !(Type{Int} <: Union{pad...,DataType})
+        @test Tuple{Type{Int},Ref{String}} <: (Tuple{Union{pad...,DataType,UnionAll,T},Ref{T}} where T)
+    end
+
     # a `Type{T'}` union component covers all of `Type{T}` (when `T' == T`) or
     # nothing, and mixes with kind components
     @test Type{Int} <: Union{String,Type{Int}}
@@ -3962,6 +4436,34 @@ end
     @test typeintersect(Type{Union{Int,String}}, Union) == Type{Union{Int,String}}
     @test typeintersect(Type{Union{Int,String}}, DataType) == Union{}
     @test typeintersect(Type{Int}, Core.AnyType) == Type{Int}
+    # the kind cover also applies to the elements of a tuple
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{UnionAll}}
+    @test Tuple{Type{Int},Vector{Int}} <: Union{Tuple{DataType,AbstractVector},Tuple{UnionAll,Vector}}
+    @test Tuple{Type{Int}} <: Union{Tuple{DataType,Vararg{Any}},Tuple{Vararg{UnionAll}}}
+    @test !(Tuple{Type{Int}} <: Union{Tuple{DataType},Tuple{Union}})
+    @test !(Tuple{Type{Int},Int} <: Union{Tuple{DataType,Int},Tuple{UnionAll,String}})
+    @test !(Ref{Type{Int}} <: Union{Ref{DataType},Ref{UnionAll}})
+    # the kind can be in a tuple's `Vararg`, or beside other types
+    @test Tuple{Int,Type{Int}} <: Union{Tuple{Any,Union{Int,DataType}},Tuple{Int,Vararg{UnionAll}}}
+    @test !(Tuple{Type{Int},Int} <: Union{Tuple{Type{Int},DataType},Tuple{Type{String},Int}})
+    let D = DataType, U = UnionAll, B = Core.TypeofBottom, x = Tuple{Type{Int},Type{String}}
+        @test x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D},Tuple{U,U}}
+        @test !(x <: Union{Tuple{D,D},Tuple{D,U},Tuple{U,D}})
+        @test !(x <: Union{Tuple{D,D},Tuple{U,U}})
+        x = Tuple{Type{Int},Vararg{Type{Int}}}
+        @test x <: Union{Tuple{D,Vararg{Type}},Tuple{U,Vararg{Any}}}
+        @test !(x <: Union{Tuple{D,Vararg{B}},Tuple{U,Vararg{B}}})
+        # neither of these may take time exponential in the length
+        x, y = NTuple{30,Type{Int8}}, NTuple{29,Union{D,U}}.parameters
+        @test !(x <: Union{NTuple{30,Union{D,Int}},NTuple{30,Union{U,Int}}})
+        @test x <: Union{Tuple{D,y...},Tuple{U,y...}}
+    end
+    # nor does it matter whether the tuple is inside another one, or what else is in the union
+    let x = Tuple{Int8,Tuple{Type{Int}}}, y = Tuple{Integer,Union{Tuple{DataType},Tuple{UnionAll}}}
+        @test x <: y
+        @test x <: Union{Tuple{Int64,Any},y}
+        @test x <: Union{Tuple{Int64,Any},y,x}
+    end
     # union construction must not absorb `Type{T}` into a kind
     @test Union{Type{Int},DataType} isa Union
     @test (Union{Type{Vector{T}},DataType} where T) isa UnionAll
@@ -4009,6 +4511,22 @@ end
             @test env[1] !== nothing
         end
     end
+end
+
+# A variable under an invariant constructor can escape as its unique bound.
+# Construct the two unions separately and try the fresh bounds first.
+module EqualUnionBounds
+using Test
+struct Tag end
+f(::Ref{Ref{S}}) where S = S
+const V = Union{Tag,String}
+const B = Ref{Ref{W}} where Union{Tag,String}<:W<:Union{Tag,String}
+const A = Ref{Ref{W}} where V<:W<:V
+@test A == B
+@test Tuple{Ref{B}} <: (Tuple{Ref{Ref{S}}} where S)
+@test f(Base.RefValue{B}()) === Ref{V}
+@test Tuple{Ref{A}} <: (Tuple{Ref{Ref{S}}} where S)
+@test !(Tuple{Ref{Ref{Ref{W}} where Tag<:W<:V}} <: (Tuple{Ref{Ref{S}}} where S))
 end
 
 # a variable bound inside an invariant parameter is diagonal in a tuple there
@@ -4186,4 +4704,780 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
             a2, b2, c2, d2, e2, f2, g2, h2, i2, j2, C2 <: Cache65566{Problem65566{a2, b2, c2, d2, e2, f2, g2, h2, i2, j2}, Int}},
     B = Tuple{PT, MT, CT} where {PT, MT, CT <: Cache65566{PT, MT}}
     @test @elapsed(typeintersect(A, B)) < 10
+end
+
+# `S` occurs once, but its bound `T` can't take its place: `T` would then occur twice in
+# covariant position, and be diagonal, which it isn't here
+let P = Tuple{T, S} where {T<:Real, S<:T},
+    Q = Tuple{T, S} where {T<:Real, S<:Union{T,Nothing}},
+    R = Tuple{T, S, U} where {T<:Real, S<:T, U<:S}
+    for (X, x) in ((P, (1, 2.0)), (Q, (1, nothing)), (R, (1, 2.0, 0x3)))
+        @test Vector{X}.parameters[1] == X
+        @test (x isa X) == (x isa Vector{X}.parameters[1])
+        @test (x isa X) == ((x,) isa Tuple{X})
+    end
+    @test (1, 2.0) isa Vector{P}.parameters[1]
+end
+# neither can the bound take the place of `T` in the lower bound of another variable
+let X = Tuple{Ref{S}} where {T<:Real, S>:T}, x = (Ref{Integer}(1),)
+    @test x isa X
+    @test x isa Vector{X}.parameters[1]
+    @test Vector{X}.parameters[1] == X
+end
+# where it is right, the bound is still substituted
+@test (Vector{Tuple{S} where {T<:Real, S<:T}}).parameters[1] === Tuple{Real}
+
+# a count that is one more or one less than a variable is not that variable
+let C = Tuple{Val{N}, Int, Vararg{Int,N}} where N,
+    D = Tuple{Val{N}, Vararg{Int,N}} where N,
+    x = (Val(0), 1)
+    @test x isa C && !(x isa D)
+    @test !(C <: D)
+    @test !(D <: C)
+    @test C <: Tuple{Val, Int, Vararg{Int}}
+    @test D <: D
+end
+@test !((Tuple{Array{Int,N}, Int, Vararg{Int,N}} where N) <: (Tuple{Array{Int,N}, Vararg{Int,N}} where N))
+@test (Tuple{Tuple{Int, Vararg{Int,N}}, Tuple{Int, Vararg{Int,N}}} where N) <: (Tuple{Tuple{Vararg{Int,N}}, Tuple{Vararg{Int,N}}} where N)
+@test !((Tuple{Tuple{Int, Vararg{Int,N}}, Tuple{Int, Int, Vararg{Int,N}}} where N) <: (Tuple{Tuple{Vararg{Int,N}}, Tuple{Vararg{Int,N}}} where N))
+# an intersection may be too wide, but it can't lose a value
+let A = Tuple{Vararg{Tuple{Vararg{Int,N}}}} where N,
+    B = Tuple{Tuple{Int, Vararg{Int,N}}, Vararg{Tuple{Vararg{Int,N}}}} where N
+    @test ((1,),) isa A && ((1,),) isa B
+    @test ((1,),) isa typeintersect(A, B)
+    @test ((1,),) isa typeintersect(B, A)
+end
+
+# A join of distinct variables can still fit below one concrete type.
+let D = Tuple{T,T} where T
+    for C in (Int, String, Vector{Int}, Tuple{Int})
+        A = Tuple{S,T} where {S<:C,T<:C}
+        @test A == Tuple{C,C}
+        @test A <: D
+        @test (Tuple{S,T} where {S<:C,T<:S}) <: D
+    end
+    @test (Tuple{S,T} where {S<:Int,T<:Int}) <: (Tuple{T,T} where T<:Real)
+    @test !((Tuple{S,T} where {S<:Int,T<:Int}) <: (Tuple{T,T} where T<:String))
+    @test !((Tuple{S,T} where {S<:Int,T<:UInt}) <: D)
+    @test !((Tuple{S,T} where {S<:Integer,T<:Integer}) <: D)
+end
+
+# An upper bound on S does not force T above it to be concrete.
+let W = Union{U,V} where {U<:Int,V<:Int},
+    A = Tuple{T,T} where {S<:W,T>:S}
+    @test (1,"a") isa A
+    @test !(A <: (Tuple{T,T} where T))
+end
+# a lower bound that is a variable doesn't make `T` concrete (crutcher/verne#2886)
+let A = Tuple{T,T} where {S<:Int,T>:S}
+    @test (1,"a") isa A
+    @test A != (Tuple{T,T} where T)
+end
+
+# each member of a union on the left counts the occurrences of a variable by itself
+let A = Tuple{T,S} where {T<:Union{Int,Float64}, S<:T}, B = Tuple{T,T} where T<:Real
+    @test (1, 2.0) isa A && !((1, 2.0) isa B)
+    @test !(A <: B)
+    @test !(Tuple{A} <: Tuple{B})
+    @test !((Tuple{T,S,Int} where {T<:Union{Int,Float64}, S<:T}) <: (Tuple{T,T,Any} where T<:Real))
+    @test (Tuple{T,T,S} where {T<:Union{Int,Float64}, S<:T}) <: (Tuple{T,T,S} where {T<:Real, S<:Real})
+    @test (Tuple{T,T} where T<:Union{Int,Float64}) <: B
+    @test B <: B
+end
+
+# `T` can be `Union{Nothing,Int}` and `S` be `Int` (crutcher/verne#2235)
+let A = Tuple{T,S} where {T<:Union{Nothing,Int},S<:T},
+    B = Tuple{Union{Int,T},Union{Nothing,T}} where T
+    @test (nothing, 1) isa A
+    @test !((nothing, 1) isa B)
+    @test !(A <: B)
+end
+
+# A single tail element does not require T to be concrete.
+let B = Tuple{V,Vararg{V}} where V
+    A = Tuple{S,Vararg{T}} where {T<:Real,S<:T}
+    D = Tuple{V,Vararg{V}} where V<:Real
+    @test (1,2.0) isa A && !((1,2.0) isa D)
+    @test !(A <: D)
+    @test D <: A
+    @test A != D
+    @test !((Tuple{Int,Vararg{T}} where T>:Int) <: B)
+    @test !((Tuple{S,T,Vararg{T}} where {T,S<:T}) <: B)
+    @test !((Tuple{S,Vararg{T,N}} where {N,T,S<:T}) <: B)
+    @test (Tuple{S,T,T,Vararg{T}} where {T,S<:T}) <: B
+    @test (Tuple{S,Vararg{T}} where {T<:Int,S<:T}) <: B
+    @test (Tuple{S,Vararg{T}} where {T,S<:T}) <: Union{B,Tuple{Any,Any}}
+    @test (Tuple{Tuple{T},S,Vararg{T}} where {T,S<:T}) <: (Tuple{Tuple,V,Vararg{V}} where V)
+end
+
+let f(x, y::T...) where {T} = Val(T)
+    @test Base.return_types(f, Tuple{S,Vararg{T}} where {T<:Real,S<:T}) == Any[Val{T} where T<:Real]
+end
+
+# The intersection keeps the values that such a tail allows.
+let A = Tuple{Tuple{Vararg{Int}},Vararg{T}} where T>:Int,
+    B = Tuple{Tuple{Vararg{V}},Vararg{V}} where V
+    @test !(A <: B)
+    for x in (((), 2.0), ((), "a"), ((1,), 2, 3))
+        @test x isa A && x isa B
+        @test x isa typeintersect(A, B) && x isa typeintersect(B, A)
+    end
+end
+
+# a variable from outside of an invariant constructor can cover one that is bound inside
+let L = Type{Tuple{Union{A,T}, A} where A} where T
+    for R in (Type{Tuple{Union{S,T}, S}} where {T,S}, Type{Tuple{S,S}} where S,
+              Type{Tuple{S,T}} where {S,T}, Type{Tuple{Any,S}} where S, Type{Tuple{Union{S,Int}, S}} where S)
+        X = Type{Tuple{Any,Any}}
+        @test X <: L && X <: R
+        @test X <: typeintersect(L, R)
+        @test X <: typeintersect(R, L)
+    end
+end
+let X = Vector{Tuple{Float64,Float64}}
+    @test X <: typeintersect(Vector{Tuple{B,B} where B<:A} where A, Vector{Tuple{Float64,A}} where A)
+end
+# but not if the inner one stands for concrete types only
+@testintersect(Type{Tuple{A,A} where A}, Type{Tuple{S,S}} where S, Union{})
+@testintersect(Type{Tuple{A,A} where A<:Real}, Type{Tuple{S,T}} where {S,T}, Union{})
+# Equal types share one object, in the form that was made first: use types of our own,
+# so that another test file can't have made them.
+abstract type OneVar4790{T} end
+@testintersect(OneVar4790{Tuple{Vararg{A}} where A}, OneVar4790{Tuple{Vararg{A}}} where A, Union{})
+abstract type WithCount4790{T} end
+@test typeintersect(WithCount4790{NTuple}, WithCount4790{Tuple{Vararg{A}}} where A) == Union{}
+# nor below another invariant constructor, or if it is a count
+@testintersect(Type{Tuple{Vector{A},A} where A}, Type{Tuple{Vector{S},S}} where S, Union{})
+@testintersect(Type{Tuple{Vararg{Int,N}} where N}, Type{Tuple{Vararg{Int,M}}} where M, Union{})
+@testintersect(Type{Array{Int,N} where N}, Type{Array{Int,M}} where M, Union{})
+# a tail that no single type covers can still be empty
+let L = Ref{Tuple{Int, Vararg{A,N}} where A} where N, R = Ref{Tuple{Int, Vararg{T,N}}} where {T,N}
+    f(::Ref{Tuple{Int, Vararg{T,N}}}) where {T,N} = 1
+    @testintersect(L, R, Ref{Tuple{Int}})
+    @test length(methods(f, Tuple{L})) == 1
+end
+
+# a tail of any length binds its count to no type, not even to `Any`
+@testset "count of a tail of any length" begin
+    any_length = Tuple{Vararg{Int}}
+    @test any_length <: Tuple{Vararg{Int,N}} where N
+    @test !(Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{N}} where N)
+    @test !(Tuple{Val{Any}, any_length} <: Tuple{Val{N}, Tuple{Vararg{Int,N}}} where N)
+    @test !(Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{<:N}} where N)
+    @test !(Tuple{any_length, Any} <: Tuple{Tuple{Vararg{Int,N}}, N} where N)
+    @test !(Tuple{any_length, Union{Val{Any},Int}} <: Tuple{Tuple{Vararg{Int,N}}, Union{Val{N},Int}} where N)
+    @test Tuple{any_length, Val{Any}} <: Tuple{Tuple{Vararg{Int,N}}, Val{M}} where {N,M}
+    @test Tuple{any_length, Union{Val{Any},Int}} <: Tuple{Tuple{Vararg{Int,N}}, Union{Val{N},Val{Any},Int}} where N
+    @testintersect(Tuple{any_length, Val{Any}}, Tuple{Tuple{Vararg{Int,N}}, Val{N}} where N, Union{})
+    f(::Tuple{Vararg{Int,N}}, ::Val{N}) where N = N
+    f(@nospecialize(x), @nospecialize(y)) = "other"
+    g(x) = f(x[1]::Tuple{Vararg{Int}}, x[2]::Val{Any})
+    @test g(Any[(1, 2), Val(Any)]) == "other"
+end
+
+@testset "mixed union elements in a tail" begin
+    A = Tuple{Real,Vararg{Union{String,T}}} where T<:Real
+    B = Tuple{S,Vararg{Union{String,S}}} where S
+    for (a,b) in ((A, Union{Nothing,B}), (Union{Nothing,B}, A))
+        I = typeintersect(a, b)
+        @test Tuple{Int} <: I
+        @test Tuple{Int,Int,String} <: I
+        @test Tuple{Float64,String,Float64,String} <: I
+    end
+    # The same choice can be made separately at each of N positions.
+    C = Tuple{Val{N},Real,Vararg{Union{String,T},N}} where {T<:Real,N}
+    D = Tuple{Val{N},S,Vararg{Union{String,S},N}} where {S,N}
+    @test Tuple{Val{2},Int,Int,String} <: typeintersect(C, Union{Nothing,D})
+end
+
+# two tails can be empty, also if what their elements have in common leaves nothing of the whole
+@testset "intersection of tails that contradict the rest" begin
+    @testintersect(Tuple{Type{A},Vararg{Type{A}}} where A, Tuple{Type{A},Vararg{A}} where A, Tuple{Type{A}} where A)
+    @testintersect(Tuple{Vararg{Type{Int}}}, Tuple{B,Vararg{Type{A}}} where {A,B<:A}, Tuple{Type{Int}})
+    # but not a tail with a count that is used elsewhere
+    @testintersect(Tuple{Int,Vararg{Any,T}} where T, Tuple{T,Vararg{Any,T}} where T, Union{})
+    # the method doesn't depend on the order of the definitions
+    f(::Type{A}, ::Type{A}...) where A = "types"
+    f(::Type{A}, ::A...) where A = "values"
+    g(::Type{A}, ::A...) where A = "values"
+    g(::Type{A}, ::Type{A}...) where A = "types"
+    @test f(Int) == g(Int) == "types"
+end
+
+@testset "uses of a left variable that are compared with Any" begin
+    @test Tuple{T,S,Tuple{T}} where {T,S<:T} <: Tuple{T,T,Any} where T
+    @test Tuple{T,S,Union{Tuple{T},Tuple{Tuple{T}}}} where {T,S<:T} <: Tuple{T,T,Any} where T
+    @test Tuple{Tuple{T,S,Tuple{T}} where {T,S<:T}} <: Tuple{Tuple{T,T,Any}} where T
+    # not every value has a second use
+    @test !(Tuple{T,S,Tuple{Vararg{T}}} where {T,S<:T} <: Tuple{T,T,Any} where T)
+    @test !(Tuple{T,S,Union{Int,Tuple{T}}} where {T,S<:T} <: Tuple{T,T,Any} where T)
+    # or `T` isn't diagonal
+    @test !(Tuple{T,S,Tuple{Ref{T}}} where {T,S<:T} <: Tuple{T,T,Any} where T)
+    @test !(Tuple{T,S,Tuple{T,Ref{T}}} where {T,S<:T} <: Tuple{T,T,Any} where T)
+    @test !(Tuple{T,S,Tuple{T}} where {T>:Integer,S<:T} <: Tuple{T,T,Any} where T)
+end
+
+@testset "a where outside of the element that uses its variable" begin
+    f(::Ref{Tuple{U}}) where U = U
+    @test f(Ref{Tuple{Vector{T}} where T<:AbstractFloat}()) == Vector{T} where T<:AbstractFloat
+    g(::Type{Tuple{U}}) where U = U
+    @test g(Tuple{S} where {T,S<:T}) == Any
+    @test g(Tuple{S} where {T<:Real,S<:T}) == Real
+    @test Ref{Tuple{Tuple{T,T},Int} where T} <: Ref{Tuple{U,Int}} where U
+    @test Ref{Tuple{Vector{T},Vector{S}} where {T,S}} <: Ref{Tuple{U,U}} where U
+    @test !(Ref{Tuple{Vector{T},Vector{T}} where T} <: Ref{Tuple{U,V}} where {U,V})
+    @test !(Ref{Tuple{Tuple{T,T},Int} where T} <: Ref{Tuple{Tuple{U,U},Int}} where U)
+    # `T` is not diagonal in the first type, but it is in the second
+    @test !(Ref{Tuple{S,T} where {T,S<:T}} <: Ref{Tuple{T,T} where T})
+    @test !(Ref{Tuple{T} where T<:Union{}} <: Ref{Tuple{Vector{T}} where T})
+end
+
+# Matching B can constrain A before its first use in the tail. A second
+# use there still needs a concrete type.
+let L = Tuple{Integer,Vararg{Integer}}, R = Tuple{B,Vararg{Union{A,B}}} where {A,B<:Union{Int,A}}
+    x = (0x01, 2, 2)
+    @test x isa L
+    @test !(x isa R)
+    @test !(L <: R)
+    @test Tuple{Int,Vararg{UInt8}} <: R
+    @test Tuple{UInt8,Vararg{UInt8}} <: R
+    @test (0x01, 2) isa R
+    select_tail(::R) = true
+    select_tail(::Any) = false
+    through_ref(r) = select_tail(r[])
+    @test !through_ref(Ref{L}(x))
+end
+
+# A repeated element in the tail counts again if its variable already has a lower bound.
+let R = Tuple{B,Vararg{Union{UInt8,A}}} where {A,B<:A}
+    for L in (Tuple{Any,Vararg{Union{Int64,UInt8}}}, Tuple{UInt8,Vararg{Union{Int64,UInt8}}})
+        @test (0x01, Int64(1), Int64(1)) isa L
+        @test !((0x01, Int64(1), Int64(1)) isa R)
+        @test !(L <: R)
+    end
+end
+
+# A left-side variable above another one isn't diagonal, so it can't match a diagonal variable.
+let R = Tuple{A,Vararg{A}} where A
+    @test (1, 1, 0x01, 1.0) isa (Tuple{A,A,B,B} where {A,B>:A})
+    @test !((1, 1, 0x01, 1.0) isa R)
+    @test !((Tuple{A,A,B,B} where {A,B>:A}) <: R)
+    @test !((Tuple{A,A,Vararg{B}} where {A,B>:A}) <: R)
+    @test !((Tuple{Tuple{A},A,Vararg{B}} where {A>:Int64,B>:A}) <: Tuple{Any,Vararg{A}} where A)
+    @test (Tuple{A,A,B,B} where {A<:Int,B>:A}) <: Tuple{A,A,B,C} where {A,B,C}
+end
+
+@testset "a variable in a union in a tail stays in the intersection (crutcher/verne#4312)" begin
+    # The elements can use both members of the union, and all that use `T` have the same concrete type.
+    for (A, B, in, out) in (
+            (Tuple{Int,Vararg{Any}}, Tuple{Union{Int,T},Vararg{Union{Int,T}}} where T,
+             ((1,), (1, 2, "a"), (1, "a", 2, "b")), ((1, "a", 0x01),)),
+            # The values of `T` aren't all in `Integer`.
+            (Tuple{Any,Vararg{Integer}}, Tuple{Any,Vararg{Union{Int,T}}} where T,
+             (("a",), (1, 0x01, 2), (1, 1, true)), ((1, 0x01, true), (1, "a"))),
+            # The tail doesn't restrict the `T` of the first element, if all of it is `Int`.
+            (Tuple{Any,Vararg{Integer}}, Tuple{T,Vararg{Union{Int,T}}} where T,
+             (("a", 1, 2), (0x01, 1, 0x02), (1,)), (("a", "b"),)),
+            # The first elements have restricted `T` already.
+            (Tuple{Tuple{Any},Vararg{Any}}, Tuple{T,Vararg{Union{Int,T}}} where T,
+             (((1,), 1, (2,)), (("a",), ("b",), 1)), (((1,), ("a",)), (1, 1))))
+        for I in (typeintersect(A, B), typeintersect(B, A))
+            @test all(x -> x isa A && x isa B && x isa I, in)
+            @test !any(x -> x isa I, out)
+        end
+    end
+    A, B = Tuple{Int,Vararg{Any}}, Tuple{Union{Int,T},Vararg{Union{Int,T}}} where T
+    @test typeintersect(A, B) <: A && typeintersect(A, B) <: B
+end
+
+# An intersection keeps every value that is in both types.
+for (x, A, B) in (
+        # the elements exclude the declared lower bound, which leaves the calls without them
+        ((), Tuple{Vararg{Ref}}, Tuple{Vararg{A}} where A>:Int64),
+        ((), Tuple{Vararg{Ref{Int64}}}, Tuple{Vararg{A}} where A>:Int64),
+        ((Int64(1),), Tuple{Any,Vararg{Ref}}, Tuple{Any,Vararg{A}} where A>:Int64),
+        ((Int64(1), Int64(1)), Tuple{Any,Any,Vararg{Ref}}, Tuple{Vararg{A}} where A>:Int64),
+        ((Int64(1), Int64(1)), Tuple{B,A,Vararg{UInt8}} where {A,B<:A}, Tuple{Vararg{C}} where C>:Int64),
+        ((Int64(1), Int64(1)), Tuple{B,B,Vararg{A}} where {A<:UInt8,B>:A}, Tuple{Vararg{A}} where A),
+        # the elements of the tail can use different members of the union
+        ((1, 0.0), Tuple{Vararg{Union{T,S}}} where {T,S}, Tuple{Vararg{Real}}),
+        ((1, 1, 0x01), Tuple{Vararg{Union{T,S}}} where {T,S}, Tuple{Vararg{Real}}),
+        # `A` doesn't become diagonal when `Ref{A}` drops out
+        ((0x01, 1, 0.0), Tuple{Real,Vararg}, Tuple{B,Vararg{Union{A,B}}} where {A>:Int64,B<:Union{UInt8,Ref{A}}}),
+        ((0x01, 1, 0.0), Tuple{Integer,Vararg}, Tuple{B,Vararg{Union{UInt8,A}}} where {A>:Int64,B<:Union{UInt8,Ref{A}}}))
+    @test x isa A
+    @test x isa B
+    @test x isa typeintersect(A, B)
+    @test x isa typeintersect(B, A)
+end
+
+@testset "diagonal variables that depend on others" begin
+    IS = Union{Int,String}
+    # a diagonal variable has a concrete value, which lies in one member of its bound,
+    # also when the bounds of others mention it
+    @test (Tuple{T,T,Ref{S}} where {T<:IS,S<:T}) <: Union{Tuple{Int,Int,Ref},Tuple{String,String,Ref}}
+    @test (Tuple{T,T,S} where {T<:IS,S<:T}) <: Union{Tuple{Int,Int,Int},Tuple{String,String,String}}
+    @test (Tuple{T,T,Ref{S}} where {T<:IS,S>:T}) <: Union{Tuple{Int,Int,Ref},Tuple{String,String,Ref}}
+    @test (Tuple{Tuple{T},T,Ref{S}} where {T<:IS,S<:T}) <: Union{Tuple{Tuple{Int},Int,Ref},Tuple{Tuple{String},String,Ref}}
+    @test !((Tuple{T,T,Ref{S}} where {T<:IS,S<:T}) <: Union{Tuple{Int,Int,Ref{Int}},Tuple{String,String,Ref}})
+    # it isn't diagonal here, so it can be the union
+    @test !((Tuple{T,Ref{S}} where {T<:IS,S<:T}) <: Union{Tuple{Int,Ref{<:Int}},Tuple{String,Ref{<:String}}})
+    @test !((Tuple{T,T,Ref{T}} where {T<:IS}) <: Union{Tuple{Int,Int,Ref},Tuple{String,String,Ref}})
+    @test (1, "", Ref{IS}(1)) isa (Tuple{T,T,Ref{T}} where {T<:IS})
+    @test !((Tuple{T,T,Ref{S}} where {Int<:T<:Union{Int,Real},S<:T}) <: Union{Tuple{Int,Int,Ref},Tuple{Float64,Float64,Ref}})
+    @test !((Tuple{T,Vararg{T}} where {T<:IS}) <: Union{Tuple{Int},Tuple{String,Vararg{String}}})
+
+    # `Vector{U}` is one type for each `U`
+    D = Tuple{T,T} where T
+    @test (Tuple{S,T} where {U,S<:Vector{U},T<:Vector{U}}) <: D
+    @test (Tuple{Vector{U},Vector{U}} where U) <: D
+    @test (Tuple{S,Vector{U}} where {U,S<:Vector{U}}) <: D
+    @test (Tuple{Pair{U,V},Pair{U,V}} where {U,V}) <: D
+    @test (Tuple{S,T,Vector{U}} where {U,S<:Vector{U},T<:Vector{U}}) <: (Tuple{T,T,T} where T)
+    @test !((Tuple{Vector{U},Vector{V}} where {U,V}) <: D)
+    @test !((Tuple{S,T} where {U,V,S<:Vector{U},T<:Vector{V}}) <: D)
+    @test !((Tuple{AbstractVector{U},AbstractVector{U}} where U) <: D)
+    @test !((Tuple{Tuple{U},Tuple{U}} where U) <: D)
+    @test !(Tuple{Vector,Vector} <: D)
+    @test !(Tuple{Vector{U} where U,Vector{U} where U} <: D)
+    @test !((Tuple{Vector{U},Vector{<:U}} where U) <: D)
+    @test !(Tuple{Vector{Int},Vector{String}} <: D)
+    # the variable on the right is chosen before `U`
+    @test !((Tuple{Ref{Tuple{Vector{U},Vector{U}} where U}}) <: (Tuple{Ref{Tuple{T,T}}} where T))
+    @test !(Tuple{Tuple{Vector{U},Vector{U}} where U,Vector{Int}} <: (Tuple{Tuple{T,T},T} where T))
+    # and the match still has to respect its bounds
+    @test !((Tuple{Vector{U},Vector{U}} where U) <: (Tuple{T,T} where T<:Vector{Int}))
+    @test (Tuple{Vector{U},Vector{U}} where U<:Int) <: (Tuple{T,T} where T<:(Vector{<:Int}))
+end
+
+# the static parameter is the tag that the argument has, not the key that a call is dispatched on
+@testset "no dispatch key in a parameter with a lower bound" begin
+    above(::A, ::B, ::C...) where {A, C, A<:B<:C} = C
+    @test above(Int, 1.0) === Union{Float64, DataType}
+end
+
+# `{S, T>:S}` is another spelling of `{T, S<:T}`, so a call has to give the parameters the same values
+@testset "parameters whose lower bound is another parameter" begin
+    p(x::S, y::T) where {T, S<:T} = (S, T)
+    q(x::S, y::T) where {S, T>:S} = (S, T)
+    @test (Tuple{S,T} where {T, S<:T}) == (Tuple{S,T} where {S, T>:S})
+    for args in ((1, 2), (1, 2.0), ("", 'a'), (nothing, missing))
+        @test p(args...) == q(args...) == (typeof(args[1]), Union{typeof(args[1]), typeof(args[2])})
+    end
+    # through an invariant occurrence
+    pinned(x::Type{S}, y::T) where {T, S<:T} = (S, T)
+    pinned_lower(x::Type{S}, y::T) where {S, T>:S} = (S, T)
+    @test pinned(Int, 1) == pinned_lower(Int, 1) == (Int, Int)
+    @test pinned(Union{}, 1) == pinned_lower(Union{}, 1) == (Union{}, Int)
+    @test pinned(Real, 1) == pinned_lower(Real, 1) == (Real, Real)
+    # With the upper parameter pinned, widening the other to DataType would break S <: T.
+    upper(::S, ::Type{T}) where {T,S<:T} = (S, T, S <: T)
+    lower(::S, ::Type{T}) where {S,T>:S} = (S, T, S <: T)
+    @test upper(Int, Type{Int}) === lower(Int, Type{Int}) === (Type{Int}, Type{Int}, true)
+    @test upper(Int, Any) === lower(Int, Any) === (DataType, Any, true)
+    @test upper(Int, Union{String,Type{Int}}) === (Type{Int}, Union{String,Type{Int}}, true)
+    @test upper(Int, Type{<:Integer}) === (Type{Int}, Type{<:Integer}, true)
+    # If all keys widen, the tag is still a constant even for an abstract query.
+    tag(::S, ::Type{T}) where {T,S<:T} = S
+    for bound in (Any, Type, DataType, Union{String,DataType})
+        @test Base.return_types(tag, Tuple{DataType,Type{bound}}) == [Core.TypeEgal{DataType}]
+    end
+    # Type{Union{}} is its own tag. Even a caller passing an abstract Type
+    # must get a defined static parameter when the first argument pins it.
+    only_tag(::Ref{S}, ::T) where {S,T<:S} = (T, S, T <: S)
+    forward_tag(f, x, y) = f(x, y)
+    @test forward_tag(only_tag, Ref{Type{Union{}}}(), Union{}) === (typeof(Union{}), Type{Union{}}, true)
+    _, env = intersection_env(Tuple{Base.RefValue{Type{Union{}}},Type}, Tuple{Ref{S},T} where {S,T<:S})
+    @test env[2] === typeof(Union{})
+    # `T` has no argument of its own
+    outer_only(x::S) where {T, S<:T} = T
+    lower_only(x::S) where {S, T>:S} = T
+    @test outer_only(1) == lower_only(1) == Int
+    @test outer_only(Int) == lower_only(Int) == DataType
+    # nor has the bound: nothing tells what `S` is
+    unknown_lower(x::T, y::T) where {S, T>:S} = T
+    @test_throws UndefVarError(:T, :static_parameter) unknown_lower(1, 1)
+    # a chain, and two lower bounds
+    chain(x::A, y::B, z::C) where {A, B>:A, C>:B} = (A, B, C)
+    chain_upper(x::A, y::B, z::C) where {C, B<:C, A<:B} = (A, B, C)
+    @test chain(1, 2.0, "") == chain_upper(1, 2.0, "") == (Int, Union{Int,Float64}, Union{Int,Float64,String})
+    join2(x::A, y::B, z::C) where {A, B, C>:Union{A,B}} = (A, B, C)
+    @test join2(1, 2.0, "") == (Int, Float64, Union{Int,Float64,String})
+    above(::A, ::B, ::C...) where {A, C, A<:B<:C} = C
+    @test above(Int, Int) === DataType
+    # a constant part of the bound of another parameter
+    const_mid(x::A, y::B, z::C) where {A, C>:A, Int<:B<:C} = C
+    @test const_mid(1.0, 1, "") == Union{Int,Float64,String}
+    # but a constant lower bound of its own leaves a parameter undefined, see `ambiguous.jl`
+    const_own(x::S, y::T) where {S, T>:Union{S,Int}} = T
+    @test_throws UndefVarError(:T, :static_parameter) const_own(1.0, "")
+    # also if the other variable is in a `Union`, in either order of the `where` (crutcher/verne#3053)
+    either(x::Union{T,S}, y::T) where {S,T} = S
+    either_swapped(x::Union{T,S}, y::T) where {T,S} = S
+    @test either(1, true) === either_swapped(1, true) === Int
+end
+
+# `S` is certain to have a value here, but that may be `Union{}` or no type, and then `T` has none
+@testset "nothing to report from a lower bound" begin
+    fallback(xs::AbstractVector{S}, ys::T...) where {S, T>:S} = @isdefined(T) ? T : eltype(xs)
+    forward(xs) = fallback(xs)
+    @test forward(Union{}[]) === Union{}
+    @test forward([1]) === Int
+    of_val(::Val{S}, ::T...) where {S, T>:S} = @isdefined(T) ? T : :undefined
+    call_val(x) = of_val(x)
+    @test call_val(Val(Union{})) === :undefined
+    @test call_val(Val(Int)) === Int
+    @test call_val(Val(1)) === :undefined
+    of_two(::Val{S}, ::T) where {S, T>:S} = @isdefined(T) ? T : :undefined
+    call_two(x, y) = of_two(x, y)
+    @test call_two(Val(1), 2) === of_two(Val(1), 2)
+    @test call_two(Val(Int), 2) === Int
+    of_three(::Val{A}, ::C, ::B) where {A, B>:A, C>:B} = @isdefined(C) ? C : :undefined
+    read_three(::Val{A}, ::C, ::B) where {A, B>:A, C>:B} = C
+    call_three(x, y, z) = of_three(x, y, z)
+    @test call_three(Val(1), 2, "") === of_three(Val(1), 2, "") === :undefined
+    @test_throws UndefVarError(:C, :static_parameter) read_three(Val(1), 2, "")
+    @test call_three(Val(Int), 2, "") === Union{Int, String}
+end
+
+@testset "Equal bounds do not repeat a covariant occurrence (#3681)" begin
+    P = Tuple{Int,String}
+    S0 = Tuple{Tuple{A,B},Any} where {A,A<:B<:A}
+    @test typeintersect(S0, Tuple{P,Vararg}) == Tuple{P,Any}
+    for S in (Tuple{Tuple{A,B},Int} where {A,A<:B<:A},
+              Tuple{Tuple{B,A},Int} where {A,A<:B<:A})
+        for T in (Tuple{P,Any}, Tuple{P,Vararg}, Tuple{P,Vararg{Int}})
+            @test typeintersect(S,T) == typeintersect(T,S) == Tuple{P,Int}
+        end
+    end
+    # Only repeating A itself imposes a diagonal constraint. B has a lower bound.
+    Q = Tuple{Int,Int,String}
+    outer = Tuple{Tuple{A,A,B},Int} where {A,A<:B<:A}
+    inner = Tuple{Tuple{A,B,B},Int} where {A,A<:B<:A}
+    @test typeintersect(outer,Tuple{Q,Vararg}) === Union{}
+    @test typeintersect(inner,Tuple{Q,Vararg}) == Tuple{Q,Int}
+end
+
+@testset "Preserve nonempty intersections through equal bounds (#3681)" begin
+    f(::Val{A}, ::Vararg{B,A}) where {A,A<:B<:A} = 1
+    query = Tuple{Val{0},Vararg{X}} where X
+    @test f(Val(0)) == 1
+    @test length(methods(f, query)) == 1
+    @test Base.return_types(f, query) == [Int]
+
+    S = Tuple{Union{Nothing,A},B,B,B} where {A,A<:B<:A}
+    T = Tuple{X,X,Vararg} where X
+    W = Tuple{String,String,Int,Int}
+    @test W <: S && W <: T
+    @test W <: typeintersect(S,T)
+    @test W <: typeintersect(T,S)
+end
+
+@testset "Equal bounds in a shared vararg specialization" begin
+    eqtail(::A, ::Vararg{B}) where {A,A<:B<:A} =
+        ((@isdefined A) ? A : :undef, (@isdefined B) ? B : :undef)
+    forward(args...) = eqtail(args...)
+    # The shared code must read the current call's B, even on a second call
+    # with the same tail element types at a different length.
+    for args in ((1, true, "s"), (1, true, "s", true), (1,), (1, true), (1, 2, 3))
+        T = Union{map(typeof, args)...}
+        @test Base.invokelatest(eqtail, args...) === (T, T)
+        @test forward(args...) === (T, T)
+        @test invoke(eqtail, typeof(args), args...) === (T, T)
+    end
+end
+
+module PinnedDeclaredBound
+using Test
+@generated gen(::Ref{S}, ::R, ::T) where {S, R, S <: T <: R} = :(zero($S))
+caller(b::Ref{Ref{Int}}) = invoke(gen, Tuple{Ref{Int}, Int, Int}, b[], 1, 1)
+@test Base.return_types(gen, (Ref{Int}, Int, Int)) == [Int]
+@test Base.return_types(caller, (Ref{Ref{Int}},)) == [Int]
+end
+
+module MixedTailBounds
+using Test
+S = Tuple{Ref{B}, Val{N}, Vararg{Union{A,C},N}} where {B,A<:B,C<:B,N}
+T = Tuple{Ref{String}, Val{2}, Vararg{Int}}
+h(::Ref{B}, ::Val{N}, ::Vararg{Union{A,C},N}) where {B,A<:B,C<:B,N} = 1
+@test typeintersect(S, T) === typeintersect(T, S) === Union{}
+@test isempty(methods(h, T))
+@test isempty(Base.return_types(h, T))
+
+f(::Ref{B}, ::Val{N}, ::Vararg{Union{A,C},N}) where {B,A<:B,C<:B,N} = "impossible"
+f(::Any, ::Val{2}, ::Vararg{Int}) = 42
+g(r::Ref{String}, xs::Vararg{Int}) = f(r, Val(2), xs...)
+@test Base.infer_return_type(g, (Ref{String}, Vararg{Int})) === Int
+
+# the same if the tail uses the variable itself
+S2 = Tuple{Ref{B}, Val{N}, Vararg{Union{Ref{B},Ref{C}},N}} where {B,C<:B,N}
+T2 = Tuple{Ref{String}, Val{2}, Vararg{Ref{Int}}}
+h2(::Ref{B}, ::Val{N}, ::Vararg{Union{Ref{B},Ref{C}},N}) where {B,C<:B,N} = 1
+@test typeintersect(S2, T2) === typeintersect(T2, S2) === Union{}
+@test isempty(methods(h2, T2))
+f2(::A, ::C, ::Val{N}, ::Vararg{Union{A,C},N}) where {A,C,N} = "impossible"
+f2(::Any, ::Any, ::Val{2}, ::Vararg{Int}) = 42
+g2(a::String, b::String, xs::Vararg{Int}) = f2(a, b, Val(2), xs...)
+@test Base.infer_return_type(g2, (String, String, Vararg{Int})) === Int
+end
+
+# the tail of an inner tuple restricts a variable only if it has elements
+let R = Ref{Float64}, F = Float64,
+    y1 = Tuple{Tuple{Vararg{Ref{A}}}, Vararg{Union{Int,Ref{A}}}} where A,
+    y2 = Tuple{Tuple{Vararg{A}}, Vararg{Union{Float64,A}}} where A
+    for (w, x, y) in (
+            (((), (), ()), Tuple{Union{Int,Tuple{Vararg{F}}}, Vararg{Any}}, y2),
+            (((), (), ()), Tuple{Tuple{Vararg{F}}, Vararg{Any}}, y2),
+            (((), (), ()), Tuple{Tuple{Vararg{F}}, Any, Vararg{Any}}, y2),
+            (((), (), ()), Tuple{Tuple{Vararg{F}}, Any, Any}, y2),
+            (((), Ref("a"), 1), Tuple{Tuple{Vararg{R}}, Vararg{Any}}, y1),
+            (((), Ref("a"), 1), Tuple{Tuple{Vararg{R}}, Any, Vararg{Any}}, y1))
+        @test w isa x && w isa y
+        @test w isa typeintersect(x, y)
+        @test w isa typeintersect(y, x)
+    end
+    f(::Tuple{Vararg{Ref{A}}}, xs::Vararg{Union{Int,Ref{A}}}) where A = xs[1] isa Union{Int,Ref{Float64}}
+    f(::Any, ::Vararg{Any}) = true
+    g(::Tuple{Vararg{A}}, xs::Vararg{Union{Float64,A}}) where A = xs[1] isa Float64
+    g(::Any, ::Vararg{Any}) = true
+    splat(h::H, t, v) where H = h(t[1], v...)
+    splat1(h::H, t, v) where H = h(t[1], v[1], v...)
+    @test !splat(f, Tuple{Vararg{R}}[()], Any[Ref("a"), 1])
+    @test !splat1(f, Tuple{Vararg{R}}[()], Any[Ref("a"), 1])
+    @test !splat(g, Tuple{Vararg{F}}[()], Any[(), ()])
+    @test !splat1(g, Tuple{Vararg{F}}[()], Any[(), ()])
+end
+
+# the same for the tail of the outer tuple
+let R = Ref{Float64}, F = Float64
+    for (w, x, y) in (
+            ((1,), Tuple{Any, Vararg{R}}, Tuple{B, Vararg{B}} where B),
+            ((1,), Tuple{Any, Vararg{R}}, Tuple{Vararg{B}} where B),
+            (((1,),), Tuple{Tuple{Any, Vararg{R}}}, Tuple{Tuple{Vararg{B}}} where B),
+            ((1.0, 1), Tuple{Any, Any, Vararg{R}}, Tuple{F, Vararg{B}} where B),
+            (((1,),), Tuple{Tuple{Vararg{Int}}, Vararg{Tuple{}}}, Tuple{A, Vararg{A}} where A),
+            ((1.0, (1.0,)), Tuple{Any, Vararg{Tuple{Vararg{Union{F,A}}}}} where A,
+                Tuple{Any, Tuple{Vararg{A}}, Vararg{A}} where A),
+            ((1.0, (1.0,)), Tuple{Union{A,B}, Vararg{Tuple{Vararg{Union{F,A}}}}} where {B,A},
+                Tuple{Real, Tuple{Vararg{A}}, Vararg{A}} where A))
+        @test w isa x && w isa y
+        @test w isa typeintersect(x, y)
+        @test w isa typeintersect(y, x)
+    end
+    f(x::B, ys::Vararg{B}) where B = B <: Ref
+    splat(t, v) = f(t[1], v...)
+    @test !splat(Any[1], R[])
+    g(x::Float64, ys::Vararg{B}) where B = B <: Ref
+    splat1(t, v) = g(1.0, t[1], v...)
+    @test !splat1(Any[1], R[])
+    @test splat(Any[R(1.0)], R[R(1.0)])
+end
+
+@testset "Concrete upper bounds survive a nested scope" begin
+    f(::Tuple{R,R,Ref}) where R = 1
+    f(::Any) = 2
+    B = Tuple{Tuple{R,R,Ref}} where R
+    A = Tuple{Tuple{T,T,Ref{T}} where T<:S} where S<:Int
+    @test A <: B
+    Vectors = Tuple{V,V,Ref{V}} where {T,V<:Tuple{Vector{T}}}
+    @test Tuple{Vectors} <: B
+    D = Tuple{S,S,Tuple{T,T,Ref{T}} where T<:S} where S
+    @test D <: Tuple{Any,Any,Tuple{R,R,Ref}} where R
+    x = (([1],), ([2],), Ref{Tuple{Vector{Int}}}(([1],)))
+    @test invoke(f, Tuple{Vectors}, x) == 1
+end
+
+@testset "A different union arm covers the single tail element" begin
+    A = Tuple{S,Vararg{T}} where {T<:Real,S<:T}
+    D = Tuple{V,Vararg{V}} where V<:Real
+    P = Tuple{Real,Real}
+    @test Tuple{A} <: Union{Tuple{D},Tuple{P}}
+    @test Tuple{Int,Tuple{A}} <: Union{Tuple{Int,Tuple{D}},Tuple{Int,Tuple{P}}}
+    L = Tuple{S,Vararg{T,N}} where {N,T<:Real,S<:T}
+    @test Tuple{L} <: Union{Tuple{D},Tuple{P}}
+    @test Tuple{L,L} <: Union{Tuple{P,D},Tuple{D,P},Tuple{D,D},Tuple{P,P}}
+    # Another argument has the length too, so no length can be compared alone.
+    @test (Tuple{Tuple{S,Vararg{T,N}} where {T<:Real,S<:T}, Val{N}} where N) <:
+          Union{Tuple{D,Any},Tuple{P,Val{1}}}
+    # Only the last argument needs a choice of lengths.
+    xs = ntuple(i -> isodd(i) ? A : Int, 16)
+    ys = ntuple(i -> isodd(i) ? Tuple{Real,Vararg{Real}} : Any, 16)
+    @test Tuple{xs...,A} <: Union{Tuple{ys...,D},Tuple{ys...,P}}
+end
+
+@testset "Lower bounds on alternatives in a repeated tail" begin
+    k(::Any, ::Vararg{Union{A,B}}) where {A>:Int8,B>:Int16} = 1
+    m(::Vararg{Union{A,B}}) where {A>:Int8,B>:Int16} = 2
+    three(::Vararg{Union{A,B,C}}) where {A>:Int8,B,C} = 3
+    four(::Vararg{Union{A,B,C,D}}) where {A>:Int8,B>:A,C>:Int16,D>:C} = 4
+    y = Tuple{Vararg{Union{A,B}}} where {A>:Int8,B>:Int16}
+    z = Tuple{Any,Vararg{Union{A,B}}} where {A>:Int8,B>:Int16}
+    u = Tuple{Vararg{Union{A,B,C}}} where {A>:Int8,B,C}
+    v = Tuple{Vararg{Union{A,B,C,D}}} where {A>:Int8,B>:A,C>:Int16,D>:C}
+    for n in 1:9
+        names = ntuple(i -> Symbol(:x,i), n)
+        xs = ntuple(_ -> 1.0, n)
+        ss = ntuple(i -> string(i), n)
+        @test typeof((1,xs...)) <: z
+        @test typeof(ss) <: y
+        @test NamedTuple{names,typeof(xs)} <: NamedTuple{names,<:y}
+        # Exact field types are invariant.
+        @test !(NamedTuple{names,typeof(xs)} <: (NamedTuple{names,NTuple{n,Union{A,B}}} where {A>:Int8,B>:Int16}))
+        @test k(1,xs...) == 1
+        @test m(ss...) == 2
+        @test invoke(k, typeof((1,xs...)), 1,xs...) == 1
+        for (f,r,t) in ((m,2,y), (three,3,u), (four,4,v))
+            for args in (xs, ntuple(i -> isodd(i) ? Int8(1) : Int16(1), n))
+                @test typeof(args) <: t
+                @test NamedTuple{names,typeof(args)} <: NamedTuple{names,<:t}
+                @test f(args...) == r
+            end
+        end
+    end
+    @test Tuple{Vararg{Float64}} <: y
+    @test !(Tuple{Float64,Float64} <: (Tuple{Vararg{A}} where A>:Int8))
+end
+
+@testset "An invariant parameter keeps its correlations in both directions" begin
+    # The first pair must have the same concrete type. A product that
+    # admits both (1,1) and (1.0,1.0) also admits (1,1.0).
+    x = Ref{Tuple{A,A,Any} where A}
+    y = Ref{Tuple{A,B,Any}} where {A,B>:A}
+    # Here the vector fixes the type of the next two slots.
+    u = Ref{Tuple{Vector{A},A,A} where A>:Union{Nothing,Int}}
+    v = Ref{Tuple{A,B,B}} where {A,B>:Union{Nothing,Int}}
+    f(::Ref{Tuple{A,B,Any}}) where {A,B>:A} = 1
+    g(::Ref{Tuple{A,B,B}}) where {A,B>:Union{Nothing,Int}} = 2
+    for (a,b,h) in ((x,y,f), (u,v,g))
+        @test typeintersect(a,b) === Union{}
+        @test typeintersect(b,a) === Union{}
+        @test isempty(methods(h,Tuple{a}))
+        @test isempty(Base.return_types(h,Tuple{a}))
+    end
+    # The same if both sides use a variable from outside.
+    z = Tuple{Ref{Tuple{A,A,C} where A},C} where C
+    w = Tuple{Ref{Tuple{A,B,C}},C} where {C,A,B>:A}
+    @test typeintersect(z,w) === typeintersect(w,z) === Union{}
+    # The declared abstract lower bound by itself permits Any in both slots.
+    p = Ref{Tuple{A,A} where A>:Union{Nothing,Int}}
+    q = Ref{Tuple{A,B}} where {A,B>:A}
+    @test Ref{Tuple{Any,Any}} <: typeintersect(p,q)
+    @test Ref{Tuple{Any,Any}} <: typeintersect(q,p)
+end
+
+@testset "Dispatch keys and indirect lower bounds in equal runs" begin
+    types(::Vararg{Union{A,B}}) where {A>:Int8,B>:Int16} = 1
+    via(::X, ::Vararg{Union{A,B}}) where {A,B>:Int8,X<:A} = 2
+    packed(::Vararg{Tuple{Union{A,B}}}) where {A>:Int8,B>:Int16} = 3
+    split(::Vararg{Union{Tuple{A},Tuple{B}}}) where {A>:Int8,B>:Int16} = 4
+    for n in 1:9
+        ts = ntuple(_ -> Int, n)
+        xs = ntuple(_ -> 1.0, n)
+        ps = ntuple(_ -> (1.0,), n)
+        @test applicable(types,ts...)
+        @test types(ts...) == 1
+        @test invoke(types,Base.typesof(ts...),ts...) == 1
+        @test via(1,xs...) == 2
+        @test packed(ps...) == 3
+        @test split(ps...) == 4
+    end
+    # one more variable, which can be none of the arguments, or all of them
+    more(::Vararg{Union{A,B,D}}) where {A>:Int8,B>:Int16,D<:String} = 5
+    for n in 1:5
+        @test more(ntuple(_ -> 1.0, n)...) == 5
+        for C in (String, Float64, Real)
+            @test NTuple{n,Float64} <: Tuple{Vararg{Union{A,B,D}}} where {A>:Int8,B>:Int16,D<:C}
+        end
+    end
+    @test (Tuple{Vararg{Union{A,B}}} where {A>:Int8,B>:Int16}) <:
+          (Tuple{Vararg{Union{A,B,D}}} where {A>:Int8,B>:Int16,D<:String})
+end
+
+@testset "A widened kind need not repeat the same dispatch key" begin
+    pick(::Any, ::Vararg{Union{A,B}}) where {A>:Int8,B>:Int16} = 1
+    pick(xs...) = 2
+    @noinline fromref(r) = pick(1, r[]...)
+    @test pick(1, Int, Int, Int) == 1
+    @test fromref(Ref((Int,Int,Int))) == 1
+    @test pick(1, Int, Float64, String) == 2
+    @test fromref(Ref((Int,Float64,String))) == 2
+end
+
+@testset "A union arm can cover an entire invariant parameter" begin
+    x = Vector{Union{Vector{A},Real,A}} where A
+    y = Array{(Union{Tuple{Vector{B},B,B},B} where B>:Union{Nothing,Int}),A} where A
+    # Choose A=Any in the vector and B=Any inside the array.
+    @test Vector{Any} <: x
+    @test Vector{Any} <: y
+    @test Vector{Any} <: typeintersect(x,y)
+    @test Vector{Any} <: typeintersect(y,x)
+end
+
+@testset "A variable can take another arm when the tail is empty" begin
+    x = Tuple{A,Vararg{A}} where A
+    y = Tuple{Union{Int,Tuple{A,Float64,Vararg{Any}},A},Vararg{Tuple{A,Vararg{A}}}} where {A>:Int}
+    for z in (typeintersect(x,y), typeintersect(y,x))
+        @test Tuple{Float64} <: z
+        @test Tuple{Tuple{Float64,Float64}} <: z
+    end
+end
+
+@testset "Required repetitions cannot discard a concrete lower bound" begin
+    pair = Tuple{A,A} where A>:Int
+    run = Tuple{A,Vararg{A}} where A>:Int
+    ys = (Tuple{Vector{A},Union{Real,A}} where A,
+          Tuple{A,Tuple{Vararg{A}}} where A>:Integer,
+          Tuple{Tuple{Vararg{Any}},Any})
+    for (x,y,w) in ((pair,ys[1],(Int[],1)), (run,ys[2],(1,())), (run,ys[3],((),1)))
+        @test w isa y
+        @test !(w isa x)
+        @test !(w isa typeintersect(x,y))
+        @test !(w isa typeintersect(y,x))
+    end
+    # The second required use is nested. Comparing against Any can skip it.
+    x = Union{Nothing,Tuple{A,Tuple{A,Int,Vararg{A}},Vararg{A}}} where A>:Int
+    y = Tuple{Tuple{Int,Vararg{Any}},Vararg{Any}}
+    @test !(((1,),(1,1)) isa typeintersect(x,y))
+    @test !(((1,),(1,1)) isa typeintersect(y,x))
+    # A tail with no required second occurrence must still admit the singleton.
+    @test (1.0,) isa typeintersect(run,Tuple{Float64,Vararg})
+    @test (1.0,) isa typeintersect(Tuple{Float64,Vararg},run)
+end
+
+@testset "A wider query can include identical dispatch keys" begin
+    t = Tuple{Any,Vararg{Union{A,B}}} where {A>:Int8,B>:Int16}
+    wide = Tuple{Int,DataType,DataType,DataType}
+    key = Base.typesof(1,Int,Int,Int)
+    @test key <: typeintersect(wide,t)
+    @test key <: typeintersect(t,wide)
+end
+
+@testset "A broad tail preserves a shared choice of element type" begin
+    x = Tuple{Int,Vararg{Union{Tuple,A}}} where A
+    y = Union{Tuple{Int},Tuple{Int,Any,Vararg}}
+    z = typeintersect(y,x)
+    @test (1,1,1) isa z
+    @test (1,1,(),1) isa z
+    @test !((1,1,1.0) isa z)
+    a = Tuple{Int,Vararg{Union{Tuple{Any,Vararg{A}},A}}} where A
+    b = Union{Tuple{Int},Tuple{Int,(Union{Tuple{Any,Vararg{A}},A} where A),Vararg{(Union{Tuple{Any,Vararg{B}},B} where B)}}}
+    @test !((1,1,1.0) isa typeintersect(b,a))
+end
+
+@testset "A shortest length cannot replace an existing union fallback" begin
+    x = Tuple{Tuple{Vararg{A}},Union{Integer,Tuple{B,Vararg{B}}},Vararg{B}} where {A,B}
+    y = Tuple{(Union{Integer,Tuple{A,Vararg{B}}} where B),Vararg{A}} where A
+    w = (((1.0,), (1.0,)), (1.0,))
+    @test w isa x
+    @test w isa y
+    @test w isa typeintersect(x,y)
+end
+
+@testset "the intersection with a union branch whose variable bounds another" begin
+    S = Tuple{Union{A,Val{B}},A} where {A,B<:A}
+    T = Tuple{Val,Vararg}
+    W = Tuple{Val{0},Val{0}}
+    @test W <: S
+    @test W <: T
+    @test W <: typeintersect(S, T)
 end

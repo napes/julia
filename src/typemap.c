@@ -714,11 +714,13 @@ static int jl_typemap_intersection_node_visitor(jl_typemap_entry_t *ml, struct t
         if (closure->emptiness_only) {
             // The callback consumes only the match verdict and `issubty`; skip
             // materializing the intersection type and the typevar environment.
-            // (`issubty` matches the full path: jl_type_intersection_env_s
-            // reports `type <: ml->sig`; the emptiness verdict is the same
-            // conservative one the full intersection would give.)
+            // The verdict decides which methods are compared at all when a call is
+            // dispatched, so a match that is missed here gives an answer that depends
+            // on the order of definition. An empty intersection is no proof that no
+            // call matches both: it can be empty for types that have values in common.
+            // So look for a certain reason.
             closure->issubty = jl_subtype(closure->type, (jl_value_t*)ml->sig);
-            nonempty = closure->issubty || !jl_has_empty_intersection(closure->type, (jl_value_t*)ml->sig);
+            nonempty = closure->issubty || !signatures_disjoint(closure->type, (jl_value_t*)ml->sig);
             closure->ti = nonempty ? (jl_value_t*)jl_any_type : jl_bottom_type;
         }
         else {
