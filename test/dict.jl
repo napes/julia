@@ -919,6 +919,22 @@ import Base.ImmutableDict
     d6 = ImmutableDict(:a => 1, :b => 3, :a => 2)
     @test d6[:a] == 2
     @test d6[:b] == 3
+    a = ImmutableDict(1=>1, 1=>1)
+    b = ImmutableDict(1=>1, 1=>2)
+    c = ImmutableDict(1=>2, 1=>1)
+    for eq in (isequal, ==)
+        for (x, y) in ((a, b), (b, c), (a, Dict(1=>1, 2=>1)),
+                       (ImmutableDict(a, 1=>2), ImmutableDict(b, 1=>2)))
+            @test !eq(x, y)
+            @test !eq(y, x)
+        end
+        @test eq(d2, Dict(d2)) && eq(Dict(d2), d2)
+        @test eq(d6, ImmutableDict(:b=>3, :a=>1, :a=>2))
+    end
+    @test length(Set((a, b, c))) == 3
+    @test isequal(dnan, dnan)
+    @test !(dnan == dnan)
+    @test ismissing(ImmutableDict(1=>missing) == ImmutableDict(1=>missing))
 
     @test !haskey(ImmutableDict(-0.0=>1), 0.0)
 
@@ -1789,4 +1805,203 @@ end
         @test_throws MethodError valtype(D{K      })
         @test                    valtype(D{K,    V}) == V
     end
+end
+
+@testset "comparisons of dictionaries keep their inferred type" begin
+    for D in (AbstractDict, Dict{Any,Any}, Base.ImmutableDict{Any,Any})
+        # Other tests may have added methods that match an abstract type.
+        for (f, R) in ((isequal, Bool), (==, Union{Missing,Bool}))
+            ts = Base.return_types(f, (D, D))
+            @test !isempty(ts) && all(T -> T <: R, ts)
+        end
+    end
+end
+
+# A package may convert the keys of any AbstractDict to its own type.
+struct ConvertedKey
+    x::Int
+end
+Base.Dict{ConvertedKey,V}(d::AbstractDict) where {V} =
+    Dict{ConvertedKey,V}(ConvertedKey(k) => v for (k, v) in d)
+
+@testset "Merge uses only the visible ImmutableDict binding" begin
+    @test Dict{ConvertedKey,Int}(Base.ImmutableDict(1 => 2)) == Dict(ConvertedKey(1) => 2)
+    @test Dict{Float64,Int}(Base.ImmutableDict(1 => 2, 1 => 3)) == Dict(1.0 => 3)
+    d = Base.ImmutableDict(1 => 1, 2 => 5, 1 => 2, 1 => 2)
+    a = Dict(1 => 10)
+    @test merge(a, d) == Dict(1 => d[1], 2 => d[2])
+    @test merge(d, Dict(3 => 7))[1] == d[1]
+    @test Dict(d) == copy!(Dict(), d) == Dict(1 => 2, 2 => 5)
+    @test mergewith(-, a, d) == Dict(1 => 8, 2 => 5)
+    @test mergewith(-, d, a)[1] == -8
+    @test mergewith!(-, IdDict(1 => 10), d)[1] == 8
+    @test mergewith(+, a, d, d)[1] == 14
+    @test length(d) == 4
+    signed = Base.ImmutableDict(0.0 => 1, -0.0 => 2, NaN => 3, NaN => 4)
+    @test Dict(signed) == Dict(0.0 => 1, -0.0 => 2, NaN => 4)
+end
+
+struct CountedImmutableKey
+    calls::Ref{Int}
+end
+Base.hash(k::CountedImmutableKey, h::UInt) = (k.calls[] += 1; hash(1, h))
+@testset "ImmutableDict conversion hashes a single key once (#3588)" begin
+    k = CountedImmutableKey(Ref(0))
+    d = Dict{CountedImmutableKey,Int}(Base.ImmutableDict(k => 1))
+    @test k.calls[] == 1
+    @test d[k] == 1
+    @test_throws InexactError Dict{Int,Int}(Base.ImmutableDict(1 => 2.0, 1 => 1.5))
+end
+
+struct CountedDictKey
+    id::Int
+    calls::Ref{Int}
+end
+Base.hash(k::CountedDictKey, h::UInt) = hash(k.id, h)
+Base.isequal(x::CountedDictKey, y::CountedDictKey) = (x.calls[] += 1; x.id == y.id)
+
+@testset "ImmutableDict comparison with Dict takes linear key comparisons" begin
+    calls = Ref(0)
+    a = Base.ImmutableDict{CountedDictKey,Int}()
+    b = Dict{CountedDictKey,Int}()
+    for i in 1:256
+        a = Base.ImmutableDict(a, CountedDictKey(i, calls) => i)
+        b[CountedDictKey(i, calls)] = i
+    end
+    for eq in (==, isequal)
+        calls[] = 0
+        @test eq(a, b)
+        @test calls[] < 8 * length(b)
+    end
+end
+
+@testset "Merging unique ImmutableDict keys needs no temporary key set" begin
+    src = Base.ImmutableDict{Int,Int}()
+    dst = Dict{Int,Int}()
+    sizehint!(dst, 8192)
+    for i in 1:4096
+        src = Base.ImmutableDict(src, i => i)
+    end
+    merge!(dst, src)
+    @test (@allocated merge!(dst, src)) < 4096
+    map!(_ -> -1, values(dst))
+    @test (@allocated merge!(dst, src)) < 4096
+    @test all(i -> dst[i] == i, 1:4096)
+end
+
+# Comparing against an ImmutableDict only needs length and iteration on the left.
+struct IterationOnlyDict <: AbstractDict{Int,Int} end
+Base.length(::IterationOnlyDict) = 2
+Base.iterate(::IterationOnlyDict, i=1) = iterate((1 => 2, 3 => 4), i)
+
+@testset "Iterating the left dictionary when comparing with an ImmutableDict" begin
+    for eq in (==, isequal)
+        @test eq(IterationOnlyDict(), ImmutableDict(1 => 2, 3 => 4))
+        @test !eq(IterationOnlyDict(), ImmutableDict(1 => 2, 3 => 5))
+        @test !eq(IterationOnlyDict(), ImmutableDict(1 => 2, 1 => 2))
+    end
+end
+
+# The values needn't be of the type that the dictionary declares.
+struct LooseValuesDict <: AbstractDict{Int,Float64} end
+Base.length(::LooseValuesDict) = 1
+Base.iterate(::LooseValuesDict, i=1) = iterate((1 => 1,), i)
+Base.get(::LooseValuesDict, k, default) = k == 1 ? 1 : default
+
+struct MissingValuesDict <: AbstractDict{Int,Union{Missing,Int}} end
+Base.length(::MissingValuesDict) = 1
+Base.iterate(::MissingValuesDict, i=1) = iterate((1 => missing,), i)
+
+@testset "Dictionaries whose values aren't of the declared type" begin
+    d = LooseValuesDict()
+    @test (1 => 1.0) in d
+    @test !((1 => 2.0) in d)
+    @test in(1 => 1.0, d, isequal)
+    for b in (ImmutableDict(1 => 1.0), Dict(1 => 1.0)), eq in (==, isequal)
+        @test eq(d, b)
+        @test eq(b, d)
+    end
+    @test d != ImmutableDict(1 => 2.0)
+    @test ismissing(d == ImmutableDict(1 => missing))
+    @test ismissing(MissingValuesDict() == ImmutableDict(1 => 1))
+    @test !isequal(MissingValuesDict(), ImmutableDict(1 => 1))
+end
+
+struct MissingInside; x; end
+Base.:(==)(a::MissingInside, b::MissingInside) = a.x == b.x
+Base.isequal(a::MissingInside, b::MissingInside) = isequal(a.x, b.x)
+
+@testset "Equality with an ImmutableDict on the right if a value has missing in it" begin
+    for v in ((missing,), (1, (missing,)), (a=missing,), [missing], Any[missing], 1 => missing,
+              MissingInside(missing), Dict(1 => missing))
+        r = ImmutableDict(:k => v)
+        for l in (Dict(:k => v), Base.PersistentDict(:k => v), r)
+            @test ismissing(l == r)
+            @test ismissing(r == l)
+            @test isequal(l, r) && isequal(r, l)
+        end
+    end
+    l = Base.PersistentDict(:k => (missing, 1), :l => (missing, 1))
+    r(p) = ImmutableDict(ImmutableDict{Symbol,Any}(), :k => (missing, 1), p)
+    @test (l == r(:l => (missing, 2))) === false
+    @test (l == r(:l => (1, 1))) === missing
+    @test (l == r(:m => (missing, 1))) === false
+end
+
+@testset "Inferring equality with an ImmutableDict on the right" begin
+    for V in (Int, Float64, String, Union{Int,String}, Tuple{Int,Symbol}, Tuple{Vararg{Int}}, Vector{Int})
+        I = Base.ImmutableDict{Symbol,V}
+        @test Base.infer_return_type(==, Tuple{IdDict{Symbol,V},I}) === Bool
+        # Without `missing` in either value type the result is a Bool, also for an abstract type.
+        D = AbstractDict{Symbol,V}
+        @test Base.infer_return_type(==, Tuple{D,I}) === Bool
+        @test Base.infer_return_type(isequal, Tuple{D,I}) === Bool
+        M = AbstractDict{Symbol,Union{Missing,V}}
+        @test Base.infer_return_type(==, Tuple{M,I}) === Union{Missing,Bool}
+    end
+end
+
+@testset "Ordered integer bindings need no set of visited keys" begin
+    for ks in (1:4096, 4096:-1:1)
+        a = Base.ImmutableDict{Int,Int}()
+        for k in ks
+            a = Base.ImmutableDict(a, k => k)
+        end
+        b = Dict(k => k for k in ks)
+        c = sizehint!(Dict{Int,Float64}(), 8192)
+        @test a == b
+        @test (@allocated a == b) < 512
+        merge!(c, a)
+        @test (@allocated merge!(c, a)) < 4096
+        @test c == b
+    end
+end
+
+struct CountedValue; calls::Base.RefValue{Int}; end
+struct CountedKey; i::Int; calls::Base.RefValue{Int}; end
+Base.hash(k::CountedKey, h::UInt) = (k.calls[] += 1; hash(k.i, h))
+Base.isequal(k::CountedKey, l::CountedKey) = isequal(k.i, l.i)
+Base.isequal(k::Int, l::CountedKey) = isequal(k, l.i)
+Base.isequal(k::CountedKey, l::Int) = isequal(k.i, l)
+Base.convert(::Type{Int}, k::CountedKey) = k.i
+Base.convert(::Type{Int}, x::CountedValue) = (x.calls[] += 1; 7)
+@testset "merge an ImmutableDict by the rule of the target" begin
+    d = foldl(Base.ImmutableDict, (1 => 7, 1.0 => 8, 1 => 9, "a" => 1); init=Base.ImmutableDict{Any,Int}())
+    for h in (merge!(IdDict{Any,Int}(), d), mergewith!(+, IdDict{Any,Int}(), d), copy!(IdDict{Any,Int}(), d))
+        @test h[1] == 9 && h[1.0] == 8 && length(h) == 3
+    end
+    for h in (merge!(Dict{Any,Int}(), d), merge(Dict{Any,Int}(), d), mergewith!(+, Dict{Any,Int}(), d), copy!(Dict{Any,Int}(), d), Dict{Any,Int}(d), Dict(d))
+        @test h[1] == h[1.0] == 9 && length(h) == 2
+    end
+    @test mergewith!(+, IdDict{Any,Int}(1 => 1), d)[1] == 10
+    calls = Ref(0)
+    c = foldl(Base.ImmutableDict, (1 => 3, 2 => CountedValue(calls), 1 => 4); init=Base.ImmutableDict{Int,Any}())
+    @test Dict{Int,Int}(c) == Dict(1 => 4, 2 => 7) && calls[] == 1
+    # Only the converted key is hashed
+    calls[] = 0
+    c = foldl(Base.ImmutableDict, [CountedKey(i, calls) => i for i in (1, 2, 3)]; init=Base.ImmutableDict{CountedKey,Int}())
+    @test Dict{Int,Int}(c) == Dict(1 => 1, 2 => 2, 3 => 3) && calls[] == 0
+    @test length(Dict{CountedKey,Int}(c)) == 3 && calls[] == 3
+    c = Base.ImmutableDict(Base.ImmutableDict{Any,Int}(), 1 => 1, 1.0 => 2, CountedKey(1, calls) => 3)
+    @test Dict{Int,Int}(c) == Dict(1 => 3)
 end

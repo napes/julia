@@ -61,6 +61,11 @@ _Set(itr, ::HasEltype) = Set{eltype(itr)}(itr)
 function _Set(itr, ::EltypeUnknown)
     T = @default_eltype(itr)
     (isconcretetype(T) || T === Union{}) || return grow_to!(Set{T}(), itr)
+    # Keep T for an empty generator. If a constructor can unwrap, grow
+    # from the first value instead of converting it back to T.
+    if itr isa Generator && itr.f isa Type && _constructor_eltype(itr) !== T
+        return grow_to!(Set{T}(), itr)
+    end
     return Set{T}(itr)
 end
 
@@ -88,6 +93,17 @@ function show(io::IO, s::Set)
 end
 
 isempty(s::Set) = isempty(s.dict)
+Iterators._emptied(x::Union{Dict,Set}) = isempty(x) # provisional, crutcher/verne#3614
+Iterators._quiet(::Union{Dict,Set}) = true
+Iterators._countable(::ImmutableDict) = true
+Iterators._still(x::Union{SubArray,ReshapedArray}) = Iterators._still(x.parent)
+# Asking whether an element of a view is assigned would read the view's indices, which can be of a type of one's own.
+Iterators._has_undefined(x::SubArray, n) = Iterators._still(x) && (!_plain_indices(parentindices(x)) || Iterators._is_undefined(x, n))
+Iterators._has_undefined(x::ReshapedArray, n) = Iterators._still(x) && Iterators._is_undefined(x, n)
+_plain_indices(is::Tuple) = all(i -> i isa Union{Int,Array{Int},UnitRange{Int},OneTo{Int},StepRange{Int,Int},Slice}, is)
+Iterators._still(x::Union{KeySet,ValueIterator}) = Iterators._still(x.dict)
+Iterators._still(::Union{StepRangeLen,LinRange,SubString{String}}) = true
+_bit_scalar_test(::Fix2{typeof(in),<:Set{<:_BitScalar}}) = true
 length(s::Set)  = length(s.dict)
 in(x, s::Set) = haskey(s.dict, x)
 
@@ -163,7 +179,9 @@ end
 
 delete!(s::Set, x) = (delete!(s.dict, x); s)
 
-copy(s::Set) = copymutable(s)
+# Share one method to keep copy inferable through union and symdiff
+# for an abstract set, alongside the methods for BitSet and IdSet.
+copy(s::Union{Set,KeySet}) = copymutable(s)
 
 copymutable(s::Set{T}) where {T} = Set{T}(s)
 # Set is the default mutable fall-back
@@ -235,6 +253,9 @@ function unique(itr)
     y = iterate(itr)
     y === nothing && return T[]
     x, i = y
+    if itr isa Generator && itr.f isa Type
+        T = _constructor_eltype(itr)
+    end
     S = typeof(x)
     R = isconcretetype(T) ? T : S
     return _unique_from(itr, R[x], Set{R}((x,)), i)
@@ -260,6 +281,81 @@ _unique_from(itr, out, seen, i) = unique_from(itr, out, seen, i)
 end
 
 unique(r::AbstractRange) = allunique(r) ? r : oftype(r, r[begin]:r[begin])
+_unique_singleton(r::LinRange) = _linrange_of_one(r, r.start)
+function _unique_singleton(r::StepRangeLen{T}) where T
+    # Use the rounded element as in first(r):first(r). Conversion of a
+    # decimal to a twice-precision range also restores the low part.
+    a = first(r)
+    if (r isa StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}} ||
+            (T <: Union{Float16,Float32} && r.ref isa Float64)) && isfinite(a)
+        t = a:a
+        s = typeof(r)(t.ref, oftype(r.step, t.step), 1)
+    else
+        ref = r.ref isa T && T <: AbstractFloat ? a : r.ref
+        # Keep the rounded element also where the reference is of a wider type.
+        if a isa IEEEFloat && isfinite(a) && (r.ref isa IEEEFloat ||
+                r.ref isa BitInteger && isinteger(a) && typemin(r.ref) <= a <= typemax(r.ref))
+            ref = oftype(r.ref, a)
+        end
+        s = typeof(r)(ref, oftype(r.step, 1), 1)
+    end
+    # A unit step can flip the sign of zero at the reference.
+    return isequal(a, first(s)) ? s : typeof(r)(r.ref, r.step, 1)
+end
+
+# Hash the concrete values produced by indexing even when the declared
+# element type is abstract. Reconstruct candidates in the original type.
+_unique_values(r) = invoke(unique, Tuple{Any}, r)
+function _unique_values(r::StepRangeLen{AbstractFloat,T,T,L}) where {T<:IEEEFloat,L<:BitInteger}
+    isconcretetype(T) || return invoke(unique, Tuple{Any}, r)
+    s = StepRangeLen{T,T,T,L}(r.ref, r.step, r.len, r.offset)
+    return invoke(unique, Tuple{Any}, s)
+end
+function unique(r::_RoundedRange)
+    _range_step_only(r) && return invoke(unique, Tuple{AbstractRange}, r)
+    (length(r) <= 1 || !iszero(Sort._order_step(r))) && return r
+    _constant_range(r) && return _unique_singleton(r)
+    r isa _FloatRatioRange && allunique(r) && return r # an element may be out of reach
+    v = _unique_values(r)
+    length(v) == length(r) && return r
+    # A shorter range can have a different rounding pattern. Only
+    # compress it if it reproduces every distinct value in order.
+    return _unique_range(r, v)::typeof(r)
+end
+
+function _unique_range(r::LinRange, v)
+    s = isone(length(v)) ? _linrange_of_one(r, first(v)) : typeof(r)(first(v), last(v), length(v))
+    return isequal(s, v) ? s : r
+end
+
+function _unique_range(r::StepRangeLen{T}, v) where T
+    n = length(v)
+    n == 1 && T <: IEEEFloat && r.step isa IEEEFloat && iszero(step(r)) && return _unique_singleton(r)
+    # Discard repeats at the ends without changing the arithmetic at
+    # the reference. An infinite step or a signed zero needs its offset.
+    s = typeof(r)(r.ref, r.step, n, min(n, r.offset))
+    isequal(s, v) && return s
+    if n > 1
+        # Repeats may occur on both sides. Keep the reference at
+        # the position of its rounded element in the shorter sequence.
+        k = findfirst(isequal(r[r.offset]), v)
+        if k !== nothing
+            t = typeof(r)(r.ref, r.step, n, k)
+            isequal(t, v) && return t
+        end
+        if r isa StepRangeLen{T,T,T} && T <: Union{IEEEFloat,BigFloat} && isconcretetype(T)
+            if n == 2 && isinf(r.ref) && (isnan(v[1]) || isnan(v[2]))
+                # A finite step may overflow at a distant index. Put
+                # the NaN at zero displacement from an infinite step.
+                u = isnan(v[1]) ? typeof(r)(r.ref, r.ref, n) : typeof(r)(r.ref, -r.ref, n, n)
+            else
+                u = typeof(r)(v[1], v[2] - v[1], n)
+            end
+            isequal(u, v) && return u
+        end
+    end
+    return r
+end
 
 """
     unique(f, itr)
@@ -513,9 +609,14 @@ false
 ```
 """
 function allunique(C)
-    if haslength(C)
+    _may_stop_early(C) && Iterators._capped(C, 1) && return true
+    if _sure_length(C)
         length(C) < 2 && return true
-        length(C) < 32 && return _indexed_allunique(collect(C))
+        if length(C) < 32
+            # Keep small inputs hash-free. A constructor may unwrap its argument.
+            itr = C isa Generator && C.f isa Type ? Generator(x -> C.f(x), C.iter) : C
+            return _indexed_allunique(collect(itr))
+        end
     end
     return _hashed_allunique(C)
 end
@@ -523,9 +624,9 @@ end
 allunique(f, xs) = allunique(Generator(f, xs))
 
 function _hashed_allunique(C)
-    seen = Set{@default_eltype(C)}()
+    seen = Set{@default_eltype(C, false)}()
     x = iterate(C)
-    if haslength(C) && length(C) > 1000
+    if _sure_length(C) && length(C) > 1000
         for _ in OneTo(1000)
             v, s = something(x)
             in!(v, seen) && return false
@@ -544,6 +645,52 @@ end
 allunique(::Union{Set,BitSet,Dict,KeySet{<:Any,<:Dict}}) = true
 
 allunique(r::AbstractRange) = !iszero(step(r)) || length(r) <= 1
+# With a machine length and IEEE elements we can test uniqueness without
+# a hash table. Each new extreme is distinct. Only a reversal of direction
+# can put a value strictly inside the interval already visited.
+function _distinct_rounded(r, n::BitInteger)
+    i = oneunit(n)
+    lo = hi = unsafe_getindex(r, i)
+    # Both counters advance by one up to n, with no increment past n.
+    @assume_effects :terminates_locally while i < n
+        i += oneunit(i)
+        x = unsafe_getindex(r, i)
+        if isless(x, lo)
+            lo = x
+        elseif isless(hi, x)
+            hi = x
+        elseif isequal(x, lo) || isequal(x, hi)
+            return false
+        else
+            # Integer displacements can wrap, and then most elements get here.
+            r isa StepRangeLen{<:IEEEFloat,<:Union{IEEEFloat,BitInteger},<:BitInteger} &&
+                return _none_seen_twice(r)
+            j = oneunit(i)
+            while j < i
+                isequal(x, unsafe_getindex(r, j)) && return false
+                j += oneunit(j)
+            end
+        end
+    end
+    return true
+end
+
+# Only for numbers of machine types: reading and hashing them neither throws nor has effects.
+@assume_effects :foldable :nothrow function _none_seen_twice(r)
+    seen = Set{eltype(r)}()
+    return all(x -> !in!(x, seen), r)
+end
+
+function allunique(r::_RoundedRange)
+    length(r) <= 1 && return true
+    _range_step_only(r) && return invoke(allunique, Tuple{AbstractRange}, r)
+    _constant_range(r) && return false
+    if length(r) isa BitInteger && (eltype(r) <: IEEEFloat ||
+            r isa StepRangeLen{AbstractFloat,<:IEEEFloat,<:IEEEFloat})
+        return !iszero(Sort._order_step(r; scan=false)) || _distinct_rounded(r, length(r))
+    end
+    return !iszero(Sort._order_step(r)) || _hashed_allunique(r)
+end
 
 # ncodeunits is O(1) and bounds character count; match StridedArray's short cutoff.
 function allunique(s::AbstractString)
@@ -646,7 +793,8 @@ true
 ```
 """
 function allequal(itr)
-    if haslength(itr)
+    _may_stop_early(itr) && Iterators._capped(itr, 1) && return true
+    if _sure_length(itr)
         length(itr) <= 1 && return true
     end
     pl = Iterators.peel(itr)
@@ -658,6 +806,68 @@ end
 allequal(c::Union{Set,BitSet,Dict,KeySet{<:Any,<:Dict}}) = length(c) <= 1
 
 allequal(r::AbstractRange) = iszero(step(r)) || length(r) <= 1
+# A machine rational displacement is exact up to its conversion to
+# the float type. For a positive denominator, conversion and addition are
+# monotone at a finite reference. A product or 0 * (1//0) can fail.
+# In that case the predicates retain their step-only answers.
+const _FloatRatioRange = StepRangeLen{T,R,Rational{S},L} where {T<:IEEEFloat,S<:BitSigned,L<:BitInteger64,R<:IEEEFloat}
+function _ratio_point(r::_FloatRatioRange{T,S}, i::Integer) where {T,S}
+    try
+        if S !== Int128 && r.offset isa Unsigned && max(i, r.offset) <= typemax(Int64) &&
+                (i < r.offset || r.step.num < 0) && !iszero(r.step.den)
+            # Such a displacement, or its product with the step, is negative.
+            return convert(T, r.ref + (i % Int64 - r.offset % Int64) * r.step)
+        end
+        return unsafe_getindex(r, i)
+    catch
+        return nothing
+    end
+end
+function issorted(r::_FloatRatioRange)
+    # A Float16 displacement can overflow and cancel an infinite
+    # reference. NaNs then occupy one end of the range.
+    if length(r) > 1 && !isfinite(r.ref)
+        a, b = _ratio_point(r, 1), _ratio_point(r, length(r))
+        a !== nothing && b !== nothing && return !isless(b, a)
+    end
+    length(r) <= 1 && return true
+    # An infinite step gives a NaN at the reference, which sorts last.
+    # Shorter fractions keep their step-only answer.
+    r.step isa Rational{Int128} && isfinite(r.ref) && iszero(denominator(r.step)) && return r.offset == length(r)
+    return numerator(r.step) >= 0 || allequal(r)
+end
+function allequal(r::_FloatRatioRange)
+    (length(r) <= 1 || iszero(r.step)) && return true
+    a, b = _ratio_point(r, 1), _ratio_point(r, length(r))
+    return a !== nothing && isequal(a, b)
+end
+function allunique(r::_FloatRatioRange)
+    n = length(r)
+    n <= 1 && return true
+    iszero(r.step) && return false
+    a, b = _ratio_point(r, 1), _ratio_point(r, n)
+    a === nothing && return true
+    # Equal elements can come before one that can't be computed.
+    b !== nothing && r.ref isa eltype(r) && Sort._ratio_separated(r, max(abs(a), abs(b))) && return true
+    # Only adjacent elements can start a run of ties.
+    i = oneunit(n)
+    @assume_effects :terminates_locally while i < n
+        i += oneunit(i)
+        b = _ratio_point(r, i)
+        b === nothing && return true
+        isequal(a, b) && return false
+        a = b
+    end
+    return true
+end
+
+function allequal(r::_RoundedRange)
+    length(r) <= 1 && return true
+    _range_step_only(r) && return invoke(allequal, Tuple{AbstractRange}, r)
+    _monotone_rounded(r) && return isequal(first(r), last(r))
+    _constant_range(r) && return true
+    return iszero(Sort._order_step(r; scan=false)) && Sort._range_pairs(isequal, r, length(r))
+end
 
 allequal(f, xs) = allequal(Generator(f, xs))
 
@@ -933,6 +1143,12 @@ end
 
 ### replace! for AbstractArray
 
+# The indices of `A` alone may be of a kind that `res` doesn't take. But their order says which
+# elements a `count` reaches.
+function _replace_indices(res, A)
+    is = eachindex(A)
+    return res === A || axes(res) == axes(A) && eltype(is) <: Union{Int,CartesianIndex} ? is : eachindex(res, A)
+end
 function _replace!(new::Callable, res::AbstractArray, A::AbstractArray, count::Int)
     c = 0
     if count >= length(A) # simpler loop allows for SIMD
@@ -943,14 +1159,14 @@ function _replace!(new::Callable, res::AbstractArray, A::AbstractArray, count::I
                 @inbounds A[i] = y
             end
         else
-            for i in eachindex(A)
+            for i in _replace_indices(res, A)
                 @inbounds Ai = A[i]
                 y = new(Ai)
                 @inbounds res[i] = y
             end
         end
     else
-        for i in eachindex(A)
+        for i in _replace_indices(res, A)
             @inbounds Ai = A[i]
             if c < count
                 y = new(Ai)

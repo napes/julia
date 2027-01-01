@@ -50,6 +50,9 @@ macro _boundscheck() Expr(:boundscheck) end
 # with ambiguities by defining a few common and critical operations
 # (and these don't need the extra convert code)
 getproperty(x::Module, f::Symbol) = (@inline; getglobal(x, f))
+# A program can specialize getproperty for its own type objects. Read fields
+# of DataType, Union and UnionAll with getfield in Base, especially in
+# methods that promise the compiler they cannot throw or have side effects.
 getproperty(x::Type, f::Symbol) = (@inline; getfield(x, f))
 setproperty!(x::Type, f::Symbol, v) = error("setfield! fields of Types should not be changed")
 setproperty!(x::Array, f::Symbol, v) = error("setfield! fields of Array should not be changed")
@@ -218,7 +221,7 @@ include("options.jl")
 function Core.kwcall(kwargs::NamedTuple, ::typeof(invoke), f, T, args...)
     @inline
     # prepend kwargs and f to the invoke from the user
-    T = rewrap_unionall(Tuple{Core.Typeof(kwargs), Core.Typeof(f), (unwrap_unionall(T)::DataType).parameters...}, T)
+    T = rewrap_unionall(Tuple{Core.Typeof(kwargs), Core.Typeof(f), getfield(unwrap_unionall(T)::DataType, :parameters)...}, T)
     return invoke(Core.kwcall, T, kwargs, f, args...)
 end
 # invoke does not have its own call cache, but kwcall for invoke does
@@ -233,7 +236,7 @@ end
 function Core._hasmethod(@nospecialize(f), @nospecialize(t)) # this function has a special tfunc (TODO: make this a Builtin instead like applicable)
     Core.@nospecializeinfer
     @noinline
-    tt = rewrap_unionall(Tuple{Core.Typeof(f), (unwrap_unionall(t)::DataType).parameters...}, t)
+    tt = rewrap_unionall(Tuple{Core.Typeof(f), getfield(unwrap_unionall(t)::DataType, :parameters)...}, t)
     return Core._hasmethod(tt)
 end
 

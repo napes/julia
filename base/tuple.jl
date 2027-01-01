@@ -294,27 +294,41 @@ function eltype(t::Type{<:Tuple})
     end
 end
 function _compute_eltype(@nospecialize t)
-    @_total_meta
-    has_free_typevars(t) && return Any
-    t´ = unwrap_unionall(t)
-    # Given t = Tuple{Vararg{S}} where S<:Real, the various
-    # unwrapping/wrapping/va-handling here will return Real
-    if t´ isa Union
-        return promote_typejoin(_compute_eltype(rewrap_unionall(t´.a, t)),
-                                _compute_eltype(rewrap_unionall(t´.b, t)))
-    end
-    p = (t´::DataType).parameters
-    length(p) == 0 && return Union{}
-    elt = rewrap_unionall(unwrapva(p[1]), t)
-    elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
-    r = elt
-    for i in 2:length(p)
-        r === Any && return r # if we've already reached Any, it can't widen any more
-        elt = rewrap_unionall(unwrapva(p[i]), t)
-        elt isa Type || return Union{} # Tuple{2} is legal as a Type, but the eltype is Union{} since it is uninhabited
-        r = promote_typejoin(elt, r)
-    end
+    @_foldable_meta
+    r = _try_compute_eltype(t)
+    r isa Type || throw(r)
     return r
+end
+
+# With --check-bounds=no the compiler can evaluate only nonthrowing calls.
+# Include the recursive union case in that call. Leave any error, including
+# a failed DataType assertion, for the caller to throw.
+function _try_compute_eltype(@nospecialize t)
+    @_foldable_meta
+    try
+        has_free_typevars(t) && return Any
+        t´ = unwrap_unionall(t)
+        # Given t = Tuple{Vararg{S}} where S<:Real, the various
+        # unwrapping/wrapping/va-handling here will return Real
+        if t´ isa Union
+            return promote_typejoin(_compute_eltype(rewrap_unionall(getfield(t´, :a), t)),
+                                    _compute_eltype(rewrap_unionall(getfield(t´, :b), t)))
+        end
+        p = getfield(t´::DataType, :parameters)
+        r = Union{}
+        for i in 1:length(p)
+            r === Any && return r # if we've already reached Any, it can't widen any more
+            elt = unwrapva(p[i])
+            # A value parameter makes the tuple uninhabited and cannot be wrapped in UnionAll.
+            elt isa Union{Type, TypeVar} || return Union{}
+            elt = rewrap_unionall(elt, t)
+            elt isa Type || return Union{} # also tells inference that the result is a type
+            r = i == 1 ? elt : promote_typejoin(elt, r)
+        end
+        return r
+    catch e
+        return e
+    end
 end
 
 # key/val types
@@ -392,7 +406,7 @@ end
 function _front_type(@nospecialize T::Type{<:Tuple})
     @_foldable_meta
     (T isa DataType && !isvatuple(T)) || return Tuple
-    params = (T::DataType).parameters
+    params = getfield(T::DataType, :parameters)
     return Tuple{params[1:(length(params)::Int - 1)]...}
 end
 
@@ -458,21 +472,27 @@ fill_to_length(t::Tuple{}, val, ::Val{2}) = (val, val)
 function tuple_type_tail(T::Type)
     @_foldable_meta # TODO: this method is wrong (and not :foldable)
     if isa(T, UnionAll)
-        return UnionAll(T.var, tuple_type_tail(T.body))
+        return UnionAll(getfield(T, :var), tuple_type_tail(getfield(T, :body)))
     elseif isa(T, Union)
-        return Union{tuple_type_tail(T.a), tuple_type_tail(T.b)}
+        return Union{tuple_type_tail(getfield(T, :a)), tuple_type_tail(getfield(T, :b))}
     else
-        T.name === Tuple.name || throw(MethodError(tuple_type_tail, (T,)))
-        if isvatuple(T) && length(T.parameters) == 1
-            va = unwrap_unionall(T.parameters[1])::Core.TypeofVararg
+        T isa DataType && getfield(T, :name) === typename(Tuple) || throw(MethodError(tuple_type_tail, (T,)))
+        params = getfield(T, :parameters)
+        if isvatuple(T) && length(params) == 1
+            va = unwrap_unionall(params[1])::Core.TypeofVararg
             (isdefined(va, :N) && isa(va.N, Int)) || return T
             return Tuple{Vararg{va.T, va.N-1}}
         end
-        return Tuple{argtail(T.parameters...)...}
+        return Tuple{argtail(params...)...}
     end
 end
 
-(::Type{T})(x::Tuple) where {T<:Tuple} = x isa T ? x : convert(T, x)  # still use `convert` for tuples
+function (::Type{T})(x::Tuple) where {T<:Tuple}
+    x isa T && return x
+    y = convert(T, x)  # still use `convert` for tuples
+    # For `NTuple` or `Tuple{Type{Int},Int}`, `convert` can give a tuple that isn't a `T`.
+    return isconcretetype(T) ? y::T : y
+end
 
 Tuple(x::Ref) = tuple(getindex(x))  # faster than iterator for one element
 Tuple(x::Array{T,0}) where {T} = tuple(getindex(x))

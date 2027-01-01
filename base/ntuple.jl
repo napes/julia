@@ -77,7 +77,7 @@ end
     M > N && throw(ArgumentError(LazyString("input tuple of length ", M, ", requested ", N)))
     if @generated
         quote
-            (t..., $(fill(:val, (_N::Int) - length(t.parameters))...))
+            (t..., $(fill(:val, (_N::Int) - length(getfield(t, :parameters)))...))
         end
     else
         (t..., fill(val, N-M)...)

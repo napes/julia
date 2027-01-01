@@ -412,7 +412,7 @@ function get_oc_code_rt(passed_interp, oc::Core.OpaqueClosure, types, optimize::
     if isa(m, Method)
         if isdefined(m, :source)
             if optimize
-                tt = Tuple{typeof(oc.captures), to_tuple_type(types).parameters...}
+                tt = Tuple{typeof(oc.captures), getfield(to_tuple_type(types), :parameters)...}
                 mi = specialize_method(m, tt, Core.svec())
                 interp = invoke_interp_compiler(passed_interp, :_default_interp, m.primary_world)
                 code = invoke_interp_compiler(passed_interp, :typeinf_code, interp, mi, optimize)
@@ -422,7 +422,7 @@ function get_oc_code_rt(passed_interp, oc::Core.OpaqueClosure, types, optimize::
                 error("inference not successful")
             else
                 code = uncompressed_ir(m)
-                return Pair{CodeInfo, Any}(code, typeof(oc).parameters[2])
+                return Pair{CodeInfo, Any}(code, getfield(typeof(oc), :parameters)[2])
             end
         else
             # OC constructed from optimized IR
@@ -536,14 +536,14 @@ end
 
 function _builtin_return_type(passed_interp, interp,
                               @nospecialize(f::Core.Builtin), @nospecialize(types))
-    argtypes = Any[to_tuple_type(types).parameters...]
+    argtypes = Any[getfield(to_tuple_type(types), :parameters)...]
     rt = invoke_interp_compiler(passed_interp, :builtin_tfunction, interp, f, argtypes, nothing)
     return invoke_interp_compiler(passed_interp, :widenconst, rt)
 end
 
 function _builtin_effects(passed_interp, interp,
                           @nospecialize(f::Core.Builtin), @nospecialize(types))
-    argtypes = Any[to_tuple_type(types).parameters...]
+    argtypes = Any[getfield(to_tuple_type(types), :parameters)...]
     rt = invoke_interp_compiler(passed_interp, :builtin_tfunction, interp, f, argtypes, nothing)
     return invoke_interp_compiler(passed_interp, :builtin_effects,
         invoke_interp_compiler(passed_interp, :typeinf_lattice, interp),
@@ -1034,7 +1034,7 @@ this is a compiler-generated name. For explicitly-declared subtypes of
 `Function`, it is the name of the function's type.
 """
 function nameof(f::Function)
-    return typeof(f).name.singletonname
+    return getfield(typeof(f), :name).singletonname
 end
 
 function nameof(f::Core.IntrinsicFunction)
@@ -1126,7 +1126,7 @@ function hasmethod(f, t, kwnames::Tuple{Vararg{Symbol}}; world::UInt=get_world_c
     t = to_tuple_type(t)
     ft = Core.Typeof(f)
     u = unwrap_unionall(t)::DataType
-    tt = rewrap_unionall(Tuple{typeof(Core.kwcall), NamedTuple, ft, u.parameters...}, t)
+    tt = rewrap_unionall(Tuple{typeof(Core.kwcall), NamedTuple, ft, getfield(u, :parameters)...}, t)
     match = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tt, nothing, world)
     match === nothing && return false
     kws = ccall(:jl_uncompress_argnames, Array{Symbol,1}, (Any,), (match::Method).slot_syms)
@@ -1190,6 +1190,25 @@ function bodyfunction(basemethod::Method; world::UInt=get_world_counter())
         end
     end
     return nothing
+end
+
+# Whether `f` is true for a type that is in both signatures. An ambiguity in any such type is a real one.
+# If the intersection is wider than that, look at each member of the union that it can be, and at
+# smaller types, with one member of its upper bound for a variable.
+any_part_in_both(f::F, m1::Method, m2::Method) where {F} =
+    any_part_in_both(f, ccall(:jl_intersect_types, Any, (Any, Any), m1.sig, m2.sig), m1, m2)
+function any_part_in_both(f::F, @nospecialize(t), m1::Method, m2::Method) where {F}
+    if t isa Union
+        return any_part_in_both(f, getfield(t, :a), m1, m2) || any_part_in_both(f, getfield(t, :b), m1, m2)
+    end
+    t <: m1.sig && t <: m2.sig && return f(t)
+    t isa UnionAll || return false
+    var = getfield(t, :var)
+    var.lb === Bottom && var.ub isa Union || return false
+    for u in uniontypes(var.ub)
+        any_part_in_both(f, t{u}, m1, m2) && return true
+    end
+    return false
 end
 
 """
@@ -1282,6 +1301,8 @@ function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
         ti2 = typeintersect(m2.sig, m1.sig)
         if ti2 <: m1.sig && ti2 <: m2.sig
             ti = ti2
+        elseif any_part_in_both(inner, m1, m2) || any_part_in_both(inner, m2, m1)
+            return true
         elseif ti != ti2
             # TODO: this would be the more correct way to handle this case, but
             #       people complained so we don't do it
@@ -1291,7 +1312,7 @@ function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
             return false # report that the type system failed to decide if it was ambiguous by saying they definitely are not
         end
     end
-    inner(ti) || return false
+    any(inner, uniontypes(ti)) || return false
     # otherwise type-intersection reported an ambiguity we couldn't solve
     return true
 end

@@ -2,6 +2,26 @@
 
 using Test, Random, LinearAlgebra
 
+@testset "@view and @views don't use the program's length and +" begin
+    A = reshape(1:24, 2, 3, 4)
+    f(length, +) = (@views(A[(1,)..., end, end]), @view(A[(1, 2)..., end])[], @views(A[(1,)..., (2,)..., end]))
+    @test f(7, 7) == (A[1, 3, 4], A[1, 2, 4], A[1, 2, 4])
+    @test f(x -> 0, -) == f(7, 7)
+end
+
+@testset "@views evaluates indexed store RHS first" begin
+    a = [[0,0], [0,0]]
+    i = 1
+    @views a[i][end] = i = 2
+    @test a == [[0,0], [0,2]]
+    i = 1
+    @views a[1][(i=2; (1,))...] = i
+    # a splatted index runs before the value, with and without `@views`
+    @test a[1] == [2,0]
+    @views a[1][a[end][end]] = 3
+    @test a[1] == [2,3]
+end
+
 isdefined(Main, :StridedArrays) || @eval Main include("testhelpers/StridedArrays.jl")
 using .Main.StridedArrays
 
@@ -748,6 +768,41 @@ end
         @test x == [5,8,0,0]
         x[begin:end] .+= 1
         @test x == [6,9,1,1]
+        let v = [1, 2], I = [1]
+            v[I...] += (I[1] = 2)
+            @test v == [3, 2]
+        end
+        let v = [1, 2], I = Iterators.Stateful((1,))
+            v[I...] += 1
+            @test v == [2, 2]
+        end
+        let v = [1 2; 3 4], I = [1]
+            v[I..., (I[1] = 2; 1)] += 10
+            @test v == [1 2; 13 4]
+        end
+        let v = [1, 2], T = Int, i = 1
+            v[i]::T += (i = 2)
+            @test v == [3, 2]
+            @test_throws TypeError v[i]::Float64 += 10
+            @test v == [3, 2]
+        end
+        let v = [1, 2, 3]
+            v[begin:end-1]::SubArray .+= 2
+            @test v == [3, 4, 3]
+            v[begin]::Int += 10
+            v[end]::Int += 20
+            @test v == [13, 4, 23]
+        end
+        let a = [[1]], b = [[5]], dest = a
+            dest[(dest = b; 1)]::Vector{Int} .+= 2
+            @test (a, b) == ([[3]], [[5]])
+        end
+        let v = [5, 8]
+            v[1] ⊻= 3
+            @test v == [6, 8]
+            v[begin:end] .÷= 2
+            @test v == [3, 4]
+        end
         x[[begin,2,end]] .-= [1,2,3]
         @test x == [5,7,1,-2]
         @. x[[begin,2,end]] .+= [1,2,3]
@@ -928,6 +983,31 @@ end
             end
         end
     end
+end
+
+@testset "A colon spans the intermediate view, not the whole parent axis" begin
+    M = reshape(collect(1:20), 4, 5)
+    r = Base.IdentityUnitRange(2:3)
+    A = view(M, r, :)
+    x = view(A, :, 1)
+    @test axes(x) == (r,)
+    @test (x[2], x[3]) == (2, 3)
+    @test eachcol(A)[2][2] == 6
+    GC.@preserve M begin
+        @test pointer(A, CartesianIndex(2, 1)) == pointer(M, 2)
+        @test pointer(x, CartesianIndex(3)) == pointer(M, 3)
+    end
+    @test eachrow(view(M, :, r))[2][2] == 6
+    @test view(A, :, :)[3] == A[2, 2]
+    @test view(view(M, Base.IdentityUnitRange(Base.OneTo(2)), :), :, :)[3] == M[1, 2]
+    @test view(view(A, :, :), :, :)[3] == A[2, 2]
+    L = view(M, LinearIndices((r,)), :)
+    @test view(L, :, 1)[2] == view(L, :, :)[1] == 2
+    @test view(L, :, :)[3] == 6
+    F = view(M, Base.IdentityUnitRange(Base.OneTo(4)), :)
+    @test eachindex(view(F, :, :), vec(M)) == Base.OneTo(20)
+    x[3] = 42
+    @test M[:, 1] == [1, 2, 42, 4]
 end
 
 @testset "issue #29608; contiguousness" begin
@@ -1180,6 +1260,28 @@ end
 end
 
 @test @views quote var"begin" + var"end" end isa Expr
+
+module SplatIndexBounds
+using Test
+mutable struct Dest
+    indices::Tuple
+end
+Base.firstindex(::Dest, d) = d + 10
+Base.lastindex(::Dest, d) = d + 20
+Base.setindex!(a::Dest, v, i...) = (a.indices = i; a)
+Base.getindex(::Dest, i...) = i
+
+@testset "begin and end after splats use the indexing interface" begin
+    a = Dest(())
+    @views a[(1,)..., begin] = 7
+    @test a.indices == a[1, begin] == (1,12)
+    a[()..., begin, (2,3)..., end] = 8
+    @test a.indices == (11,2,3,24)
+    @test a[(1,2)..., begin, end] == (1,2,13,24)
+    @views a[(1,)..., (2,3)..., begin, end] = 9
+    @test a.indices == (1,2,3,14,25)
+end
+end
 
 @testset "@views handling of assignment" begin
     @test @macroexpand(@views x[a:b] = c) == :(x[a:b] = c)

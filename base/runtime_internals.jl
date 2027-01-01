@@ -232,17 +232,18 @@ function binding_module(m::Module, s::Symbol)
     return unsafe_pointer_to_objref(p)::Module
 end
 
-const _NAMEDTUPLE_NAME = NamedTuple.body.body.name
+const _NAMEDTUPLE_NAME = typename(NamedTuple)
 
 function _fieldnames(@nospecialize t)
-    if t.name === _NAMEDTUPLE_NAME
-        if t.parameters[1] isa Tuple
-            return t.parameters[1]
+    if getfield(t, :name) === _NAMEDTUPLE_NAME
+        names = getfield(t, :parameters)[1]
+        if names isa Tuple
+            return names
         else
             throw(ArgumentError("type does not have definite field names"))
         end
     end
-    return t.name.names
+    return getfield(t, :name).names
 end
 
 # N.B.: Needs to be synced with julia.h
@@ -286,7 +287,7 @@ is_some_binding_imported(kind::UInt8) = is_some_explicit_imported(kind) || kind 
 is_some_cyclic_imported(kind::UInt8) = (kind == PARTITION_KIND_CYCLIC_EXPLICIT || kind == PARTITION_KIND_CYCLIC_IMPORTED)
 # A binding that is known to have no value
 is_some_guard(kind::UInt8) = (kind == PARTITION_KIND_GUARD || kind == PARTITION_KIND_FAILED || kind == PARTITION_KIND_UNDEF_CONST || is_some_cyclic_imported(kind))
-# A global variable: accessed through the binding's own value slot (typed, or `Any` if weakly declared).
+# A global variable: accessed through its current value slot (typed, or `Any` if weakly declared).
 is_some_global(kind::UInt8) = (kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED)
 
 function lookup_binding_partition(world::UInt, b::Core.Binding)
@@ -491,7 +492,7 @@ julia> nameof(Foo.S{T} where T)
 :S
 ```
 """
-nameof(t::DataType) = t.name.name
+nameof(t::DataType) = getfield(t, :name).name
 nameof(t::UnionAll) = nameof(unwrap_unionall(t))::Symbol
 
 """
@@ -513,7 +514,7 @@ julia> parentmodule(Foo.Int)
 Foo
 ```
 """
-parentmodule(t::DataType) = t.name.module
+parentmodule(t::DataType) = getfield(t, :name).module
 parentmodule(t::UnionAll) = parentmodule(unwrap_unionall(t))
 
 """
@@ -554,8 +555,9 @@ function isconst(@nospecialize(t::Type), s::Int)
     # TODO: what to do for `Union`?
     isa(t, DataType) || return false # uncertain
     ismutabletype(t) || return true # immutable structs are always const
-    1 <= s <= length(t.name.names) || return true # OOB reads are "const" since they always throw
-    constfields = t.name.constfields
+    tn = getfield(t, :name)
+    1 <= s <= length(tn.names) || return true # OOB reads are "const" since they always throw
+    constfields = tn.constfields
     constfields === C_NULL && return false
     s -= 1
     return unsafe_load(Ptr{UInt32}(constfields), 1 + s÷32) & (1 << (s%32)) != 0
@@ -578,8 +580,9 @@ function isfieldatomic(@nospecialize(t::Type), s::Int)
     # TODO: what to do for `Union`?
     isa(t, DataType) || return false # uncertain
     ismutabletype(t) || return false # immutable structs are never atomic
-    1 <= s <= length(t.name.names) || return false # OOB reads are not atomic (they always throw)
-    atomicfields = t.name.atomicfields
+    tn = getfield(t, :name)
+    1 <= s <= length(tn.names) || return false # OOB reads are not atomic (they always throw)
+    atomicfields = tn.atomicfields
     atomicfields === C_NULL && return false
     s -= 1
     return unsafe_load(Ptr{UInt32}(atomicfields), 1 + s÷32) & (1 << (s%32)) != 0
@@ -647,7 +650,7 @@ struct DataTypeLayout
 end
 
 function DataTypeLayout(dt::DataType)
-    layout = dt.layout::Ptr{Cvoid}
+    layout = getfield(dt, :layout)::Ptr{Cvoid}
     layout == C_NULL && throw(UndefRefError())
     return unsafe_load(convert(Ptr{DataTypeLayout}, layout))
 end
@@ -796,13 +799,13 @@ FieldDesc(fd::FieldDescStorage{T}) where {T} =
 struct DataTypeFieldDesc
     dt::DataType
     function DataTypeFieldDesc(dt::DataType)
-        dt.layout == C_NULL && throw(UndefRefError())
+        getfield(dt, :layout) == C_NULL && throw(UndefRefError())
         new(dt)
     end
 end
 
 function getindex(dtfd::DataTypeFieldDesc, i::Int)
-    layout_ptr = convert(Ptr{DataTypeLayout}, dtfd.dt.layout)
+    layout_ptr = convert(Ptr{DataTypeLayout}, getfield(dtfd.dt, :layout))
     fd_ptr = layout_ptr + Core.sizeof(DataTypeLayout)
     layout = unsafe_load(layout_ptr)
     fielddesc_type = (layout.flags >> 1) & 3
@@ -844,9 +847,7 @@ true
 !!! compat "Julia 1.5"
     This function requires at least Julia 1.5.
 """
-ismutable(@nospecialize(x)) = (@_total_meta; (typeof(x).name::Core.TypeName).flags & 0x2 == 0x2)
-# The type assertion above is required to fix some invalidations.
-# See also https://github.com/JuliaLang/julia/issues/52134
+ismutable(@nospecialize(x)) = (@_total_meta; ismutabletypename(getfield(typeof(x), :name)))
 
 """
     ismutabletype(T)::Bool
@@ -862,7 +863,7 @@ function ismutabletype(@nospecialize t)
     @_total_meta
     t = unwrap_unionall(t)
     # TODO: what to do for `Union`?
-    return isa(t, DataType) && ismutabletypename(t.name)
+    return isa(t, DataType) && ismutabletypename(getfield(t, :name))
 end
 
 ismutabletypename(tn::Core.TypeName) = tn.flags & 0x2 == 0x2
@@ -870,7 +871,7 @@ ismutabletypename(tn::Core.TypeName) = tn.flags & 0x2 == 0x2
 # instances hold data that the Julia-visible fields do not describe (C-only fields after
 # them, an opaque layout, or trailing variable-sized data), so only the runtime can allocate
 # them (`Expr(:new)` throws)
-datatype_hashiddenfields(dt::DataType) = (@_total_meta; dt.name.flags & 0x8 == 0x8)
+datatype_hashiddenfields(dt::DataType) = (@_total_meta; getfield(dt, :name).flags & 0x8 == 0x8)
 
 """
     isstructtype(T)::Bool
@@ -899,7 +900,7 @@ function isprimitivetype(@nospecialize t)
     t = unwrap_unionall(t)
     # TODO: what to do for `Union`?
     isa(t, DataType) || return false
-    return (t.flags & 0x0080) == 0x0080
+    return (getfield(t, :flags) & 0x0080) == 0x0080
 end
 
 """
@@ -926,7 +927,7 @@ julia> isbitstype(Complex)
 false
 ```
 """
-isbitstype(@nospecialize t) = (@_total_meta; isa(t, DataType) && (t.flags & 0x0008) == 0x0008)
+isbitstype(@nospecialize t) = (@_total_meta; isa(t, DataType) && (getfield(t, :flags) & 0x0008) == 0x0008)
 
 """
     isbits(x)
@@ -997,9 +998,9 @@ julia> isdispatchtuple(Tuple{Type})
 false
 ```
 """
-isdispatchtuple(@nospecialize(t)) = (@_total_meta; isa(t, DataType) && (t.flags & 0x0004) == 0x0004)
+isdispatchtuple(@nospecialize(t)) = (@_total_meta; isa(t, DataType) && (getfield(t, :flags) & 0x0004) == 0x0004)
 
-datatype_ismutationfree(dt::DataType) = (@_total_meta; (dt.flags & 0x0100) == 0x0100)
+datatype_ismutationfree(dt::DataType) = (@_total_meta; (getfield(dt, :flags) & 0x0100) == 0x0100)
 
 """
     Base.ismutationfree(T)
@@ -1018,13 +1019,13 @@ function ismutationfree(@nospecialize(t))
         T = type_parameter(t)
         return isa(T, Type) && ismutationfree(typeof(T))
     elseif isa(t, Union)
-        return ismutationfree(t.a) && ismutationfree(t.b)
+        return ismutationfree(getfield(t, :a)) && ismutationfree(getfield(t, :b))
     end
     # TypeVar, etc.
     return false
 end
 
-datatype_isidentityfree(dt::DataType) = (@_total_meta; (dt.flags & 0x0200) == 0x0200)
+datatype_isidentityfree(dt::DataType) = (@_total_meta; (getfield(dt, :flags) & 0x0200) == 0x0200)
 
 """
     Base.isidentityfree(T)
@@ -1041,7 +1042,7 @@ function isidentityfree(@nospecialize(t))
         T = type_parameter(t)
         return isa(T, Type) && isidentityfree(typeof(T))
     elseif isa(t, Union)
-        return isidentityfree(t.a) && isidentityfree(t.b)
+        return isidentityfree(getfield(t, :a)) && isidentityfree(getfield(t, :b))
     end
     # TypeVar, etc.
     return false
@@ -1168,7 +1169,7 @@ julia> isconcretetype(Tuple{T} where T<:Int)
 false
 ```
 """
-isconcretetype(@nospecialize(t)) = (@_total_meta; isa(t, DataType) && (t.flags & 0x0002) == 0x0002)
+isconcretetype(@nospecialize(t)) = (@_total_meta; isa(t, DataType) && (getfield(t, :flags) & 0x0002) == 0x0002)
 
 """
     isabstracttype(T)
@@ -1198,7 +1199,7 @@ function isabstracttype(@nospecialize(t))
     t = unwrap_unionall(t)
     isType(t) && return true
     # TODO: what to do for `Union`?
-    return isa(t, DataType) && (t.name.flags & 0x1) == 0x1
+    return isa(t, DataType) && (getfield(t, :name).flags & 0x1) == 0x1
 end
 
 function is_datatype_layoutopaque(dt::DataType)
@@ -1230,9 +1231,12 @@ smallest such type or one close to it.
 A special case where exact behavior is guaranteed: when `T <: S`,
 `typeintersect(S, T) == T == typeintersect(T, S)`.
 """
-typeintersect(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_intersection, Any, (Any, Any), a::Type, b::Type))
+typeintersect(@nospecialize(a), @nospecialize(b)) = _typeintersect(a::Type, b::Type)
+# apart from the assertions above, which can throw: `--check-bounds=no` only folds what doesn't
+_typeintersect(@nospecialize(a::Type), @nospecialize(b::Type)) = (@_total_meta; ccall(:jl_type_intersection, Any, (Any, Any), a, b))
 
-morespecific(@nospecialize(a), @nospecialize(b)) = (@_total_meta; ccall(:jl_type_morespecific, Cint, (Any, Any), a::Type, b::Type) != 0)
+morespecific(@nospecialize(a), @nospecialize(b)) = _morespecific(a::Type, b::Type)
+_morespecific(@nospecialize(a::Type), @nospecialize(b::Type)) = (@_total_meta; ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0)
 morespecific(a::Method, b::Method) = ccall(:jl_method_morespecific, Cint, (Any, Any), a, b) != 0
 
 """
@@ -1280,7 +1284,9 @@ julia> structinfo(Base.Filesystem.StatStruct)
 !!! compat "Julia 1.13"
     Specifying the field by name rather than index requires Julia 1.13 or later.
 """
-fieldoffset(x::DataType, idx::Integer) = (@_foldable_meta; ccall(:jl_get_field_offset, Csize_t, (Any, Cint), x, idx))
+fieldoffset(x::DataType, idx::Integer) = _fieldoffset(x, cconvert(Cint, idx)::Cint)
+# The conversion can run a method of the program, or read a `BigInt`, so it stays outside of the mark.
+_fieldoffset(x::DataType, idx::Cint) = (@_foldable_meta; ccall(:jl_get_field_offset, Csize_t, (Any, Cint), x, idx))
 fieldoffset(x::DataType, name::Symbol) = fieldoffset(x, fieldindex(x, name))
 fieldoffset(x::Core.TypeEgal, idx::Union{Integer,Symbol}) = fieldoffset(typeof(type_parameter(x)), idx)
 
@@ -1384,8 +1390,10 @@ function argument_datatypename(@nospecialize t)
 end
 
 function datatype_fieldcount(t::DataType)
-    if t.name === _NAMEDTUPLE_NAME
-        names, types = t.parameters[1], t.parameters[2]
+    tn = getfield(t, :name)
+    if tn === _NAMEDTUPLE_NAME
+        params = getfield(t, :parameters)
+        names, types = params[1], params[2]
         if names isa Tuple
             return length(names)
         end
@@ -1396,23 +1404,23 @@ function datatype_fieldcount(t::DataType)
     elseif isabstracttype(t)
         return nothing
     end
-    if t.name === Tuple.name
+    if tn === typename(Tuple)
         isvatuple(t) && return nothing
-        return length(t.types)
+        return length(getfield(t, :types))
     end
     # Equivalent to length(t.types), but `t.types` is lazy and we do not want
     # to be forced to compute it.
-    return length(t.name.names)
+    return length(tn.names)
 end
 
 function _typename_noerror(@nospecialize(t))
     t = unwrap_unionall(t)
     if t isa DataType
-        return t.name
+        return getfield(t, :name)
     elseif t isa Union
-        aname = _typename_noerror(t.a)
+        aname = _typename_noerror(getfield(t, :a))
         aname === nothing && return nothing
-        bname = _typename_noerror(t.b)
+        bname = _typename_noerror(getfield(t, :b))
         return aname === bname ? aname : nothing
     end
     return nothing
@@ -1437,9 +1445,9 @@ function _fieldindex_noerror(@nospecialize(t), name::Symbol)
     t = unwrap_unionall(t)
     if t isa Union
         _typename_noerror(t) === nothing && return nothing
-        aidx = _fieldindex_noerror(t.a, name)
+        aidx = _fieldindex_noerror(getfield(t, :a), name)
         aidx === nothing && return nothing
-        bidx = _fieldindex_noerror(t.b, name)
+        bidx = _fieldindex_noerror(getfield(t, :b), name)
         return aidx === bidx ? aidx : nothing
     elseif t isa DataType
         return fieldindex(t, name, false)
@@ -1452,9 +1460,9 @@ function _fieldcount_noerror(@nospecialize(t))
     t = unwrap_unionall(t)
     if t isa Union
         _typename_noerror(t) === nothing && return nothing
-        acount = _fieldcount_noerror(t.a)
+        acount = _fieldcount_noerror(getfield(t, :a))
         acount === nothing && return nothing
-        bcount = _fieldcount_noerror(t.b)
+        bcount = _fieldcount_noerror(getfield(t, :b))
         return acount === bcount ? acount : nothing
     elseif t === Union{}
         return 0
@@ -1547,7 +1555,7 @@ function to_tuple_type(@nospecialize(t))
         t = Tuple{t...}
     end
     if isa(t, Type) && t <: Tuple
-        for p in (unwrap_unionall(t)::DataType).parameters
+        for p in getfield(unwrap_unionall(t)::DataType, :parameters)
             if isa(p, Core.TypeofVararg)
                 p = unwrapva(p)
             end
@@ -1567,7 +1575,7 @@ function signature_type(@nospecialize(f), @nospecialize(argtypes))
     # constructed by `jl_inst_arg_tuple_type`.
     ft = Core.Typeof(f)
     u = unwrap_unionall(argtypes)::DataType
-    return rewrap_unionall(Tuple{ft, u.parameters...}, argtypes)
+    return rewrap_unionall(Tuple{ft, getfield(u, :parameters)...}, argtypes)
 end
 
 """
@@ -1578,8 +1586,8 @@ Type{} signatures to TypeEgal{} to handle precompile statements emitted by previ
 versions of Julia that lacked `TypeEgal`.
 """
 function hint_call_signature(@nospecialize(sig::Type))
-    (isa(sig, DataType) && sig.name === Tuple.name) || return sig
-    params = sig.parameters
+    (isa(sig, DataType) && getfield(sig, :name) === typename(Tuple)) || return sig
+    params = getfield(sig, :parameters)
     newparams = nothing
     for i = 1:length(params)
         p = params[i]
@@ -1760,7 +1768,14 @@ function MethodList(mt::Core.MethodTable)
     visit(mt) do m
         push!(ms, m)
     end
-    return MethodList(ms, Any.name)
+    return MethodList(ms, getfield(Any, :name))
+end
+
+# A signature covered jointly by several methods is still callable by invoke.
+# Ask jl_matching_methods to keep it when enumerating the table.
+function _method_table(@nospecialize(tt), tn::Core.TypeName, mod, world::UInt)
+    ms = _methods_by_ftype(tt, -2, world)::Vector{Any}
+    return matches_to_methods(ms, tn, mod)
 end
 
 function matches_to_methods(ms::Array{Any,1}, tn::Core.TypeName, mod)
@@ -1795,8 +1810,12 @@ function methods(@nospecialize(f), @nospecialize(t),
                  mod::Union{Tuple{Module},AbstractArray{Module},AbstractSet{Module},Nothing}=nothing)
     world = get_world_counter()
     world == typemax(UInt) && error("code reflection cannot be used from generated functions")
-    ms = _methods(f, t, -1, world)::Vector{Any}
-    return matches_to_methods(ms, typeof(f).name, mod)
+    tt = signature_type(f, t)
+    if tt === Tuple{Core.Typeof(f), Vararg}
+        return _method_table(tt, getfield(typeof(f), :name), mod, world)
+    end
+    ms = _methods_by_ftype(tt, -1, world)::Vector{Any}
+    return matches_to_methods(ms, getfield(typeof(f), :name), mod)
 end
 methods(@nospecialize(f), @nospecialize(t), mod::Module) = methods(f, t, (mod,))
 
@@ -1807,7 +1826,7 @@ function methods_including_ambiguous(@nospecialize(f), @nospecialize(t))
     min = RefValue{UInt}(typemin(UInt))
     max = RefValue{UInt}(typemax(UInt))
     ms = _methods_by_ftype(tt, nothing, -1, world, true, min, max, Ptr{Int32}(C_NULL))::Vector{Any}
-    return matches_to_methods(ms, typeof(f).name, nothing)
+    return matches_to_methods(ms, getfield(typeof(f), :name), nothing)
 end
 
 function methods(@nospecialize(f),
@@ -1818,12 +1837,12 @@ end
 
 # low-level method lookup functions used by the compiler
 
-unionlen(@nospecialize(x)) = x isa Union ? unionlen(x.a) + unionlen(x.b) : 1
+unionlen(@nospecialize(x)) = x isa Union ? unionlen(getfield(x, :a)) + unionlen(getfield(x, :b)) : 1
 
 function _uniontypes(@nospecialize(x), ts::Array{Any,1})
     if x isa Union
-        _uniontypes(x.a, ts)
-        _uniontypes(x.b, ts)
+        _uniontypes(getfield(x, :a), ts)
+        _uniontypes(getfield(x, :b), ts)
     else
         push!(ts, x)
     end
@@ -1922,6 +1941,7 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     # For now, only handle the (common, generated by the frontend case) that the
     # generator only has one method
     generator = method.generator
+    generator isa Core.GeneratedWithReturnType && (generator = generator.generator)
     firstarg = if isa(generator, Core.GeneratedFunctionStub)
         1
     elseif isdefinedglobal(Base, :SyntaxGeneratedFunctionStub) &&
@@ -1942,7 +1962,8 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     nslots = ccall(:jl_ir_nslots, Int, (Any,), code)
     at = unwrap_unionall(atype)
     at isa DataType || return false
-    (nslots >= firstarg + length(sparams) + length(at.parameters)) || return false
+    params = getfield(at, :parameters)
+    (nslots >= firstarg + length(sparams) + length(params)) || return false
 
     for i = 1:nsparams
         if isa(sparams[i], SimpleVector)
@@ -1954,7 +1975,7 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
     nargs = Int(method.nargs)
     non_va_args = method.isva ? nargs - 1 : nargs
     for i = 1:non_va_args
-        if !isdispatchelem(at.parameters[i])
+        if !isdispatchelem(params[i])
             if (ast_slotflag(code, firstarg + i + nsparams) & SLOT_USED) != 0
                 return false
             end
@@ -1964,8 +1985,8 @@ function may_invoke_generator(method::Method, @nospecialize(atype), sparams::Sim
         # If the va argument is used, we need to ensure that all arguments that
         # contribute to the va tuple are dispatch elements
         if (ast_slotflag(code, firstarg + nargs + nsparams) & SLOT_USED) != 0
-            for i = (non_va_args+1):length(at.parameters)
-                if !isdispatchelem(at.parameters[i])
+            for i = (non_va_args+1):length(params)
+                if !isdispatchelem(params[i])
                     return false
                 end
             end
@@ -1981,7 +2002,7 @@ function subst_trivial_bounds(@nospecialize(atype))
     if !isa(atype, UnionAll)
         return atype
     end
-    v = atype.var
+    v = getfield(atype, :var)
     if isconcretetype(v.ub) || v.lb === v.ub
         subst = try
             atype{v.ub}
@@ -1993,7 +2014,7 @@ function subst_trivial_bounds(@nospecialize(atype))
             return subst_trivial_bounds(subst)
         end
     end
-    return UnionAll(v, subst_trivial_bounds(atype.body))
+    return UnionAll(v, subst_trivial_bounds(getfield(atype, :body)))
 end
 
 # If removing trivial vars from atype results in an equivalent type, use that

@@ -485,6 +485,12 @@ module IteratorsMD
     iterate(iter::CartesianIndices{0}, done::Bool=false) = done ? nothing : (CartesianIndex(), true)
 
     size(iter::CartesianIndices) = map(length, iter.indices)
+    # The product of nonempty axis lengths can wrap to zero.
+    @inline Base.isempty(iter::CartesianIndices) = mapreduce(isempty, |, iter.indices; init=false)
+    Base._length_can_wrap(::CartesianIndices) = true
+    # Test a drop against the individual dimensions, even when their product wraps.
+    Iterators._has_at_most(xs::CartesianIndices, n) = Iterators._has_at_most(Iterators.product(xs.indices...), n)
+    Base._past_prefix(c::CartesianIndices{1}, n, x) = iszero(n) ? !isempty(c) : x != last(c)
 
     # make CartesianIndices a multidimensional range
     Base.step(iter::CartesianIndices) = CartesianIndex(map(step, iter.indices))
@@ -716,6 +722,10 @@ end  # IteratorsMD
 
 
 using .IteratorsMD
+
+# the matrix below also takes linear indices, but they are no keys of these pairs
+get(v::Iterators.Pairs{<:CartesianIndex,<:Any,<:AbstractArray}, key::Integer, default) = default
+get(f::Callable, v::Iterators.Pairs{<:CartesianIndex,<:Any,<:AbstractArray}, key::Integer) = f()
 
 # from genericmemory.jl:
 ## generate vararg methods for atomic indexing
@@ -1162,7 +1172,10 @@ _indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
 _indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
 # For ranges, it's relatively cheap to construct the intersection
 @inline function _indicesmightoverlap(A::Tuple{AbstractRange, Vararg{Any}}, B::Tuple{AbstractRange, Vararg{Any}})
-    !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
+    # Put a unit range second: if it is first, the result is ascending, and `intersect` throws
+    # for a step of `typemin`, which cannot be negated.
+    overlap = A[1] isa AbstractUnitRange ? intersect(B[1], A[1]) : intersect(A[1], B[1])
+    !isempty(overlap) ? _indicesmightoverlap(tail(A), tail(B)) : false
 end
 # But in the common AbstractUnitRange case, there's an even faster shortcut
 @inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange, Vararg{Any}}, B::Tuple{AbstractUnitRange, Vararg{Any}})
@@ -1620,22 +1633,6 @@ fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}, Varar
 end
 
 ## isassigned
-
-@generated function isassigned(B::BitArray, I_0::Int, I::Int...)
-    N = length(I)
-    quote
-        @nexprs $N d->(I_d = I[d])
-        stride = 1
-        index = I_0
-        @nexprs $N d->begin
-            l = size(B,d)
-            stride *= l
-            @boundscheck 1 <= I_{d-1} <= l || return false
-            index += (I_d - 1) * stride
-        end
-        return isassigned(B, index)
-    end
-end
 
 @propagate_inbounds isassigned(A::AbstractArray, i::CartesianIndex) = isassigned(A, Tuple(i)...)
 @propagate_inbounds function isassigned(A::AbstractArray, i::Union{Integer, CartesianIndex}...)

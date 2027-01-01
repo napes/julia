@@ -832,6 +832,21 @@ function test_cat(::Type{TestAbstractArray})
     @test @inferred(cat(As...; dims=Val(3))) == zeros(2, 2, 2)
     cat3v(As) = cat(As...; dims=Val(3))
     @test @inferred(cat3v(As)) == zeros(2, 2, 2)
+    @test cat(1, 2; dims=Iterators.Stateful(1:2)) == [1 0; 0 2]
+    @test cat(1, 2; dims=Iterators.Stateful([2, 1, 2])) == [1 0; 0 2]
+    @test_throws ArgumentError cat(1, 2; dims=Iterators.Stateful([2, 0]))
+    let dims = Iterators.Stateful([2, 0, 1])
+        @test_throws ArgumentError cat(1, 2; dims)
+        @test collect(dims) == [1] # reading stops at the refused one
+        @test_throws ArgumentError cat(1, 2; dims=Iterators.countfrom(0))
+    end
+    ds = (x for (x, _) in zip([1 2], [3 4 5]))
+    @test cat(1, 2; dims=ds) == [1 0; 0 2]
+    r = Base.StepRangeLen{Int}(1, 1 + 0im, 2)
+    @test cat(1, 2; dims=(i for i in r)) == [1 0; 0 2]
+    genblocks(a) = cat(a, a; dims=(d for d in 1:2))
+    @test @inferred(genblocks([1;;])) == [1 0; 0 1]
+    @test cat(1, 2; dims=Iterators.Stateful([1, 2, 1, 3])) == cat(1, 2; dims=(1, 2, 3))
     @test @inferred(cat(As...; dims=Val((1,2)))) == zeros(4, 4)
 
     r = rand(Float32, 56, 56, 64, 1);
@@ -1758,6 +1773,83 @@ using Base: typed_hvncat
     @test_throws DimensionMismatch [zeros(1, 0) zeros(1,0);;; zeros(0,0) zeros(0, 0)]
 end
 
+struct StackGrid <: AbstractMatrix{Int}
+    sizes::Vector{Int}
+    id::Int
+end
+Base.size(g::StackGrid) = (push!(g.sizes, g.id); (1, 2))
+Base.axes(::StackGrid) = (Base.OneTo(1), Base.OneTo(2))
+Base.getindex(g::StackGrid, i::Int, j::Int) = 10g.id + j
+
+@testset "stack avoids a redundant size check on later arrays" begin
+    calls = Int[]
+    a, b = StackGrid(calls, 1), StackGrid(calls, 2)
+    @test stack((a,b)) == reshape([11,12,21,22],1,2,2)
+    # With --check-bounds=yes, copying each slice checks its bounds and so asks its size twice more.
+    @test calls == (Base.JLOptions().check_bounds == 1 ? [1, 1, 1, 1, 1, 2, 2, 2, 2] : [1, 1, 1, 2, 2])
+end
+
+struct CopyStackSlice
+    k::Int
+end
+Base.IteratorSize(::Type{CopyStackSlice}) = Base.HasShape{1}()
+Base.eltype(::Type{CopyStackSlice}) = Int
+Base.axes(::CopyStackSlice) = (Base.OneTo(2),)
+Base.size(::CopyStackSlice) = (2,)
+Base.length(::CopyStackSlice) = 2
+function Base.copyto!(B::AbstractArray, off::Integer, x::CopyStackSlice)
+    B[off] = 10x.k + 1
+    B[off+1] = 10x.k + 2
+    B
+end
+
+# A slice with a copyto! of its own, which need not iterate
+struct CopySlice
+    v::Vector{Int}
+end
+Base.IteratorSize(::Type{CopySlice}) = Base.HasShape{1}()
+Base.size(s::CopySlice) = size(s.v)
+Base.axes(s::CopySlice) = axes(s.v)
+Base.length(s::CopySlice) = length(s.v)
+Base.eltype(::Type{CopySlice}) = Int
+Base.iterate(::CopySlice, st...) = error("iterate should not be called")
+Base.copyto!(dest::AbstractArray, off::Integer, s::CopySlice) = copyto!(dest, off, s.v)
+
+@testset "stack uses the copyto! of a slice" begin
+    a, b = CopySlice([1, 2]), CopySlice([3, 4])
+    @test stack([a, b]) == stack((a, b)) == stack(Any[a, b]) == stack([a, b]; dims=2) == [1 3; 2 4]
+    @test stack(identity, [a, b]) == [1 3; 2 4]
+    @test stack(Any[a, (3, 4), [5, 6], (x for x in 7:8)]) == [1 3 5 7; 2 4 6 8]
+end
+
+@testset "stack of shaped slices with only copyto!" begin
+    xs = (CopyStackSlice(1), CopyStackSlice(2))
+    @test stack(xs) == [11 21; 12 22]
+    @test stack(xs; dims=2) == [11 21; 12 22]
+end
+
+# This vector allocates a matrix when given its axes separately.
+struct StackFlags <: AbstractVector{Bool} end
+Base.size(::StackFlags) = (3,)
+Base.axes(::StackFlags) = (Base.IdentityUnitRange(2:4),)
+Base.getindex(a::StackFlags, i::Int) = (checkbounds(a, i); isodd(i))
+Base.similar(::StackFlags, ::Type{Bool}, rows::Base.IdentityUnitRange, cols::Base.OneTo) =
+    view(BitMatrix(undef, last(rows), length(cols)), rows, :)
+
+struct StackScalar <: AbstractArray{Bool,0} end
+Base.size(::StackScalar) = ()
+Base.getindex(::StackScalar) = true
+Base.similar(::StackScalar, ::Type{Bool}) = BitArray(undef, ())
+
+@testset "stack with a custom similar method" begin
+    @test stack(fill(StackScalar())) isa BitArray{0}
+    for dims in ((:), 2)
+        flags = stack((StackFlags(), StackFlags()); dims)
+        @test axes(flags) == (2:4, 1:2)
+        @test collect(flags) == Bool[0 0; 1 1; 0 0]
+    end
+end
+
 @testset "stack" begin
     # Basics
     for args in ([[1, 2]], [1:2, 3:4], [[1 2; 3 4], [5 6; 7 8]],
@@ -1812,6 +1904,12 @@ end
     @test stack([(a=1,b=2), (c=3,d=4)]; dims=2) == [1 3; 2 4]
     @test stack((x/y for x in 1:3) for y in 4:5) == (1:3) ./ (4:5)'
     @test stack((x/y for x in 1:3) for y in 4:5; dims=1) == (1:3)' ./ (4:5)
+    # The length of an iterator slice need not be an Int.
+    for T in (UInt, Int128)
+        slice = (i for i in T(1):T(3))
+        @test stack((slice, slice)) == [1 1; 2 2; 3 3]
+        @test stack((slice, slice); dims=2) == [1 1; 2 2; 3 3]
+    end
 
     # Exotic
     ips = ((Iterators.product([i,i^2], [2i,3i,4i], 1:4)) for i in 1:5)
@@ -1841,6 +1939,11 @@ end
         stack(xr; dims)
         @test_skip 8.1e6 > @allocated stack(xr; dims)
     end
+
+    # No axes on the element or the outer iterator
+    @test stack(3) == fill(3)
+    @test stack(fill(1.5)) == fill(1.5)
+    @test stack(fill(fill(3))) == fill(3)
 
     # Mismatched sizes
     @test_throws DimensionMismatch stack([1:2, 1:3])
@@ -2411,4 +2514,11 @@ end
     P = PermutedDimsArray(collect(reshape(1:6, 2, 3)), (2, 1))
     @test map(identity, reshape(P, 2, 3)) isa Matrix{Int}
     @test map(identity, reshape(P, 6)) isa Vector{Int}
+end
+
+@testset "cat names the dimensions as they were given" begin
+    # crutcher/verne#4077
+    for d in (Set([0]), (0,), [0, 1], 0)
+        @test_throws "but got $d" cat([1], [2]; dims=d)
+    end
 end

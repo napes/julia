@@ -49,12 +49,43 @@ function iterate(g::Generator, s...)
     return (g.f(y[1]), y[2])
 end
 
+# A filtered generator with a flat pattern can pass an immutable record
+# straight through. Its positional fields are already the values needed by
+# both consumers. Other inputs can have state, so unpack them exactly once.
+struct _Unpack{F}
+    pack::F
+end
+import Core: _unpack
+_unpack(f, iter) = Generator(_Unpack(f), iter)
+_is_packed_record(x) = x isa Union{Tuple, NamedTuple, Pair}
+(u::_Unpack)(x) = _is_packed_record(x) ? x : u.pack(x)
+
+function iterate(g::Generator{I,<:_Unpack}, s...) where I
+    @inline
+    item = iterate(g.iter, s...)
+    item === nothing && return nothing
+    item = item::Tuple{Any,Any}
+    # Reuse the state pair too. Reconstructing it can allocate when
+    # the iterator's element type is abstract.
+    _is_packed_record(item[1]) && return item
+    return (g.f.pack(item[1]), item[2])
+end
+
 length(g::Generator) = length(g.iter)
 size(g::Generator) = size(g.iter)
 axes(g::Generator) = axes(g.iter)
 ndims(g::Generator) = ndims(g.iter)
 keys(g::Generator) = keys(g.iter)
-last(g::Generator) = g.f(last(g.iter))
+# Ranges and index arrays can report endpoints even when they have no elements.
+function _check_endpoint(itr)
+    if itr isa Union{AbstractRange,LinearIndices,CartesianIndices} && isempty(itr)
+        itr isa AbstractRange || throw(BoundsError(itr))
+        throw(ArgumentError("collection must be non-empty"))
+    end
+    return itr
+end
+_lastelt(itr) = last(_check_endpoint(itr))
+last(g::Generator) = g.f(_lastelt(g.iter))
 isempty(g::Generator) = isempty(g.iter)
 isdone(g::Generator, state...) = isdone(g.iter, state...)
 

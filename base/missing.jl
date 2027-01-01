@@ -234,8 +234,12 @@ struct SkipMissing{T}
     x::T
 end
 IteratorSize(::Type{<:SkipMissing}) = SizeUnknown()
+_maybe_once(itr::SkipMissing) = _maybe_once(itr.x)
+_stream_order(itr::SkipMissing) = _stream_order(itr.x)
 IteratorEltype(::Type{SkipMissing{T}}) where {T} = IteratorEltype(T)
 eltype(::Type{SkipMissing{T}}) where {T} = nonmissingtype(eltype(T))
+Iterators._again(x::SkipMissing, s, whole) = Iterators._again(x.x, s, true) # provisional, crutcher/verne#3614
+Iterators._emptied(x::SkipMissing) = Iterators._emptied(x.x)
 
 function iterate(itr::SkipMissing, state...)
     y = iterate(itr.x, state...)
@@ -249,11 +253,35 @@ function iterate(itr::SkipMissing, state...)
     item, state
 end
 
+# Filter the reversed iteration. Indexing the source need not return its
+# iterated element (for example, pairs yields key => value).
+iterate(r::Iterators.Reverse{<:SkipMissing}) = _iterate_reverse(skipmissing(_reverse_source(r.itr.x)))
+iterate(::Iterators.Reverse{<:SkipMissing}, (itr, state)) = _iterate_reverse(itr, state)
+function _iterate_reverse(itr, state...)
+    y = iterate(itr, state...)
+    return y === nothing ? nothing : (y[1], (itr, y[2]))
+end
+_reverse_source(x) = Iterators.reverse(x)
+# Ranges with the minimum signed step cannot negate it. Walk the indices.
+_reverse_source(x::AbstractRange) = Iterators.Reverse(x)
+last(itr::SkipMissing) = first(Iterators.reverse(itr))
+Iterators._from_end(x::SkipMissing) = Iterators._from_end(x.x)
+
 IndexStyle(::Type{<:SkipMissing{T}}) where {T} = IndexStyle(T)
 eachindex(itr::SkipMissing) =
     Iterators.filter(i -> !ismissing(@inbounds(itr.x[i])), eachindex(itr.x))
 keys(itr::SkipMissing) =
     Iterators.filter(i -> !ismissing(@inbounds(itr.x[i])), keys(itr.x))
+# The fallback zips `keys(itr)` with `itr`. That is right only if the source gives its values,
+# and in the order of its keys. A dictionary gives pairs.
+pairs(itr::SkipMissing) = Generator(i -> i => @inbounds(itr[i]), keys(itr))
+pairs(itr::SkipMissing{<:Union{AbstractArray,Tuple,AbstractString}}) = Generator(=>, keys(itr), itr)
+# The lengths of both are unknown, but they are equal. `findlast` needs this.
+function Iterators.reverse(z::Iterators.Zip{<:Tuple{Iterators.Filter,SkipMissing{<:Union{AbstractArray,Tuple,AbstractString}}}})
+    ks, itr = z.is
+    ks === keys(itr) || return invoke(Iterators.reverse, Tuple{Iterators.Zip}, z)
+    return zip(Iterators.reverse(ks), Iterators.reverse(itr))
+end
 @propagate_inbounds function getindex(itr::SkipMissing, I...)
     v = itr.x[I...]
     ismissing(v) && throw(MissingException(LazyString("the value at index ", I, " is missing")))
@@ -267,10 +295,10 @@ function show(io::IO, s::SkipMissing)
 end
 
 # Optimized mapreduce implementation
-# The generic method is faster when !(eltype(A) >: Missing) since it does not need
-# additional loops to identify the two first non-missing values of each block
+# Only bypass ismissing for built-in scalars known never to be missing.
+# Other element types may define their own missing values.
 mapreduce(f, op, itr::SkipMissing{<:AbstractArray}) =
-    _mapreduce(f, op, IndexStyle(itr.x), eltype(itr.x) >: Missing ? itr : itr.x)
+    _mapreduce(f, op, IndexStyle(itr.x), eltype(itr.x) <: Union{Bool,BitInteger,IEEEFloat} ? itr.x : itr)
 
 function _mapreduce(f, op, ::IndexLinear, itr::SkipMissing{<:AbstractArray})
     A = itr.x

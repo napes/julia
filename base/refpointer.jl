@@ -97,6 +97,7 @@ end
 eltype(x::Type{<:Ref{T}}) where {T} = @isdefined(T) ? T : Any
 convert(::Type{Ref{T}}, x::Ref{T}) where {T} = x
 size(x::Ref) = ()
+size(x::Ref, d::Integer) = d < 1 ? throw(BoundsError()) : 1
 axes(x::Ref) = ()
 length(x::Ref) = 1
 isempty(x::Ref) = false

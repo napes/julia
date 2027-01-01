@@ -168,7 +168,7 @@ the MethodTable).
 macro max_methods(n::Int, fdef::Expr)
     1 <= n <= 255 || error("We must have that `1 <= max_methods <= 255`, but `max_methods = $n`.")
     (fdef.head === :function && length(fdef.args) == 1) || error("Second argument must be a function forward declaration")
-    return :(typeof($(esc(fdef))).name.max_methods = $(UInt8(n)))
+    return :(getfield(typeof($(esc(fdef))), :name).max_methods = $(UInt8(n)))
 end
 
 """
@@ -338,7 +338,7 @@ function show_error_hints(io, ex, args...)
                 # TODO: deal with handlers accepting different signatures?
                 @invokelatest handler(io, ex, args...)
             catch
-                tn = typeof(handler).name
+                tn = getfield(typeof(handler), :name)
                 ScopedValues.@with _hints_disabled => true begin
                     @error "Hint-handler $handler for $(ex_supertype) in $(tn.module) caused an error" exception=current_exceptions()
                 end
@@ -510,6 +510,9 @@ macro make_all_arithmetic_checked()
         Base.:(+)(x::Base.Int, y::Base.Int)                    = Base.Checked.checked_add(x, y)
         Base.:(+)(x::T, y::T) where {T<:Base.BitInteger}       = Base.Checked.checked_add(x, y)
         Base.:(*)(x::T, y::T) where {T<:Base.BitInteger}       = Base.Checked.checked_mul(x, y)
+        # int.jl specializes multiplication for 128-bit integers.
+        Base.:(*)(x::Base.Int128, y::Base.Int128)             = Base.Checked.checked_mul(x, y)
+        Base.:(*)(x::Base.UInt128, y::Base.UInt128)           = Base.Checked.checked_mul(x, y)
     end)
 end
 

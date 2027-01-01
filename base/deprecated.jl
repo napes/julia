@@ -323,7 +323,7 @@ end
 function depwarn_funcsym(@nospecialize(f))
     tn = argument_datatypename(Core.Typeof(f))
     # `jl_method_def` names methods `Any` if their callee has no type name (e.g. a `Union`)
-    tn === nothing && (tn = Any.name)
+    tn === nothing && (tn = getfield(Any, :name))
     return tn.singletonname
 end
 
@@ -449,9 +449,9 @@ getindex(match::Core.MethodMatch, field::Int) =
 tuple_type_head(T::Type) = fieldtype(T, 1)
 tuple_type_cons(::Type, ::Type{Union{}}) = Union{}
 @assume_effects :foldable tuple_type_cons(::Type{S}, ::Type{T}) where T<:Tuple where S =
-    Tuple{S, T.parameters...}
+    Tuple{S, getfield(T, :parameters)...}
 @assume_effects :foldable parameter_upper_bound(t::UnionAll, idx) =
-    rewrap_unionall((unwrap_unionall(t)::DataType).parameters[idx], t)
+    rewrap_unionall(getfield(unwrap_unionall(t)::DataType, :parameters)[idx], t)
 
 # these were internal functions, but some packages seem to be relying on them
 @deprecate cat_shape(dims, shape::Tuple{}, shapes::Tuple...) cat_shape(dims, shapes) false
@@ -658,7 +658,7 @@ end
         return Core.svec(type_parameter(x))
     elseif s === :name
         depwarn_if_not_pure("accessing `Type.name` is deprecated without replacement. If for detection, use `Base.isType(x)`.", :getproperty)
-        return Core.AnyType.name
+        return getfield(Core.AnyType, :name)
     elseif s === :hash
         depwarn_if_not_pure("accessing `Type.hash` is deprecated; use `Base._jl_type_hash(x)` instead", :getproperty)
         return reinterpret(Int32, UInt32(_jl_type_hash(x)))
@@ -668,7 +668,7 @@ end
 
 @noinline function typename(x::TypeEq)
     depwarn_if_not_pure("calling `typename` on `Type` is deprecated. If for detection, use `Base.isType(x)`.", :typename)
-    return Core.AnyType.name
+    return getfield(Core.AnyType, :name)
 end
 
 @noinline function nameof(x::TypeEq)
@@ -692,7 +692,7 @@ end
         return Core.svec(type_parameter(x))
     elseif s === :name
         depwarn_if_not_pure("accessing `Type.name` is deprecated without replacement. If for detection, use `Base.isType(x)`.", :getproperty)
-        return Core.AnyType.name
+        return getfield(Core.AnyType, :name)
     elseif s === :hash
         depwarn_if_not_pure("accessing `Type.hash` is deprecated; use `Base._jl_type_hash(x)` instead", :getproperty)
         return reinterpret(Int32, UInt32(_jl_type_hash(x)))
@@ -702,7 +702,7 @@ end
 
 @noinline function typename(x::Core.TypeEgal)
     depwarn_if_not_pure("calling `typename` on `Type` is deprecated. If for detection, use `Base.isType(x)`.", :typename)
-    return Core.AnyType.name
+    return getfield(Core.AnyType, :name)
 end
 
 @noinline function nameof(x::Core.TypeEgal)

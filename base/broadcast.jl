@@ -8,7 +8,8 @@ Module containing the broadcasting implementation.
 module Broadcast
 
 using .Base.Cartesian
-using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate
+using .Base: OneTo, tail, isoperator, promote_typejoin, promote_typejoin_union, unalias, negate, check_negated_step,
+    IEEEFloat, Fix1, Fix2
 import .Base: copy, copyto!, axes
 export broadcast, broadcast!, BroadcastStyle, broadcast_axes, broadcastable, dotview, @__dot__, BroadcastFunction
 
@@ -279,7 +280,12 @@ function _maxndims(Args::Type{<:Tuple{T,Vararg}}) where {T}
 end
 
 Base.size(bc::Broadcasted) = map(length, axes(bc))
+function Base.size(bc::Broadcasted, d::Integer)
+    s = size(bc)
+    return d <= length(s) ? s[d] : 1
+end
 Base.length(bc::Broadcasted) = prod(size(bc))
+Base.Iterators._again(::Broadcasted, s, whole) = true # provisional, crutcher/verne#3614
 
 function Base.iterate(bc::Broadcasted)
     iter = eachindex(bc)
@@ -746,6 +752,8 @@ _bc_eltype(bc::Broadcasted, i) = bc.f(_bc_eltypes(bc.args, i)...)
 # Tuples may have heterogenous eltypes across indices
 _bc_eltype(x::Number, i) = _broadcast_getindex(x, i)
 _bc_eltype(x::Tuple, i) = _broadcast_getindex(x, i)
+# This is exactly `T`, where `eltype(x)` allows any type that is `== T`
+_bc_eltype(x::Ref{Type{T}}, i) where {T} = _broadcast_getindex(x, i)
 # since this method only exists to be inferred, indexing x is never actually executed. the
 # inference barrier prevents recursion limiting, and ::eltype gives the desired result
 _bc_eltype(x, i) = _broadcast_getindex(Base.inferencebarrier(x), i)::eltype(x)
@@ -754,21 +762,26 @@ _bc_eltypes(args::Tuple, i) = (_bc_eltype(args[1], i), _bc_eltypes(tail(args), i
 _bc_eltypes(::Tuple{}, i) = ()
 
 function result_eltype(bc::Broadcasted)
+    # For a unary constructor on an array we can ask about the call
+    # directly, avoiding the method limit on a call inside _bc_eltype.
+    if bc.f isa Type && bc.args isa Tuple{Array}
+        return combine_eltypes(bc.f, bc.args)
+    end
     argtypes = Iterators.TupleOrBottom(typeof(bc), eltype(eachindex(bc)))
     argtypes === Union{} && return Union{}
     rettype = Base._return_type(_bc_eltype, argtypes)
     return promote_typejoin_union(rettype)
 end
 
-### this machinery is now dead code in Base, but several packages
-### reach into these internals so it's retained for convenience.
+# For empty results we can also infer each call separately, starting at the leaves.
 _broadcast_getindex_eltype(bc::Broadcasted) = combine_eltypes(bc.f, bc.args)
+_broadcast_getindex_eltype(x::Number) = typeof(x)
 _broadcast_getindex_eltype(A) = eltype(A)  # Tuple, Array, etc.
 
 eltypes(::Tuple{}) = Tuple{}
 eltypes(t::Tuple{Any}) = Iterators.TupleOrBottom(_broadcast_getindex_eltype(t[1]))
 eltypes(t::Tuple{Any,Any}) = Iterators.TupleOrBottom(_broadcast_getindex_eltype(t[1]), _broadcast_getindex_eltype(t[2]))
-eltypes(t::Tuple) = (TT = eltypes(tail(t)); TT === Union{} ? Union{} : Iterators.TupleOrBottom(_broadcast_getindex_eltype(t[1]), TT.parameters...))
+eltypes(t::Tuple) = (TT = eltypes(tail(t)); TT === Union{} ? Union{} : Iterators.TupleOrBottom(_broadcast_getindex_eltype(t[1]), getfield(TT, :parameters)...))
 
 # Inferred eltype of result of broadcast(f, args...)
 function combine_eltypes(f, args::Tuple)
@@ -958,7 +971,9 @@ const NonleafHandlingStyles = Union{DefaultArrayStyle,ArrayConflict}
     iter = eachindex(bc′)
     y = iterate(iter)
     if y === nothing
-        # if empty, take the ElType at face value
+        # Inference may give up on a nested call with many matching methods.
+        # Ask about the function directly only when there is no value to narrow with.
+        ElType === Any && return similar(bc′, combine_eltypes(bc.f, bc.args))
         return similar(bc′, ElType)
     end
     # Initialize using the first value
@@ -1172,68 +1187,198 @@ end
 end
 
 ## scalar-range broadcast operations ##
+# An integer can move the ends of a range past each other, where they wrap around.
+# An empty range stays empty. A range of integers narrower than Int that would lose
+# its elements is an error, since no range holds them; `(UInt(1):3) .- 2` is empty,
+# as it has always been. Only Base's ranges: another type may count the calls
+# (provisional, crutcher/verne#3652).
+const _MachineInteger = Union{Bool,Base.BitInteger}
+const _OwnUnitRange = Union{UnitRange{<:_MachineInteger},OneTo{<:_MachineInteger}}
+_keep_count(s, r) = s
+@inline function _keep_count(s::Union{UnitRange{<:Base.BitInteger},StepRange{<:Base.BitInteger}},
+                             r::Union{_OwnUnitRange,Base.IdentityUnitRange{<:_OwnUnitRange},Base.Slice{<:_OwnUnitRange},
+                                      StepRange{<:_MachineInteger,<:_MachineInteger}})
+    isempty(s) == isempty(r) && return s
+    isempty(r) && return _empty_at(s)
+    sizeof(eltype(s)) < sizeof(Int) && throw_range_wrapped(s)
+    return s
+end
+_empty_at(s::UnitRange) = typeof(s)(first(s) + oneunit(first(s)), first(s))
+function _empty_at(s::StepRange)
+    a = first(s)
+    return typeof(s)(step(s) > zero(step(s)) ? a + oneunit(a) : a - oneunit(a), step(s), a)
+end
+@noinline throw_range_wrapped(s) = throw(OverflowError(LazyString("the elements wrap around in ", eltype(s), ", which no range can hold; use `collect` first")))
+
 # DefaultArrayStyle and \ are not available at the time of range.jl
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange) = r
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange) = range(-first(r), step=negate(step(r)), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) = range(-first(r), -last(r), step=negate(step(r)))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) = StepRangeLen(-r.ref, negate(r.step), length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange) =
+    _keep_count(check_negated_step(range(-first(r), -last(r), step=negate(step(r))), r, -), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen) =
+    Base._negated_zeros(StepRangeLen(-r.ref, negate(r.step), length(r), r.offset), r)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange) = LinRange(-r.start, -r.stop, length(r))
 
 # For #18336 we need to prevent promotion of the step type:
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange, x::Number) = range(first(r) + x, step=step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::AbstractRange) = range(x + first(r), step=step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::OrdinalRange, x::Integer) = range(first(r) + x, last(r) + x, step=step(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::OrdinalRange) = range(x + first(r), x + last(r), step=step(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Integer) = range(first(r) + x, last(r) + x)
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::AbstractUnitRange) = range(x + first(r), x + last(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Real) = range(first(r) + x, length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Real, r::AbstractUnitRange) = range(x + first(r), length=length(r))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractRange, x::Number) =
+    Base._checked_range(Fix2(+, x), r, range(first(r) + x, step=step(r), length=length(r)))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::AbstractRange) =
+    Base._checked_range(Fix1(+, x), r, range(x + first(r), step=step(r), length=length(r)))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::OrdinalRange, x::Integer) = _keep_count(range(first(r) + x, last(r) + x, step=step(r)), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::OrdinalRange) = _keep_count(range(x + first(r), x + last(r), step=step(r)), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Integer) = _keep_count(range(first(r) + x, last(r) + x), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Integer, r::AbstractUnitRange) = _keep_count(range(x + first(r), x + last(r)), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::AbstractUnitRange, x::Real) =
+    Base._checked_range(Fix2(+, x), r, range(first(r) + x, length=length(r)))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Real, r::AbstractUnitRange) =
+    Base._checked_range(Fix1(+, x), r, range(x + first(r), length=length(r)))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)+x)}(r.ref + x, r.step, length(r), r.offset)
+    Base._checked_range(Fix2(+, x), r, StepRangeLen{typeof(T(r.ref)+x)}(r.ref + x, r.step, length(r), r.offset))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::StepRangeLen{T}) where T =
-    StepRangeLen{typeof(x+T(r.ref))}(x + r.ref, r.step, length(r), r.offset)
+    Base._checked_range(Fix1(+, x), r, StepRangeLen{typeof(x+T(r.ref))}(x + r.ref, r.step, length(r), r.offset))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r::LinRange, x::Number) = LinRange(r.start + x, r.stop + x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), x::Number, r::LinRange) = LinRange(x + r.start, x + r.stop, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(+), r1::AbstractRange, r2::AbstractRange) = r1 + r2
 
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange, x::Number) = range(first(r) - x, step=step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::AbstractRange) = range(x - first(r), step=negate(step(r)), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange, x::Integer) = range(first(r) - x, last(r) - x, step=step(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Integer, r::OrdinalRange) = range(x - first(r), x - last(r), step=negate(step(r)))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Integer) = range(first(r) - x, last(r) - x)
-broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Real) = range(first(r) - x, length=length(r))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractRange, x::Number) =
+    Base._checked_range(Fix2(-, x), r, range(first(r) - x, step=step(r), length=length(r)))
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::AbstractRange)
+    start = x - first(r)
+    st = step(r)
+    if start isa IEEEFloat && st isa Union{_MachineInteger,Base.BigInt}
+        # `range` promotes the step to a float, so negate it after that, which cannot overflow
+        _, fstep = promote(start, st)
+        return Base._checked_range(Fix1(-, x), r, range(start, step=-fstep, length=length(r)))
+    end
+    s = Base._checked_range(Fix1(-, x), r, range(start, step=negate(st), length=length(r)))
+    return r isa OrdinalRange ? check_negated_step(s, r, Fix1(-, x)) : s
+end
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::OrdinalRange, x::Integer) = _keep_count(range(first(r) - x, last(r) - x, step=step(r)), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Integer, r::OrdinalRange) =
+    _keep_count(check_negated_step(range(x - first(r), x - last(r), step=negate(step(r))), r, Fix1(-, x)), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Integer) = _keep_count(range(first(r) - x, last(r) - x), r)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::AbstractUnitRange, x::Real) =
+    Base._checked_range(Fix2(-, x), r, range(first(r) - x, length=length(r)))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::StepRangeLen{T}, x::Number) where T =
-    StepRangeLen{typeof(T(r.ref)-x)}(r.ref - x, r.step, length(r), r.offset)
+    Base._checked_range(Fix2(-, x), r, StepRangeLen{typeof(T(r.ref)-x)}(r.ref - x, r.step, length(r), r.offset))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::StepRangeLen{T}) where T =
-    StepRangeLen{typeof(x-T(r.ref))}(x - r.ref, negate(r.step), length(r), r.offset)
+    Base._checked_range(Fix1(-, x), r, StepRangeLen{typeof(x-T(r.ref))}(x - r.ref, negate(r.step), length(r), r.offset))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r::LinRange, x::Number) = LinRange(r.start - x, r.stop - x, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), x::Number, r::LinRange) = LinRange(x - r.start, x - r.stop, length(r))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(-), r1::AbstractRange, r2::AbstractRange) = r1 - r2
 
+# Expand only built-in signed ranges with the same element and step type.
+# They have the same StepRangeLen result as the equal-length operation.
+const _SignedRange{T} = Union{UnitRange{T},OneTo{T},StepRange{T,T}}
+@inline function _range_pair(f, a::_SignedRange{T}, b::_SignedRange{T}) where {T<:Base.BitSigned}
+    m, n = length(a), length(b)
+    return m == n ? f(a, b) : _expand_range_pair(f, a, b, m, n)
+end
+# Keep singleton expansion out of the equal-length path.
+@noinline function _expand_range_pair(f, a::_SignedRange{T}, b::_SignedRange{T}, m, n) where {T<:Base.BitSigned}
+    if m == 1 || n == 1
+        len = m == 1 ? n : m
+        x = f(first(a), first(b))
+        s = f(m == 1 ? zero(T) : step(a), n == 1 ? zero(T) : step(b))
+        # A wrapped progression cannot be represented by a monotone range.
+        if (len == 0 && (isempty(a) || isempty(b))) ||
+                (len > 0 && (s > 0) == (f(last(a), last(b)) > x))
+            return StepRangeLen(x, s, len)
+        end
+    end
+    return f(a, b)
+end
+broadcasted(::DefaultArrayStyle{1}, ::typeof(+), a::_SignedRange{T}, b::_SignedRange{T}) where {T<:Base.BitSigned} =
+    _range_pair(+, a, b)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(-), a::_SignedRange{T}, b::_SignedRange{T}) where {T<:Base.BitSigned} =
+    _range_pair(-, a, b)
+
+# A zero used only as the step or as an empty range's anchor must not
+# trigger 0 * (1//0). Use the same result type and let _checked_range
+# scale the actual elements.
+function _range_multiplier(x, r)
+    if x isa Rational && Base._range_real_type(typeof(x)) && Base._scale_range_supported(r) && isinf(x)
+        if r isa StepRangeLen
+            if (r.ref isa Union{Integer,Rational} && iszero(r.ref)) ||
+                    (r.step isa Union{Integer,Rational} && iszero(r.step))
+                return one(x)
+            end
+        elseif eltype(r) <: Union{Integer,Rational} && isempty(r) && iszero(first(r))
+            return one(x)
+        end
+    end
+    return x
+end
+
+# `s` is `f.(r)` for an `f` that multiplies by `x`. The step can have a narrower type than the
+# elements, and the product of the two steps can wrap around in it although the elements don't.
+@inline function _check_scaled_step(f, x, r, s::StepRangeLen)
+    r isa AbstractUnitRange && return s
+    st = r isa StepRangeLen ? r.step : step(r)
+    x isa Base.BitInteger && st isa Base.BitInteger && s.step isa Base.BitInteger || return s
+    # The elements of `r` before its reference wrap around too, and so the two can cancel.
+    st isa Unsigned && sizeof(st) >= sizeof(Int) && return s
+    # A negative number times an unsigned one wraps around, mostly together with the elements.
+    S = promote_type(typeof(st), typeof(x))
+    fits = st % S == st && x % S == x && !last(Base.mul_with_overflow(st % S, x % S))
+    return fits ? s : _check_wrapped_step(f, x, r, s)
+end
+@noinline function _check_wrapped_step(f, x, r, s)
+    n = length(r)
+    # The step doesn't matter for a single element, or if the elements wrap around in the same way.
+    (n <= 1 || all(i -> _same_element(s[i], f(r[i])), (oneunit(n), oftype(n, 2), n))) && return s
+    throw(OverflowError(LazyString("multiplying the step of the range ", r, " by ", x, " overflows")))
+end
+# Floats can differ by their rounding. A step that wraps around is off by 256 or more.
+_same_element(a, b) = isequal(a, b)
+_same_element(a::T, b::T) where {T<:Union{AbstractFloat,Complex{<:AbstractFloat}}} =
+    isequal(a, b) || isapprox(a, b; atol=1, rtol=sqrt(eps(real(T))))
+
 # at present Base.range_start_step_length(1,0,5) is an error, so for 0 .* (-2:2) we explicitly construct StepRangeLen:
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::AbstractRange) = StepRangeLen(x*first(r), x*step(r), length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::StepRangeLen{T}) where {T} =
-    StepRangeLen{typeof(x*T(r.ref))}(x*r.ref, x*r.step, length(r), r.offset)
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::AbstractRange)
+    m = _range_multiplier(x, r)
+    s = StepRangeLen(m*first(r), m*step(r), length(r))
+    return Base._checked_range(Fix1(*, x), r, _check_scaled_step(Fix1(*, x), x, r, s))
+end
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::StepRangeLen{T}) where {T}
+    m = _range_multiplier(x, r)
+    s = StepRangeLen{typeof(m*T(r.ref))}(m*r.ref, m*r.step, length(r), r.offset)
+    return Base._checked_range(Fix1(*, x), r, _check_scaled_step(Fix1(*, x), x, r, s))
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::Number, r::LinRange) = LinRange(x * r.start, x * r.stop, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), x::AbstractFloat, r::OrdinalRange) =
-    Base.range_start_step_length(x*first(r), x*step(r), length(r))  # 0.2 .* (-2:2) needs TwicePrecision
+    Base._checked_range(Fix1(*, x), r, Base.range_start_step_length(x*first(r), x*step(r), length(r)))  # 0.2 .* (-2:2) needs TwicePrecision
 # separate in case of noncommutative multiplication:
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::AbstractRange, x::Number) = StepRangeLen(first(r)*x, step(r)*x, length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::StepRangeLen{T}, x::Number) where {T} =
-    StepRangeLen{typeof(T(r.ref)*x)}(r.ref*x, r.step*x, length(r), r.offset)
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::AbstractRange, x::Number)
+    m = _range_multiplier(x, r)
+    s = StepRangeLen(first(r)*m, step(r)*m, length(r))
+    return Base._checked_range(Fix2(*, x), r, _check_scaled_step(Fix2(*, x), x, r, s))
+end
+function broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::StepRangeLen{T}, x::Number) where {T}
+    m = _range_multiplier(x, r)
+    s = StepRangeLen{typeof(T(r.ref)*m)}(r.ref*m, r.step*m, length(r), r.offset)
+    return Base._checked_range(Fix2(*, x), r, _check_scaled_step(Fix2(*, x), x, r, s))
+end
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::LinRange, x::Number) = LinRange(r.start * x, r.stop * x, r.len)
 broadcasted(::DefaultArrayStyle{1}, ::typeof(*), r::OrdinalRange, x::AbstractFloat) =
-    Base.range_start_step_length(first(r)*x, step(r)*x, length(r))
+    Base._checked_range(Fix2(*, x), r, Base.range_start_step_length(first(r)*x, step(r)*x, length(r)))
 
 #broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, last(r)/x, length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) = range(first(r)/x, step=step(r)/x, length=length(r))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::AbstractRange, x::Number) =
+    Base._checked_range(Fix2(/, x), r, range(first(r)/x, step=step(r)/x, length=length(r)))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::StepRangeLen{T}, x::Number) where {T} =
-    StepRangeLen{typeof(T(r.ref)/x)}(r.ref/x, r.step/x, length(r), r.offset)
+    Base._checked_range(Fix2(/, x), r, StepRangeLen{typeof(T(r.ref)/x)}(r.ref/x, r.step/x, length(r), r.offset))
 broadcasted(::DefaultArrayStyle{1}, ::typeof(/), r::LinRange, x::Number) = LinRange(r.start / x, r.stop / x, r.len)
 
-broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) = range(x\first(r), step=x\step(r), length=length(r))
-broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen) = StepRangeLen(x\r.ref, x\r.step, length(r), r.offset)
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::AbstractRange) =
+    Base._checked_range(Fix1(\, x), r, range(x\first(r), step=x\step(r), length=length(r)))
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::StepRangeLen) =
+    Base._checked_range(Fix1(\, x), r, StepRangeLen(x\r.ref, x\r.step, length(r), r.offset))
+# Divide the range as a whole so the high part of its step still multiplies
+# index displacements exactly. Leave user-defined left division alone.
+broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Union{IEEEFloat,_MachineInteger,Rational{<:_MachineInteger}},
+            r::StepRangeLen{T,Base.TwicePrecision{T},Base.TwicePrecision{T}}) where {T<:IEEEFloat} = r / x
 broadcasted(::DefaultArrayStyle{1}, ::typeof(\), x::Number, r::LinRange) = LinRange(x \ r.start, x \ r.stop, r.len)
 
 broadcasted(::DefaultArrayStyle{1}, ::typeof(big), r::UnitRange) = big(r.start):big(last(r))

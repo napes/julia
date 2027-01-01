@@ -419,6 +419,19 @@ end
 
     @test isequal(reshape(reshape(1:27, 3, 3, 3), Val(2))[1,:], [1,  4,  7,  10,  13,  16,  19,  22,  25])
 end
+
+@testset "find in empty arrays, size $sz" for sz in ((0,), (0, 2), (2, 0), (0, 0), (0, 2, 3), (2, 0, 3), (2, 3, 0))
+    for A in (zeros(Int, sz), zeros(Bool, sz), falses(sz), view(zeros(Int, sz), :, map(n -> 1:n, sz[2:end])...))
+        @test findfirst(isequal(1), A) === findlast(isequal(1), A) === nothing
+        @test isempty(findall(isequal(1), A))
+        eltype(A) === Bool && @test findfirst(A) === findlast(A) === nothing
+        @test findnext(isequal(1), A, first(keys(A))) === findprev(isequal(1), A, last(keys(A))) === nothing
+        # an index out of bounds stays an error
+        @test_throws BoundsError findnext(isequal(1), A, first(keys(A)) - oneunit(first(keys(A))))
+        @test_throws BoundsError findprev(isequal(1), A, last(keys(A)) + oneunit(first(keys(A))))
+    end
+end
+
 @testset "find(in(b), a)" begin
     # unsorted inputs
     a = [3, 5, -7, 6]
@@ -447,6 +460,9 @@ end
 
     @test findall(in(NaN), [1.0, NaN, 2.0]) == [2]
     @test findall(in(NaN), [1.0, 2.0, NaN]) == [3]
+    # elements are found as in a `Set`, provisional, crutcher/verne#2852
+    @test findall(in([missing]), [missing, 1]) == [1]
+    @test findall(in([1, missing]), [2, 1]) == [2]
 
     @testset "findall(in(x), b) for uncomparable element types" begin
         a = [1 + 1im, 1 - 1im]
@@ -538,6 +554,15 @@ end
     end
     @test_throws BoundsError insert!(v, 5, 5)
 
+    # test that a Bool is refused before the vector grows
+    for v in ([1, 2], ["a", "b"], Any[1, "b"], Int[], String[])
+        vc = copy(v)
+        @test_throws ArgumentError insert!(vc, true, 5 isa eltype(v) ? 5 : "c")
+        @test vc == v
+        @test_throws BoundsError insert!(vc, false, 5 isa eltype(v) ? 5 : "c")
+        @test vc == v
+    end
+
     # test that data is copied when there is plenty of room to do so
     v = empty!(collect(1:100))
     pushfirst!(v, 1)
@@ -587,6 +612,22 @@ end
 @testset "concatenation" begin
     @test isequal([fill(1.,2,2)  fill(2.,2,1)], [1. 1 2; 1 1 2])
     @test isequal([fill(1.,2,2); fill(2.,1,2)], [1. 1; 1 1; 2 2])
+end
+
+@testset "single type in an array literal" begin
+    len(x) = length([x])
+    effects = Base.infer_effects(len, (Type{Int},))
+    @test Core.Compiler.is_nothrow(effects)
+    @test Core.Compiler.is_terminates(effects)
+
+    wrap(r) = [r[]]
+    W = Union{A,B} where {A<:Int,B<:Int}
+    @test W == Int && W !== Int
+    for x in (Int, W, Union{Int,Float64}, Union{})
+        v = wrap(Ref{Type{x}}(x))
+        @test eltype(v) === typeof(x)
+        @test only(v) === x
+    end
 end
 
 @testset "typed array literals" begin
@@ -1256,6 +1297,13 @@ end
 # issue #2342
 @test isequal(cumsum([1 2 3], dims=1), [1 2 3])
 
+# Intersecting with strings and symbols should only need membership tests.
+struct LookupRange <: AbstractUnitRange{Int} end
+Base.first(::LookupRange) = 1
+Base.last(::LookupRange) = 10
+Base.in(::Union{String,Symbol}, ::LookupRange) = false
+Base.iterate(::LookupRange) = error("unexpected range traversal")
+
 @testset "set-like operations" begin
     @test isequal(union([1,2,3], [4,3,4]), [1,2,3,4])
     @test isequal(union(['e','c','a'], ['b','a','d']), ['e','c','a','b','d'])
@@ -1275,6 +1323,23 @@ end
     @test isequal(intersect(Int64[]), Int64[])
     @test isequal(intersect([1, 3], 1:typemax(Int)), [1, 3])
     @test isequal(intersect(1:typemax(Int), [1, 3]), [1, 3])
+    @test intersect(LookupRange(), Any["a", 5]) == Any[5]
+    @test intersect(LookupRange(), Any[:a, 5]) == Any[5]
+    @test isempty(intersect(LookupRange(), ["a"]))
+    let v = [2., -0., 2., 0., 1., 0.]
+        @test isequal(intersect(v, 2:-1:0), [2., 0., 1.])
+        @test isequal(intersect(2:-1:0, v), [2., 1., 0.])
+    end
+    for r in (0:2, LinRange(0., -0., 2), LinRange(-0., -0., 5), LinRange(-1e308, 1e308, 3)),
+            v in ([-0.], [0.], [-0., 0.], [missing, 0.])
+        @test isequal(intersect(r, v), intersect(collect(r), v))
+        @test isequal(intersect(v, r), intersect(v, collect(r)))
+    end
+    @test intersect(0:2, LinRange(1., -0., 2)) == [1.]
+    @test isequal(intersect(LinRange(0., -0., 2), LinRange(0., -0., 2)), [0., -0.])
+    @test isempty(intersect([0.], LinRange(-2., -1., typemax(Int))))
+    @test isequal(intersect([NaN], LinRange(NaN, NaN, 2)), [NaN])
+    @test isempty(intersect([NaN], 1:typemax(Int)))
     @test isequal(intersect([1, 2, 3], 2:0.1:5), [2., 3.])
     @test isequal(intersect([1.0, 2.0, 3.0], 2:5), [2., 3.])
 
@@ -1500,6 +1565,16 @@ end
     @test @views mightalias(AA[1:1], AA[1:2])
 
     @test @views !mightalias(zeros(0)[:], zeros(0, 0)[:, :])
+
+    # A step that cannot be negated
+    D = collect(1:1000)
+    r = 1000:Int8(-128):1
+    @test last(r) == 104
+    for (u, alias) in ((1:1000, true), (101:108, true), (1:103, false), (105:200, false))
+        @test mightalias(view(D, u), view(D, r)) == alias
+        @test mightalias(view(D, r), view(D, u)) == alias
+    end
+    @test copyto!(view(D, 101:108), view(D, r)) == r
 end
 
 @testset "lexicographic comparison" begin
@@ -1753,6 +1828,121 @@ end
     end
 end
 
+# Like a QR factor, this object has a shape and a specialized copy but no iteration.
+struct CopyOnlyMatrix end
+Base.size(::CopyOnlyMatrix) = (2, 2)
+Base.axes(::CopyOnlyMatrix) = (Base.OneTo(2), Base.OneTo(2))
+Base.IteratorSize(::Type{CopyOnlyMatrix}) = Base.HasShape{2}()
+Base.eltype(::Type{CopyOnlyMatrix}) = Int
+Base.copyto!(dest::AbstractMatrix, ::CopyOnlyMatrix) = fill!(dest, 7)
+@test collect(CopyOnlyMatrix()) == fill(7, 2, 2)
+@test collect(Float64, CopyOnlyMatrix()) == fill(7.0, 2, 2)
+
+# The reported length is an input to allocation, not evidence of a complete fill.
+struct ReportedLength{T}
+    source::T
+    n::Int
+end
+Base.length(x::ReportedLength) = x.n
+Base.iterate(x::ReportedLength, s...) = iterate(x.source, s...)
+Base.eltype(::Type{ReportedLength{T}}) where T = eltype(T)
+
+@testset "collection checks the number of elements" begin
+    a = [1, 2]
+    @test_throws ArgumentError [(pop!(a); x) for x in a]
+    a = [1, 2]
+    @test_throws BoundsError [(x == 1 && push!(a, x); x) for x in a]
+    @test isequal([i == 2 ? missing : i for i in [1, 2, 3]], [1, missing, 3])
+    @test_throws ArgumentError collect(typemin(Int):typemax(Int))
+    @test Base.collect_similar(Set(), (i for i in 1:0)) == Set{Int}()
+    @test Base.collect_similar(Dict(), (i=>i for i in 1:0)) == Dict{Int,Int}()
+    for xs in (1:3, ["a", "b"])
+        empty_cycle = Iterators.cycle(Iterators.filter(isodd, [2]))
+        @test collect(zip(xs, empty_cycle)) == Tuple{eltype(xs),Int}[]
+    end
+    for n in (0, 1, 2)
+        itr = ReportedLength(1:n, 3)
+        @test_throws ArgumentError collect(itr)
+        @test_throws ArgumentError collect(Int, itr)
+        @test_throws ArgumentError [i for i in itr]
+        @test_throws ArgumentError Any[i for i in itr]
+        @test_throws ArgumentError [i == 1 ? i : missing for i in itr]
+        @test_throws ArgumentError Tuple(itr)
+        @test copyto!(zeros(Int, 3), itr) == [1:n; zeros(Int, 3-n)]
+    end
+    for n in (0, 1, 2)
+        itr = ReportedLength(1:3, n)
+        @test_throws ArgumentError collect(itr)
+        @test_throws ArgumentError collect(Int, itr)
+        @test_throws BoundsError [i for i in itr]
+        @test_throws BoundsError Int[i for i in itr]
+    end
+end
+
+@testset "typed comprehensions check the allocated shape" begin
+    a = [1, 2]
+    @test_throws ArgumentError Int[(pop!(a); x) for x in a]
+    a = [1, 2]
+    @test_throws BoundsError (@inbounds Int[(x == 1 && push!(a, x); x) for x in a])
+    @test_throws ArgumentError Int[i+j for i in ReportedLength(1:2, 3), j in 1:2]
+    @test Int[i+j for i in ReportedLength(1:2, 2), j in 1:2] == [2 3; 3 4]
+    @test Int[i for i in Iterators.filter(isodd, 1:4)] == [1, 3]
+    x = OffsetArray([1, 2], -3)
+    @test Int[i for i in x] == x
+end
+
+@testset "stack checks both slice count and contents" begin
+    for n in (1,3), dims in ((:),1,2)
+        itr = ReportedLength(1:n, 2)
+        @test_throws ArgumentError stack(((i,) for i in itr); dims)
+        @test_throws ArgumentError stack(([i] for i in itr); dims)
+        @test_throws ArgumentError stack([itr]; dims)
+    end
+end
+
+@testset "bit collection checks the final cache" begin
+    for n in (0, 1, 63, 64, 65, Base.bitcache_size, Base.bitcache_size+1)
+        @test BitVector(ReportedLength(trues(n),n)) == trues(n)
+        @test_throws ArgumentError BitVector(ReportedLength(trues(n+1),n))
+        @test_throws ArgumentError BitVector(ReportedLength(trues(n),n+1))
+    end
+end
+
+@testset "hexadecimal conversion checks its output size" begin
+    for n in (0, 1, 3)
+        itr = ReportedLength(fill(0x31,n), 2)
+        @test_throws ArgumentError bytes2hex(itr)
+        @test_throws ArgumentError hex2bytes(itr)
+    end
+end
+
+# Array(r) can iterate a range without using indexing.
+struct ReportedRange <: AbstractRange{Int}
+    xs::UnitRange{Int}
+    n::Int
+end
+Base.length(r::ReportedRange) = r.n
+Base.iterate(r::ReportedRange, s...) = iterate(r.xs, s...)
+
+@testset "range collection checks its fill" begin
+    for n in (0, 1, 3)
+        r = ReportedRange(1:n, 2)
+        @test_throws ArgumentError collect(r)
+        @test_throws ArgumentError Array{Int}(r)
+    end
+end
+
+@testset "splice checks replacement length" begin
+    for n in (0, 1, 3), idx in (1, 1:1)
+        itr = ReportedLength(trues(n), 2)
+        a = [9, 8]
+        @test_throws ArgumentError splice!(a, idx, itr)
+        @test length(a) == min(n,2)+1
+        @test last(a) == 8
+        @test_throws ArgumentError splice!(trues(2), idx, itr)
+    end
+end
+
 @testset "comprehensions" begin
     X = [ i+2j for i=1:5, j=1:5 ]
     @test X[2,3] == 8
@@ -1767,6 +1957,132 @@ end
     end
     @test isequal([1,2,3], [a for (a,b) in enumerate(2:4)])
     @test isequal([2,3,4], [b for (a,b) in enumerate(2:4)])
+
+    @testset "filtered generators unpack each input once" begin
+        # The filter receives immutable records directly, even through Any.
+        # A stateful value in the very same input still needs the fallback.
+        state = Iterators.Stateful(7:10)
+        mixed = Any[1=>2, (3,4), (a=5,b=6), state]
+        @test [y for (_, y) in mixed if iseven(y)] == [2,4,6,8]
+        @test collect(state) == [9,10]
+        keys_of_ints(d) = [k for (k,v) in d if v isa Int]
+        d = Dict{String,Any}("a"=>1, "b"=>2.0)
+        @test (@inferred keys_of_ints(d)) == ["a"]
+        gen = (k for (k,v) in d if v isa Int)
+        @test first(gen.iter.itr) === first(d)
+        # Nested bindings can consume state even if the outer object is a tuple.
+        state = Iterators.Stateful(1:4)
+        @test [a+b for ((a,b),_) in ((state,5),) if a == 1] == [3]
+        @test collect(state) == [3,4]
+
+        s = Iterators.Stateful(1:4)
+        @test [x for (x, y) in (s,) if x == 1] == [1]
+        @test collect(s) == [3, 4]
+
+        s = Iterators.Stateful(1:6)
+        g = ((x, y) for (x, y) in (s, s) if x > 1)
+        @test peek(s) == 1
+        @test collect(g) == [(3, 4)]
+        @test collect(s) == [5, 6]
+
+        s = Iterators.Stateful(1:2)
+        @test Int[y + z for (_, y) in (s,), z in 3:3 if y == 2] == [5]
+        @test [(x, ys) for (x, ys...) in ((1, 2, 3),) if x == 1] == [(1, (2, 3))]
+        checks = Ref(0)
+        @test [x for (x::(checks[] += 1; Int), _) in ((1, 2),) if x == 1] == [1]
+        @test checks[] == 1
+        checks[] = 0
+        @test [x for (x::(checks[] += 1; Int), _) in ((1, 2),) if true for y in 1:x] == [1]
+        @test checks[] == 1
+        @test_throws InexactError [(x = 1.5; x) for (x::Int, _) in ((1, 2),) if true]
+
+        checks[] = 0
+        g = (x for x::(checks[] += 1; Int) in 1.0:3.0 if isodd(x))
+        @test checks[] == 0
+        @test Tuple(g) === (1, 3)
+        @test checks[] == 3
+
+        # A conversion can also initialize locals used by either consumer.
+        @test [T for x::(T=Int) in 1:2 if true] == [Int, Int]
+        @test [x for x::(T=Int) in 1:2 if @isdefined(T)] == [1, 2]
+        @test [(T, x, y) for (x::(T=Int), y::T) in ((1., 2.),) if T === Int] == [(Int, 1, 2)]
+        @test [T for x::(local T=Int; T) in (1,) if (T=Float64; true)] == [Int]
+        @test [x for x::(T=Int; readtype=()->T; Int) in 1:2
+               if (T=String; readtype() === T)] == [1, 2]
+        @test [(T=String; readtype() === T) for x::(T=Int; readtype=()->T; Int)
+               in 1:2 if true] == [true, true]
+        let calls = Ref(0)
+            local T::(calls[] += 1; DataType)
+            [x for x::(T=Int) in 1:2 if false]
+            @test calls[] == 2
+        end
+        checks[] = 0
+        @test [x for x::(checks[] += 1; checks[] == 1 && (T=Int); Int) in 1:2
+               if @isdefined(T)] == [1]
+        @test checks[] == 2
+        let T = Nothing
+            # Both consumers use the same captured binding when one exists.
+            f = only([() -> T for x::(T=Int) in (1,) if (T=Float64; true)])
+            @test T === f() === Float64
+            T = String
+            @test f() === String
+        end
+
+        # Both consumers get the converted value. Their own writes still convert.
+        checks[] = 0
+        @test only([(x += 1.0; x) for x::(checks[] += 1; Int) in (1.0,)
+                    if (x = 3.0; x === 3)]) === 2
+        @test checks[] == 3
+        @test_throws InexactError [x for x::Int in (1,) if (x = 1.5; true)]
+
+        checks[] = 0
+        f = only([() -> x for ((x::(checks[] += 1; Int), y), _) in (((1.0, 2), 3),) if x < y])
+        @test f() === 1
+        @test checks[] == 1
+        @test Core.Box ∉ fieldtypes(typeof(f))
+
+        # A closure in the type sees what the filter and the body see
+        for ex in (
+            :([T for x::(local T=Int; ()->1; Int) in (1,) if true] == [Int]),
+            :([T for x::(T=Int; ()->1; Int) in (1,) if (T=Float64; true)] == [Int]),
+            :([x for x::(T=Int; g=(T for _ in 1:1); Int) in 1:2 if (T=String; first(g) === T)] == 1:2),
+            :([g() for x::(T=Int; g=()->T; Int) in 1:2 if (T=String; true)] == [Int, Int]),
+            :([g() for x::(g=()->x; Int) in 1:2 if (x=3; true)] == 1:2),
+            :([y for (x::(g=()->y; Int), y) in ((1.0, 2),) if g() == 2] == [2]),
+            :(let a = 0
+                  [a for x::(b=1; for outer a in 1:2; end; Int) in (1,) if true] == [2]
+              end),
+            :([T for x::(T=1; for outer T in 1:2; end; Int) in (1,) if (T=5; true)] == [2]),
+            :(([(global T; T) for x::(T=1; Int) in (1,) if true], T) == ([1], 1)),
+            :(global U = Int; let U = Float64
+                  [(global U; x) for x::U in (1,) if true] isa Vector{Int}
+              end))
+            @test Core.eval(Module(), ex)
+            m = Module()
+            @test Core.eval(m, Base.fl_lower(m, ex, Base.get_world_counter(), false,
+                                             LineNumberNode(0, :none))[1])
+        end
+
+        # The body and the filter can give a type to a name that the element's type assigns
+        for ex in (:([(local T::String; T) for x::(T=1; Int) in (1,) if true]),
+                   :([1 for x::(T=1; Int) in (1,) if (local T::String; T == "")]))
+            @test_throws MethodError Core.eval(Module(), ex)
+            m = Module()
+            @test_throws MethodError Core.eval(m, Base.fl_lower(m, ex,
+                Base.get_world_counter(), false, LineNumberNode(0, :none))[1])
+        end
+
+        # The older lowerer accepts a method as the variable
+        m = Module()
+        ex = :([f(0) for f(x) in (1, 2) if f(0) > 1])
+        @test Core.eval(m, Base.fl_lower(m, ex, Base.get_world_counter(), false,
+                                         LineNumberNode(0, :none))[1]) == [2]
+
+        # As without the filter, a repeated name has two writes to one binding.
+        checks[] = 0
+        @test [x for x in (1,), x::(checks[] += 1; Int) in (2.0,) if true] == [2]
+        @test checks[] == 2
+    end
 
     @test [s for s in Union{String, Nothing}["a", nothing]] isa Vector{Union{String, Nothing}}
     @test [s for s in Union{String, Missing}["a", missing]] isa Vector{Union{String, Missing}}
@@ -2789,9 +3105,36 @@ end
 # issue #14482
 @inferred map(Int8, Int[0])
 
-# map with a constructor over an abstract eltype infers a concrete array type
-@test @inferred(map(Float64, Any[1, 2.0])) == [1.0, 2.0]
-@test @inferred(collect(Iterators.map(Float64, Any[1, 2.0]))) == [1.0, 2.0]
+# Other files can extend Float64 with methods whose return type is unknown.
+# Keep the inference test local, with enough methods to require the bound
+# on the constructor result even for an input of unknown element type.
+@testset "mapping a constructor over an abstract element type" begin
+    struct MappedFloat
+        x::Float64
+    end
+    for T in (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
+        @eval MappedFloat(x::$T) = MappedFloat(Float64(x))
+    end
+    xs = Any[1, 2.0]
+    expected = [MappedFloat(1.0), MappedFloat(2.0)]
+    @test @inferred(map(MappedFloat, xs)) == expected
+    @test @inferred(collect(Iterators.map(MappedFloat, xs))) == expected
+    @test map(Float64, xs) == [1.0, 2.0]
+    @test collect(Iterators.map(Float64, xs)) == [1.0, 2.0]
+end
+
+@testset "mapping a constructor that unwraps its argument" begin
+    struct Unwrapper
+        value
+    end
+    Unwrapper(x::Unwrapper) = x.value
+    for xs in ([Unwrapper(1)], Any[1, Unwrapper(2)], Any[Unwrapper(1), 2])
+        expected = [Unwrapper(x) for x in xs]
+        @test map(Unwrapper, xs) == expected
+        @test collect(Iterators.map(Unwrapper, xs)) == expected
+    end
+    @test map(Unwrapper, Any[]) isa Vector{Unwrapper}
+end
 
 # make sure @inbounds isn't used too much
 mutable struct OOB_Callable{T}; a::T; end
@@ -3565,6 +3908,16 @@ end
     @test Base.wrap(Array, mem, (5, 2)) == ones(Int, 5, 2)
 
     memref2 = memoryref(mem, 3)
+    for storage in (mem, memref2)
+        for n in (-1, typemin(Int))
+            @test_throws ArgumentError Base.wrap(Array, storage, n)
+            @test_throws ArgumentError Base.wrap(Array, storage, (n,))
+        end
+        @test isempty(Base.wrap(Array, storage, UInt(0)))
+        @test_throws InexactError Base.wrap(Array, storage, typemax(UInt))
+    end
+    @test length(Base.wrap(Array, memref2, UInt(8))) == 8
+    @test_throws DimensionMismatch Base.wrap(Array, memref2, UInt(9))
     @test Base.wrap(Array, memref2, (5,)) == ones(Int, 5)
     @test Base.wrap(Array, memref2, 2) == ones(Int, 2)
     @test Base.wrap(Array, memref2, (2,2,2)) == ones(Int,2,2,2)
@@ -3615,4 +3968,188 @@ end
         f(a, b)
         @test (@allocated f(a, b)) <= nalloc
     end
+end
+
+struct CopiedSlices{S} <: AbstractVector{Vector{Int}}
+    parent::S
+end
+Base.parent(v::CopiedSlices) = v.parent
+Base.size(v::CopiedSlices) = size(v.parent)
+Base.getindex(v::CopiedSlices, i::Int) = copy(v.parent[i])
+Base.setindex!(v::CopiedSlices, x, i::Int) = (v.parent[i] = x; v)
+
+@testset "move the elements of slices in place" begin
+    ismoved(f!, A, slices) = (x = map(copy, slices(A)); y = slices(A); f!(x); f!(y); x == y)
+    p = [3, 1, 4, 2]
+    moves = Any[
+        reverse!, v -> reverse!(v, 2, 3), v -> reverse!(v; dims=1), v -> circshift!(v, 1), v -> circshift!(v, -1),
+        v -> permute!(v, p), v -> invpermute!(v, p),
+    ]
+    @testset "$slices" for slices in Any[
+            eachcol, eachrow, A -> eachslice(A; dims=2), A -> view(eachcol(A), 1:4), A -> view(eachcol(A), p),
+            A -> vec(reshape(eachcol(A), 2, 2)), A -> vec(PermutedDimsArray(reshape(eachrow(A), 2, 2), (2, 1))),
+            A -> vec(eachslice(reshape(A, 2, 2, 4); dims=(1, 2))), A -> eachslice(vec(A[1:1, :]); dims=1)]
+        for f! in moves, A in Any[[3 1 2 5; 30 10 20 50; 7 9 8 6; 0 1 4 2], Any[3 "a" 2 5; 30 10 :b 50; 7 9 8 6; 0 1 4 2]]
+            @test ismoved(f!, copy(A), slices)
+        end
+    end
+    A = [3 1 2; 30 10 20]
+    reverse!(PermutedDimsArray(reshape(eachcol(A), 1, 3), (2, 1)); dims=1)
+    @test A == [2 1 3; 20 10 30]
+    Base.permutecols!!(reshape(eachcol(A), 1, 3), [3, 1, 2])
+    @test A == [3 2 1; 30 20 10]
+    # slices without dimensions, also of what an array can store itself
+    for A in Any[[3, 1, 2], Any[3, 1, 2], [fill(3), fill(1), fill(2)]]
+        for (f!, p) in Any[(reverse!, [3, 2, 1]), (v -> permute!(v, [2, 3, 1]), [2, 3, 1]), (v -> invpermute!(v, [2, 3, 1]), [3, 1, 2])]
+            B = copy(A)
+            f!(eachslice(B; dims=1))
+            @test B == A[p] && typeof.(B) == typeof.(A[p])
+        end
+    end
+    @test_throws DimensionMismatch permute!(eachcol(A), [1, 2])
+    # axes that Base has no array for: of the elements, and of the slices
+    B = [3 30; 1 10; 2 20]
+    v = eachcol(view(B', Base.IdentityUnitRange(1:2), :))
+    for (f!, a) in Any[(reverse!, [2, 1, 3]), (v -> permute!(v, [3, 1, 2]), [3, 2, 1]), (v -> invpermute!(v, [3, 1, 2]), [2, 1, 3])]
+        f!(v)
+        @test B == [a 10a]
+    end
+    v = view(eachrow(B), Base.IdentityUnitRange(2:3))
+    @test invpermute!(v, view([0, 3, 2], Base.IdentityUnitRange(2:3))) === v && B == [2 20; 3 30; 1 10]
+    @test_throws BoundsError invpermute!(v, [1, 2])
+    # which shapes match is the same as for an ordinary array
+    outcome(f!, x) = try f!(x); map(collect, x) catch e; typeof(e) end
+    @testset "$f!, $(size(slices())), $p" for f! in (permute!, invpermute!), p in ([2], [3, 2, 1], [2, 1], [6, 5, 4, 3, 2, 1], [true, false, true], [4, 1, 2], Int[]),
+            slices in Any[() -> eachcol([1 2 3; 4 5 6]), () -> eachslice([1 2 3; 4 5 6]; dims=2, drop=false), () -> eachslice([1 2; 3 4; 5 6]; dims=1, drop=false),
+                          () -> eachslice(reshape(collect(1:12), 2, 3, 2); dims=(2, 3)), () -> eachcol([1; 2;;])]
+        # (an `Array` looks at the lengths before the bounds, other arrays after them)
+        x, y = outcome(v -> f!(v, p), slices()), outcome(v -> f!(v, p), map(collect, slices()))
+        @test x == y || (f! === invpermute! && x === BoundsError && y === DimensionMismatch)
+    end
+    B = [1 2 3; 4 5 6]
+    @test_throws DimensionMismatch permute!(eachslice(B; dims=2, drop=false), [3, 2, 1])
+    @test B == [1 2 3; 4 5 6]
+    @test permute!(eachcol(B), [2]) == [[2, 5], [2, 5], [2, 5]]
+    # an array of another type may have such a parent, but elements that aren't views
+    B = [1 2; 3 4]
+    v = CopiedSlices(eachcol(B))
+    for (f!, C) in Any[(reverse!, [2 1; 4 3]), (sort!, [1 2; 3 4]), (v -> permute!(v, [2, 1]), [2 1; 4 3])]
+        f!(v)
+        @test B == C
+    end
+    # the elements stay views
+    v = eachcol(A)
+    x = v[1]
+    reverse!(v)
+    @test x == A[:, 1] == [1, 10]
+    # nothing changes for arrays that store their elements, views or not
+    A = [3 1 2; 30 10 20]
+    v = collect(eachcol(A))
+    x = v[1]
+    reverse!(v)
+    @test v[3] === x && A == [3 1 2; 30 10 20]
+    @test !Base._hasviewelements(v) && !Base._hasviewelements(view(Any[1, 2], 1:2)) && Base._hasviewelements(vec(eachcol(A)))
+end
+
+@testset "collect uses the source's copyto! method" begin
+    struct BulkStyle <: Broadcast.AbstractArrayStyle{1} end
+    BulkStyle(::Val{1}) = BulkStyle()
+    struct BulkVector <: AbstractVector{Int}
+        data::Vector{Int}
+    end
+    Base.size(x::BulkVector) = size(x.data)
+    Base.getindex(::BulkVector, ::Int) = error("no scalar access")
+    Base.BroadcastStyle(::Type{BulkVector}) = BulkStyle()
+    function Base.copyto!(dest::AbstractArray, bc::Broadcast.Broadcasted{BulkStyle})
+        a, b = bc.args
+        return copyto!(dest, Broadcast.broadcasted(bc.f, a.data, b.data))
+    end
+    bc = Broadcast.broadcasted(+, BulkVector([1, 2]), BulkVector([3, 4]))
+    @test collect(Int, bc) == [4, 6]
+
+    struct BulkSource end
+    Base.length(::BulkSource) = 2
+    Base.eltype(::Type{BulkSource}) = Int
+    Base.iterate(::BulkSource) = error("use copyto!")
+    Base.copyto!(d::Vector{Int}, ::BulkSource) = fill!(d, 7)
+    @test collect(BulkSource()) == [7, 7]
+    @test collect(Int, BulkSource()) == [7, 7]
+end
+
+@testset "inference of constructor maps over abstract inputs" begin
+    @test Core.Compiler.return_type(x -> map(String, x), Tuple{Vector{AbstractString}}) === Vector{String}
+    @test Core.Compiler.return_type(x -> map(Symbol, x), Tuple{Vector{Any}}) === Vector{Symbol}
+    @test Core.Compiler.return_type(x -> map(ComplexF64, x), Tuple{Vector{Real}}) === Vector{ComplexF64}
+    @test Core.Compiler.return_type(x -> map(Vector{Int}, x), Tuple{Vector{AbstractVector}}) === Vector{Vector{Int}}
+    @test Core.Compiler.return_type(x -> map(BitVector, x), Tuple{Vector{Any}}) === Vector{BitVector}
+    @test Core.Compiler.return_type(x -> map(Tuple{Int}, x), Tuple{Vector{Any}}) === Vector{Tuple{Int}}
+    @test Core.Compiler.return_type(x -> map(Rational{Int}, x), Tuple{Vector{Real}}) === Vector{Rational{Int}}
+    @test Core.Compiler.return_type(x -> map(Rational{BigInt}, x), Tuple{Vector{Real}}) === Vector{Rational{BigInt}}
+end
+
+# crutcher/verne#4199: the element type of an empty result is what inference knows about the
+# function, and the bound above for `map(Tuple{Int}, x)` needs the bound of the constructor.
+# provisional, crutcher/verne#4462: the first answer is `Tuple{Any}[]` in Julia 1.13 and 1.14.0-rc2.
+@testset "element type of an empty map with a tuple constructor" begin
+    convert_tuple(x) = Tuple{Int}(x)
+    @test map(convert_tuple, Tuple{Any}[]) isa Vector{Tuple{Int}}
+    @test map(convert_tuple, Tuple{Any}[(1,)]) isa Vector{Tuple{Int}}
+    @test map(Tuple{Int}, Tuple{Any}[]) isa Vector{Tuple{Int}}
+    @test map(x -> map(Tuple{Int}, x), Vector{Any}[]) isa Vector{Vector{Tuple{Int}}}
+end
+
+# An iterator whose element type narrows as it is read
+mutable struct NarrowingInbox
+    data::Tuple{Vararg{Real}}
+end
+Base.eltype(::Type{NarrowingInbox}) = Real
+Base.eltype(x::NarrowingInbox) = eltype(x.data)
+Base.length(x::NarrowingInbox) = length(x.data)
+function Base.iterate(x::NarrowingInbox, _=nothing)
+    isempty(x.data) && return nothing
+    y = first(x.data)
+    x.data = Base.tail(x.data)
+    return y, nothing
+end
+@testset "collect of a constructor over a source whose element type narrows" begin
+    @test collect(Iterators.map(Real, NarrowingInbox((1.5, 2)))) == [1.5, 2]
+    @test [Real(x) for x in NarrowingInbox((1.5, 2))] isa Vector{Real}
+    @test Base.infer_return_type(x -> collect(Iterators.map(Float64, x)), Tuple{Vector{Int}}) === Vector{Float64}
+end
+
+# a `copyto!` for another array type that doesn't return the destination
+struct SilentCopy{T,N} <: AbstractArray{T,N}
+    a::Array{T,N}
+end
+Base.size(s::SilentCopy) = size(s.a)
+Base.getindex(s::SilentCopy{T,N}, i::Vararg{Int,N}) where {T,N} = s.a[i...]
+Base.copyto!(d::Array, s::SilentCopy) = (copyto!(d, s.a); nothing)
+@testset "Array constructor with a `copyto!` that returns nothing" begin
+    @test Array{Float64,1}(SilentCopy([1, 2]))::Vector{Float64} == [1, 2]
+    @test Array{Int}(SilentCopy([1 2; 3 4]))::Matrix{Int} == [1 2; 3 4]
+end
+
+struct BackwardItem; x::Int; end
+Base.iterate(v::Vector{BackwardItem}, i=length(v)) = i < 1 ? nothing : (v[i], i - 1)
+struct PlainItem; x::String; end
+@testset "a comprehension uses the iterate of a package's own elements" begin
+    v = BackwardItem.(1:3)
+    @test [x.x for x in v] == collect(x.x for x in v) == [3, 2, 1]
+    @test [x.x == 2 ? "a" : x.x for x in v] == [3, "a", 1]
+    # The callback can still resize what it reads
+    for v in (() -> PlainItem.(string.(1:5)), () -> [1:5;])
+        a = v(); @test_throws ArgumentError [(pop!(a); 1) for _ in a]
+        a = v(); @test_throws BoundsError [(push!(a, a[1]); 1) for _ in a]
+        a = v(); @test_throws BoundsError [(push!(a, a[1]); length(a) > 8 ? "a" : 1) for _ in a]
+    end
+end
+
+struct StoredLog <: AbstractMatrix{Float64}; a::Matrix{Float64}; got::Vector{Any}; end
+Base.size(b::StoredLog) = size(b.a)
+Base.getindex(b::StoredLog, i::Int, j::Int) = b.a[i, j]
+Base.setindex!(b::StoredLog, x, i::Int, j::Int) = (push!(b.got, x); b.a[i, j] = x; b)
+@testset "accumulate! stores a fraction itself in a package's array" begin
+    b = StoredLog(zeros(1, 2), [])
+    accumulate!(+, b, [1//3 1//3]; dims=2)
+    @test b.got == Any[1//3, 2/3] && first(b.got) isa Rational
 end

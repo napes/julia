@@ -273,8 +273,96 @@ foldr(op::F, itr; kw...) where {F} = mapfoldr(identity, op, itr; kw...)
     end
 end
 
+# Only these maps are known to preserve the floating element type. In
+# particular, don't choose the grouping from an inferred return type.
+_fixed_sum(f, op, A) =
+    (op === add_sum || op === (+)) && (f === identity || f === abs || f === abs2) &&
+    A isa Union{AbstractArray{Float32},AbstractArray{Float64}} && _rereadable(A)
+
+# Reading again gives the same element and has no effect. Any other array may compute, draw
+# or count in `getindex`: the generic loops read each element once, and in turn.
+_rereadable(A) = A isa Union{Array,Memory,LinRange,LogRange} ||
+    A isa StepRangeLen && A.ref isa Union{IEEEFloat,TwicePrecision} && A.step isa Union{IEEEFloat,TwicePrecision} ||
+    A isa Union{SubArray,ReshapedArray,ReinterpretArray} && _rereadable(parent(A))
+
+# The order in which `@simd` adds in Julia 1.14.0-rc2 on x86 with AVX2, for every machine
+# and caller: U vectors of N numbers in a row, then vectors of E. provisional, crutcher/verne#3884
+function _sum_shape(::Type{T}, A) where T
+    A isa LinRange && return (8, 1, 8)
+    A isa AbstractRange && T === Float32 && return (8, 2, 4)
+    A isa StepRangeLen && !(A.ref isa T) && return (4, 1, 4)
+    A isa ReinterpretArray && sizeof(eltype(parent(A))) != sizeof(T) && return (1, 1, 1)
+    s = A isa Union{SubArray,ReshapedArray,ReinterpretArray} ? _sum_shape(T, parent(A)) :
+        T === Float32 ? (8, 4, 4) : (4, 4, 4)
+    s === (8, 4, 4) && A isa SubArray && !(A isa FastContiguousSubArray) || return s
+    return A isa FastSubArray || !(A.indices[1] isa AbstractVector{Int}) ? (8, 4, 8) : (4, 4, 4)
+end
+
+@inline _sum_add(f, s, x) = s + f(x)
+@inline _sum_add(::typeof(abs2), s, x) = @inline fma(x, x, s) # muladd depends on the compilation
+
+@inline _sum_halves(x::NTuple{N,Any}) where N =
+    N == 1 ? x[1] : _sum_halves(ntuple(j -> x[j] + x[j + N÷2], Val(N÷2)))
+
+# Add the k numbers from i on in complete rows, with s in the first column.
+@inline function _sum_rows(f::F, A, s, i, k, ::Val{N}, ::Val{U}) where {F,N,U}
+    x = ntuple(u -> ntuple(j -> u == j == 1 ? s : -zero(s), Val(N)), Val(U))
+    r = 0
+    while r < k
+        x = let x = x, i = i + r
+            ntuple(u -> (@inline; ntuple(j -> (@inline;
+                _sum_add(f, x[u][j], @inbounds A[i + ((u-1)*N + j-1)])), Val(N))), Val(U))
+        end
+        r += N*U
+    end
+    return foldl((a, b) -> map(+, a, b), x)
+end
+
+@inline function _sum_block(f::F, A, i, n, ::Val{S}) where {F,S}
+    N, U, E = S
+    s = f(@inbounds A[i]) + f(@inbounds A[i+1])
+    i += 2
+    k = (n - 2) & -(N*U)
+    if k > 0 # out of line for abs, or LLVM orders its vectors for `_sum_halves` and not for the loop
+        s = _sum_halves(f === abs ? (@noinline _sum_rows(f, A, s, i, k, Val(N), Val(U))) :
+                                    _sum_rows(f, A, s, i, k, Val(N), Val(U)))
+    end
+    i += k
+    n = (n - 2) & (N*U - 1)
+    k = n & -E
+    k > 0 && (s = _sum_halves(_sum_rows(f, A, s, i, k, Val(E), Val(1))))
+    for j in k:n-1
+        s = _sum_add(f, s, @inbounds A[i+j])
+    end
+    return s
+end
+
+@noinline function _sum_split(f::F, A, i, n, blksize, shape) where F
+    n > blksize || return _sum_block(f, A, i, n, shape)
+    m = (n + 1) >>> 1
+    return _sum_split(f, A, i, m, blksize, shape) + _sum_split(f, A, i+m, n-m, blksize, shape)
+end
+
+# A NaN is the first one from the left, or that of Inf - Inf on x86, since the instructions
+# would choose among several. Short sums come here only for that: `_mapreduce` stays small.
+@noinline function _sum_fixed(f::F, A::AbstractArray{T}, i, n, blksize) where {F,T}
+    if n >= 16
+        shape = Val(_sum_shape(T, A))
+        s = n > blksize ? _sum_split(f, A, i, n, blksize, shape) : _sum_block(f, A, i, n, shape)
+        isnan(s) || return s
+    end
+    s = -zero(T)
+    for j in 0:n-1
+        x = f(@inbounds A[i+j])
+        isnan(x) && return x + one(T)
+        n < 16 && isnan(s += x) && break
+    end
+    return n < 16 && !isnan(s) ? s : -T(NaN)
+end
+
 mapreduce_impl(f, op, A::AbstractArrayOrBroadcasted, ifirst::Integer, ilast::Integer) =
-    mapreduce_impl(f, op, A, ifirst, ilast, pairwise_blocksize(f, op))
+    _fixed_sum(f, op, A) ? _sum_fixed(f, A, ifirst, ilast - ifirst + 1, pairwise_blocksize(f, op)) :
+        mapreduce_impl(f, op, A, ifirst, ilast, pairwise_blocksize(f, op))
 
 """
     mapreduce(f, op, itrs...; [init])
@@ -453,10 +541,9 @@ function _mapreduce(f, op, ::IndexLinear, A::AbstractArrayOrBroadcasted)
             @inbounds Ai = A[i+=1]
             s = op(s, f(Ai))
         end
-        return s
-    else
-        return mapreduce_impl(f, op, A, first(inds), last(inds))
+        _fixed_sum(f, op, A) && isnan(s) || return s
     end
+    return mapreduce_impl(f, op, A, first(inds), last(inds))
 end
 
 mapreduce(f, op, a::Number) = mapreduce_first(f, op, a)
@@ -485,9 +572,12 @@ use non-associative operations like `-` because it is undefined whether `reduce(
 should be evaluated as `(1-2)-3` or `1-(2-3)`. Use [`foldl`](@ref) or
 [`foldr`](@ref) instead for guaranteed left or right associativity.
 
-Some operations accumulate error. Parallelism will be easier if the reduction can be
-executed in groups. Future versions of Julia might change the algorithm. Note that the
-elements are not reordered if you use an ordered collection.
+For ordered collections, elements are normally combined in iteration order, with
+implementation-dependent grouping. Floating-point reductions may also reorder terms
+to use SIMD instructions. For example, `reduce(+, A)` on a dense `Float32` or
+`Float64` array uses a fixed grouping across optimization levels, but does not
+add consecutive elements first in general. Other reductions may give different
+results at different optimization levels. Use [`foldl`](@ref) for a left-to-right sum.
 
 # Examples
 ```jldoctest

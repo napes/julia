@@ -449,6 +449,14 @@ end
     @test collect(x) == [1, 2, 4]
     @test collect(x) isa Vector{Int}
 
+    @testset "last" begin
+        @test last(skipmissing([1, missing, 2, missing])) === 2
+        @test last(skipmissing([1 missing; 2 missing])) === 2
+        @test last(skipmissing((1, missing))) === 1
+        @test_throws ArgumentError last(skipmissing([missing, missing]))
+        @test_throws ArgumentError last(skipmissing(Int[]))
+    end
+
     @testset "indexing" begin
         x = skipmissing([1, missing, 2, missing, missing])
         @test collect(eachindex(x)) == collect(keys(x)) == [1, 3]
@@ -457,7 +465,12 @@ end
         @test_throws MissingException x[2]
         @test_throws BoundsError x[6]
         @test findfirst(==(2), x) == 3
+        @test findlast(==(2), x) == 3
+        @test findlast(==(1), x) == 1
+        @test findlast(==(3), x) === nothing
         @test findall(==(2), x) == [3]
+        @test collect(pairs(x)) == [1 => 1, 3 => 2]
+        @test collect(Iterators.reverse(pairs(x))) == [3 => 2, 1 => 1]
         @test argmin(x) == 1
         @test findmin(x) == (1, 1)
         @test argmax(x) == 3
@@ -473,6 +486,8 @@ end
         @test_throws BoundsError x[5]
         @test_throws BoundsError x[3, 1]
         @test findfirst(==(2), x) == CartesianIndex(1, 2)
+        @test findlast(==(1), x) == CartesianIndex(2, 1)
+        @test findlast(>(0), x) == CartesianIndex(1, 2)
         @test findall(==(2), x) == [CartesianIndex(1, 2)]
         @test argmin(x) == CartesianIndex(2, 1)
         @test findmin(x) == (1, CartesianIndex(2, 1))
@@ -485,12 +500,16 @@ end
             @test_throws BoundsError x[3]
             @test_throws BoundsError x[3, 1]
             @test findfirst(==(2), x) === nothing
+            @test findlast(==(2), x) === nothing
             @test isempty(findall(==(2), x))
             @test_throws "reducing over an empty collection is not allowed" argmin(x)
             @test_throws "reducing over an empty collection is not allowed" findmin(x)
             @test_throws "reducing over an empty collection is not allowed" argmax(x)
             @test_throws "reducing over an empty collection is not allowed" findmax(x)
         end
+
+        @test findlast(skipmissing((true, missing, true, false, missing))) == 3
+        @test findall(==(3), skipmissing(Dict(:a => 1, :b => missing, :c => 3))) == [:c]
     end
 
     @testset "mapreduce" begin
@@ -679,7 +698,13 @@ end
     @test all(skipmissing(arr) .== skipmissing(newarr))
     @test all(eachindex(skipmissing(arr)) .== eachindex(skipmissing(newarr)))
     @test all(keys(skipmissing(arr)) .== keys(skipmissing(newarr)))
-    @test_broken sum(skipmissing(arr)) == sum(skipmissing(newarr))
+    @test sum(skipmissing(arr)) == sum(skipmissing(newarr))
+    @test sum(skipmissing(Union{NewMissing,Int}[NewMissing(), 1])) == 1
+    struct FlaggedValue
+        value::Int
+    end
+    Base.ismissing(x::FlaggedValue) = iszero(x.value)
+    @test sum(x -> x.value + 1, skipmissing(FlaggedValue.(0:2))) == 5
     @test filter(>(10), skipmissing(arr)) == filter(>(10), skipmissing(newarr))
     @test isequal(sort(vec(arr)), sort(vec(newarr)))
 
@@ -688,4 +713,30 @@ end
     @test coalesce(NewMissing()) === coalesce(NewMissing(), NewMissing()) === missing
     @test @coalesce(NewMissing(), 1) == @coalesce(NewMissing(), NewMissing(), 1) == 1
     @test @coalesce(NewMissing()) === @coalesce(NewMissing(), NewMissing()) === missing
+end
+
+@testset "skipmissing reverses iterated values" begin
+    @test last(skipmissing(0:typemin(Int):typemin(Int))) == typemin(Int)
+    for a in ([1, missing], (1, missing), (a=1, b=missing), [1 missing; 2 3])
+        xs = skipmissing(pairs(a))
+        expected = collect(pairs(a))
+        @test isequal(last(xs), last(expected))
+        @test isequal(collect(Iterators.reverse(xs)), reverse(vec(expected)))
+    end
+    @test last(skipmissing(x for x in (1, missing, 2))) == 2
+    # The types stay those of Base's own wrappers
+    for a in ([missing, 1, 2], (missing, 1, 2), 1:2, view([missing, 1, 2], 1:3))
+        xs = skipmissing(a)
+        r = Iterators.reverse(xs)
+        @test r isa Iterators.Reverse{typeof(xs)}
+        @test Iterators.reverse(r) === xs
+        @test (collect(r), last(r), sum(r), eltype(r)) == ([2, 1], 1, 3, Int)
+        @test Base.IteratorSize(r) === Base.SizeUnknown()
+        @test pairs(xs) isa Base.Generator{<:Iterators.Zip}
+        @test collect(Iterators.reverse(pairs(xs))) == reverse(collect(pairs(xs)))
+    end
+    @test isempty(Iterators.reverse(skipmissing([missing])))
+    # The same length isn't known of other keys
+    xs = skipmissing([missing, 1])
+    @test_throws ArgumentError Iterators.reverse(zip(Iterators.filter(isodd, 1:2), xs))
 end

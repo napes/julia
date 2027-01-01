@@ -138,9 +138,9 @@ function (ss::SummarySize)(obj::DataType)
     key = pointer_from_objref(obj)
     haskey(ss.seen, key) ? (return 0) : (ss.seen[key] = true)
     size::Int = ss.count ? 1 : sizeof(DataType)
-    size += ss(obj.parameters)::Int
+    size += ss(getfield(obj, :parameters))::Int
     if isdefined(obj, :types)
-        size += ss(obj.types)::Int
+        size += ss(getfield(obj, :types))::Int
     end
     return size
 end
@@ -196,7 +196,7 @@ function (ss::SummarySize)(obj::Module)
                 end
                 if isa(value, DataType) && parentmodule(value) === obj && nameof(value) === binding
                     # charge a TypeName to its module (but not to the type)
-                    size += ss(value.name)::Int
+                    size += ss(getfield(value, :name))::Int
                 end
             end
         end

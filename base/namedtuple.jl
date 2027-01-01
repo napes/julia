@@ -279,9 +279,23 @@ end
 
 function merge_types(names::Tuple{Vararg{Symbol}}, a::Type{<:NamedTuple}, b::Type{<:NamedTuple})
     @nospecialize
-    @_total_meta
-    bn = _nt_names(b)
-    return Tuple{Any[ fieldtype(sym_in(names[n], bn) ? b : a, names[n]) for n in 1:length(names) ]...}
+    @_foldable_meta
+    t = _try_merge_types(names, a, b, _nt_names(b))
+    t isa Type || throw(t)
+    return t
+end
+
+# A missing field or an invalid tuple type must still throw, even if the
+# caller discards the result. Return the error to the caller so the loop
+# itself can be evaluated at compile time with --check-bounds=no.
+function _try_merge_types(names::Tuple{Vararg{Symbol}}, a::Type{<:NamedTuple}, b::Type{<:NamedTuple}, bn)
+    @nospecialize
+    @_foldable_meta
+    try
+        return Tuple{Any[ fieldtype(sym_in(names[n], bn) ? b : a, names[n]) for n in 1:length(names) ]...}
+    catch e
+        return e
+    end
 end
 
 function merge_fallback(a::NamedTuple, b::NamedTuple,

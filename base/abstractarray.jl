@@ -503,10 +503,25 @@ Bool[]
 ```
 """
 first(itr, n::Integer) = collect(Iterators.take(itr, n))
+# Counted slices need a length even for ordinal types without checked
+# subtraction. A minimum signed stride has magnitude at least 128, so
+# the element count fits even when the stride cannot be negated.
+_slice_length(v) = checked_length(v)
+_slice_length(r::OrdinalRange{<:AbstractChar}) = length(r)
+function _slice_length(r::StepRange{<:_RangeWrappingInteger,S}) where {S<:_RangeWrappingInteger}
+    return S <: Signed && step(r) == typemin(S) ? length(r) : checked_length(r)
+end
+
+function _empty_minimum_slice(v, n)
+    return iszero(n) && v isa StepRange && eltype(v) <: _RangeWrappingInteger &&
+        step(v) isa _RangeWrappingInteger && step(v) < 0 && step(v) == typemin(typeof(step(v)))
+end
+
 # Faster method for vectors
 function first(v::AbstractVector, n::Integer)
     n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
-    v[range(begin, length=min(n, checked_length(v)))]
+    _empty_minimum_slice(v, n) && return v[range(firstindex(v), length=min(n, 0))]
+    v[range(begin, length=min(n, _slice_length(v)))]
 end
 
 """
@@ -556,7 +571,8 @@ last(itr, n::Integer) = reverse!(collect(Iterators.take(Iterators.reverse(itr), 
 # Faster method for arrays
 function last(v::AbstractVector, n::Integer)
     n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
-    v[range(stop=lastindex(v), length=min(n, checked_length(v)))]
+    _empty_minimum_slice(v, n) && return v[range(firstindex(v), length=min(n, 0))]
+    v[range(stop=lastindex(v), length=min(n, _slice_length(v)))]
 end
 
 """
@@ -938,7 +954,11 @@ end
 # defined at this point in bootstrap.
 typeof(function copyto! end).name.max_methods = UInt8(1)
 
-function copyto!(dest::AbstractArray, src)
+copyto!(dest::AbstractArray, src) = _copyto_iter!(dest, src, false)
+
+# An existing destination can be larger than the source. A newly allocated
+# collection must be filled completely before it can be returned.
+@inline function _copyto_iter!(dest::AbstractArray, src, exact::Bool)
     destiter = eachindex(dest)
     y = iterate(destiter)
     for x in src
@@ -947,12 +967,15 @@ function copyto!(dest::AbstractArray, src)
         dest[y[1]] = x
         y = iterate(destiter, y[2])
     end
+    exact && y !== nothing && _collection_too_short()
     return dest
 end
 
+_collection_too_long() = throw(ArgumentError("iterator produced more elements than expected"))
+
 function copyto!(dest::AbstractArray, dstart::Integer, src)
     i = Int(dstart)
-    if haslength(src) && length(dest) > 0
+    if _sure_length(src) && length(dest) > 0
         n = length(src)
         n == 0 && return dest
         @boundscheck checkbounds(dest, i)
@@ -1128,7 +1151,10 @@ function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle:
 end
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray)
-    copyto!(dest, dstart, src, first(LinearIndices(src)), length(src))
+    inds = LinearIndices(src)
+    n = length(src)
+    n == length(inds) || throw(DimensionMismatch("array length does not match its axes"))
+    copyto!(dest, dstart, src, first(inds), n)
 end
 
 function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray, sstart::Integer)
@@ -1597,6 +1623,46 @@ function _unaliascopy(A, C)
 end
 unaliascopy(A) = A
 
+# Whether the elements of `A` are views of what `A` itself stores, as those of `Slices` are. Such
+# an element changes when another one is stored in its place. So whoever moves elements within
+# `A` has to copy the ones that are still needed. This is true only for arrays of Base that are known
+# to give the views: another array with such a `parent` may copy its elements on reading.
+# provisional, crutcher/verne#3772
+_hasviewelements(::Any) = false
+
+# Whether `copy(A)` needs a `similar` that Base doesn't have
+_hasidentityaxes(A::AbstractArray) = any(ax -> ax isa IdentityUnitRange, axes(A))
+
+# A copy of an element of `A` for `_hasviewelements(A)`, which stays as it is when `A` changes
+_detachelement(x) = x
+function _detachelement(x::AbstractArray)
+    _hasidentityaxes(x) && return unaliascopy(x)
+    return _hasviewelements(x) ? map(_detachelement, x) : copy(x)
+end
+
+# `A[i] = x` for `_hasviewelements(A)` and a detached `x`. (Without dimensions, `A[i] = x` would store
+# `x` itself, not what it contains.)
+_storeviewelement!(A::AbstractArray, i, x) = (A[i] = x; nothing)
+_storeviewelement!(A::AbstractArray, i, x::AbstractArray{<:Any,0}) = (A[i] .= x; nothing)
+
+# `A[i], A[j] = A[j], A[i]` for `_hasviewelements(A)`
+function _swapviewelements!(A::AbstractArray, i, j)
+    x, y = _detachelement(A[i]), _detachelement(A[j])
+    _storeviewelement!(A, i, y)
+    _storeviewelement!(A, j, x)
+    return nothing
+end
+
+# Store the detached elements `B` in `A` at the indices `I` for `_hasviewelements(A)`
+function _storeviewelements!(A::AbstractArray, B, I)
+    length(I) == length(B) || throw(DimensionMismatch(
+        "tried to assign $(length(B)) elements to $(length(I)) destinations"))
+    for (i, x) in zip(I, B)
+        _storeviewelement!(A, i, x)
+    end
+    return A
+end
+
 """
     Base.mightalias(A::AbstractArray, B::AbstractArray)
 
@@ -1889,12 +1955,30 @@ end
 _cs(d, a, b) = (a == b ? a : throw(DimensionMismatch(
     "mismatch in dimension $d (expected $a got $b)")))
 
+# Read general iterators once. Their axes can disagree even when iteration succeeds. Stop behind
+# the first dimension that is refused: the caller of the function still has those after it.
+_reusable_dims(dims::Union{Integer,Tuple,AbstractArray}, refused) = dims
+function _reusable_dims(dims, refused::F) where F
+    if dims isa Generator{<:Union{Tuple,OneTo{Int},UnitRange{Int}},typeof(identity)}
+        return dims.iter
+    end
+    # A Stateful iterator has no reusable axes. Don't build a dynamic tuple for it.
+    once = dims isa Iterators.Stateful
+    seen = once ? eltype(dims)[] : Any[]
+    for d in dims
+        push!(seen, d)
+        refused(d) === true && break
+    end
+    return once ? seen : (seen...,)
+end
+
 dims2cat(::Val{dims}) where dims = dims2cat(dims)
 function dims2cat(dims)
-    if any(≤(0), dims)
+    ds = _reusable_dims(dims, ≤(0))
+    if any(≤(0), ds)
         throw(ArgumentError("All cat dimensions must be positive integers, but got $dims"))
     end
-    ntuple(in(dims), maximum(dims))
+    ntuple(in(ds), maximum(ds))
 end
 
 _cat(dims, X...) = _cat_t(dims, promote_eltypeof(X...), X...)
@@ -2967,18 +3051,39 @@ function _typed_stack(::Colon, ::Type{T}, ::Type{S}, A, Aax=_iterator_axes(A)) w
     nothing === xit && return _empty_stack(:, T, S, A)
     x1, _ = xit
     ax1 = _iterator_axes(x1)
-    B = similar(_ensure_array(x1), T, ax1..., Aax...)
+    # Preserve custom similar methods, including similar(a, T) for a zero-dimensional array.
+    # With no axes, the fallback 1:0 template would supply the wrong shape.
+    B = if isempty(ax1) && isempty(Aax) && !(x1 isa AbstractArray)
+        Array{T,0}(undef)
+    else
+        similar(_ensure_array(x1), T, ax1..., Aax...)
+    end
     off = firstindex(B)
-    len = length(x1)
+    len = Int(length(x1))
+    len == prod(length, ax1; init=1) || throw(DimensionMismatch("slice length does not match its axes"))
+    remaining = prod(length, Aax; init=1)
     while xit !== nothing
+        remaining == 0 && _collection_too_long()
+        remaining -= 1
         x, state = xit
         _stack_size_check(x, ax1)
-        copyto!(B, off, x)
+        # As in _collect_copy!, a shaped slice may support copyto! without iteration.
+        # A copyto! that a package has for its own type is used, too.
+        if x isa Union{AbstractArray,Tuple} || !applicable(iterate, x) || _own_copyto(B, x)
+            copyto!(B, off, x)
+        else
+            _dim_stack_slice!(B, x, off, len, 1, len)
+        end
         off += len
         xit = iterate(A, state)
     end
-    B
+    remaining == 0 || _collection_too_short()
+    return B
 end
+
+_from_base(x) = moduleroot(parentmodule(x)) in (Core, Base)
+_own_copyto(B, x) = !(_from_base(typeof(B)) && _from_base(typeof(x))) &&
+    !_from_base(which(copyto!, Tuple{typeof(B),Int,typeof(x)}))
 
 _iterator_axes(x) = _iterator_axes(x, IteratorSize(x))
 _iterator_axes(x, ::HasLength) = (OneTo(length(x)),)
@@ -3033,13 +3138,19 @@ function _dim_stack!(dims::Int, B::AbstractArray, x1, xrest)
     stride = before * size(B, dims)
     # Linear index in B of the first element of the current slice
     off = firstindex(B)
+    remaining = size(B, dims)
+    remaining == 0 && _collection_too_long()
+    remaining -= 1
     _dim_stack_slice!(B, x1, off, before, after, stride)
     ax1 = _iterator_axes(x1)
     for x in xrest
+        remaining == 0 && _collection_too_long()
+        remaining -= 1
         _stack_size_check(x, ax1)
         off += before
         _dim_stack_slice!(B, x, off, before, after, stride)
     end
+    remaining == 0 || _collection_too_short()
     return nothing
 end
 
@@ -3067,7 +3178,10 @@ end
     else
         # Same as above, but for slices which can only be iterated
         lo = 0  # position within the current block
+        remaining = before * after
         for v in x
+            remaining == 0 && _collection_too_long()
+            remaining -= 1
             B[off + lo] = v
             lo += 1
             if lo == before
@@ -3075,6 +3189,7 @@ end
                 off += stride
             end
         end
+        remaining == 0 || _collection_too_short()
     end
     return nothing
 end
@@ -3096,9 +3211,17 @@ _empty_stack(_...) = throw(ArgumentError("`stack` on an empty collection is not 
 
 ## Reductions and accumulates ##
 
+_length_can_wrap(A) = A isa OrdinalRange
+
+# A long range can have an empty axis when its length overflows.
+function _same_axes(A, B)
+    axes(A) == axes(B) || return false
+    return !(_length_can_wrap(A) || _length_can_wrap(B)) || isempty(A) == isempty(B)
+end
+
 function isequal(A::AbstractArray, B::AbstractArray)
     if A === B return true end
-    if axes(A) != axes(B)
+    if !_same_axes(A, B)
         return false
     end
     for (a, b) in zip(A, B)
@@ -3112,13 +3235,21 @@ end
 function cmp(A::AbstractVector, B::AbstractVector)
     ai1, bi1 = firstindex(A), firstindex(B)
     isequal(ai1, bi1) || return cmp(ai1, bi1)
+    n, x, y = 0, nothing, nothing
     for (a, b) in zip(A, B)
         if !isequal(a, b)
             return isless(a, b) ? -1 : 1
         end
+        n, x, y = n + 1, a, b
+    end
+    if _length_can_wrap(A) || _length_can_wrap(B)
+        return cmp(_past_prefix(A, n, x), _past_prefix(B, n, y))
     end
     return cmp(length(A), length(B))
 end
+# A range can extend past a matching prefix even if its length wraps to zero.
+_past_prefix(v, n, _) = n != length(v)
+_past_prefix(r::OrdinalRange, n, x) = iszero(n) ? !isempty(r) : x != last(r)
 
 """
     isless(A::AbstractArray{<:Any,0}, B::AbstractArray{<:Any,0})
@@ -3140,7 +3271,7 @@ isless(A::AbstractVector, B::AbstractVector) = cmp(A, B) < 0
 OrderStyle(::Type{<:AbstractVector{T}}) where {T} = OrderStyle(T)
 
 function (==)(A::AbstractArray, B::AbstractArray)
-    if axes(A) != axes(B)
+    if !_same_axes(A, B)
         return false
     end
     anymissing = false
@@ -3376,6 +3507,7 @@ one *without* a colon in the slice. This is `view(A,:,i,:)`, whereas
 values in the slice without affecting `A`.
 """
 @constprop :aggressive function mapslices(f, A::AbstractArray; dims)
+    dims = _reusable_dims(dims, d -> !(d isa Integer && 1 <= d <= ndims(A)))
     isempty(dims) && return map(f, A)
 
     for d in dims
@@ -3389,7 +3521,7 @@ values in the slice without affecting `A`.
     dim_mask = ntuple(d -> d in dims, ndims(A))
 
     # Apply the function to the first slice in order to determine the next steps
-    idx1 = ntuple(d -> d in dims ? (:) : firstindex(A,d), ndims(A))
+    idx1 = ntuple(d -> dim_mask[d] ? (:) : firstindex(A,d), ndims(A))
     Aslice = A[idx1...]
     r1 = f(Aslice)
 
@@ -3412,7 +3544,7 @@ values in the slice without affecting `A`.
     # Determine result size and allocate. We always pad ndims(res1) out to length(dims):
     din = Ref(0)
     Rsize = ntuple(ndims(A)) do d
-        if d in dims
+        if dim_mask[d]
             axes(res1, din[] += 1)
         else
             axes(A,d)
@@ -3422,11 +3554,11 @@ values in the slice without affecting `A`.
 
     # Determine iteration space. It will be convenient in the loop to mask N-dimensional
     # CartesianIndices, with some trivial dimensions:
-    itershape = ntuple(d -> d in dims ? Base.OneTo(1) : axes(A,d), ndims(A))
+    itershape = ntuple(d -> dim_mask[d] ? Base.OneTo(1) : axes(A,d), ndims(A))
     indices = Iterators.drop(CartesianIndices(itershape), 1)
 
     # That skips the first element, which we already have:
-    ridx = ntuple(d -> d in dims ? Slice(axes(R,d)) : firstindex(A,d), ndims(A))
+    ridx = ntuple(d -> dim_mask[d] ? Slice(axes(R,d)) : firstindex(A,d), ndims(A))
     concatenate_setindex!(R, res1, ridx...)
 
     # In some cases, we can re-use the first slice for a dramatic performance

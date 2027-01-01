@@ -90,7 +90,8 @@ mutable struct Dict{K,V} <: AbstractDict{K,V}
 end
 function Dict{K,V}(kv) where V where K
     h = Dict{K,V}()
-    haslength(kv) && sizehint!(h, Int(length(kv))::Int)
+    _sure_length(kv) && sizehint!(h, Int(length(kv))::Int)
+    kv isa ImmutableDict && return _store_newest!(h, kv)
     for (k,v) in kv
         h[k] = v
     end
@@ -238,7 +239,8 @@ function empty!(h::Dict{K,V}) where V where K
 end
 
 # get the index where a key is stored, or -1 if not present
-function ht_keyindex(h::Dict{K,V}, key) where V where K
+# A caller probing a particular hash may restrict which keys to compare.
+function ht_keyindex(h::Dict{K,V}, key, eq=isequal) where V where K
     isempty(h) && return -1
     sz = length(h.keys)
     iter = 0
@@ -251,7 +253,7 @@ function ht_keyindex(h::Dict{K,V}, key) where V where K
         isslotempty(h,index) && return -1
         if sh == h.slots[index]
             k = keys[index]
-            if (key ===  k || isequal(key, k))
+            if (key === k || eq(key, k))
                 return index
             end
         end
@@ -752,7 +754,7 @@ end
 
 function mergewith!(combine, d1::Dict{K, V}, d2::AbstractDict) where {K, V}
     haslength(d2) && sizehint!(d1, length(d1) + length(d2), shrink=false)
-    for (k, v) in d2
+    for (k, v) in _merge_entries(d2)
         i, sh = ht_keyindex2_shorthash!(d1, k)
         if i > 0
             d1.vals[i] = combine(d1.vals[i], v)
@@ -863,6 +865,190 @@ function iterate(d::ImmutableDict{K,V}, t=d) where {K, V}
 end
 length(t::ImmutableDict) = count(Returns(true), t)
 isempty(t::ImmutableDict) = !isdefined(t, :parent)
+
+# Counting the entries visits every key. For machine integers, check at
+# the same time whether strict order already rules out shadowed bindings.
+function _length_and_ordered(d::ImmutableDict{<:BitInteger})
+    isempty(d) && return 0, true
+    n = 1
+    prev = d.key
+    p = d.parent
+    up = down = true
+    while !isempty(p)
+        up &= prev < p.key
+        down &= prev > p.key
+        prev = p.key
+        n += 1
+        p = p.parent
+    end
+    return n, up || down
+end
+
+function _dict_equal(l::ImmutableDict{<:BitInteger}, r::Dict, cmp::F) where F
+    n, ordered = _length_and_ordered(l)
+    n == length(r) || return false
+    return ordered ? _dict_pairs_equal(l, r, cmp) : _dict_entries_equal(l, r, cmp)
+end
+_dict_equal(l::Dict, r::ImmutableDict{<:BitInteger}, cmp::F) where F = _dict_equal(r, l, cmp)
+
+# Iteration includes shadowed bindings in newest-first order. When merging,
+# each input contributes its lookup value exactly once, even with a combiner.
+function _merge_entries(d::ImmutableDict{K}) where K
+    K <: BitInteger && last(_length_and_ordered(d)) && return d
+    seen = Set{K}()
+    return Iterators.filter(p -> !in!(p.first, seen), d)
+end
+# Keys that are equal but not identical are different ones for an `IdDict`.
+function _merge_entries(::IdDict, d::ImmutableDict{K}) where K
+    seen = IdSet{K}()
+    return Iterators.filter(p -> !in!(p.first, seen), d)
+end
+
+# Fill the empty `h`. The newest binding of a key comes first, so an older one is left out. Each
+# key and value is converted once, and only the converted key is hashed, once, as `h[k] = v` does.
+function _store_newest!(h::Dict{K,V}, d::ImmutableDict) where {K,V}
+    for (k0, v0) in d
+        if k0 isa K
+            k = k0
+        else
+            k = convert(K, k0)::K
+            isequal(k, k0)::Bool || throw(KeyTypeError(K, k0))
+        end
+        v = v0 isa V ? v0 : convert(V, v0)::V
+        i, sh = ht_keyindex2_shorthash!(h, k)
+        i < 0 && @inbounds _setindex!(h, v, k, -i, sh)
+    end
+    return h
+end
+
+# Without conversions we can store each pair directly. An existing key
+# might belong to the destination or to a newer binding in the source.
+# Only replay visible bindings if a later write actually displaced one.
+function _merge_into!(d::Dict{K,V}, src::ImmutableDict{<:K,<:V}) where {K,V}
+    changed = false
+    for (k, v) in src
+        i, sh = ht_keyindex2_shorthash!(d, k)
+        if i < 0
+            _setindex!(d, v, k, -i, sh)
+        elseif !(d.keys[i] === k && d.vals[i] === v)
+            d.age += 1
+            d.keys[i] = k
+            d.vals[i] = v
+            changed = true
+        end
+    end
+    if changed
+        for (k, v) in src
+            i = ht_keyindex(d, k)
+            if i < 0 || !(d.keys[i] === k && d.vals[i] === v)
+                return _merge_pairs!(d, _merge_entries(src))
+            end
+        end
+    end
+    return d
+end
+
+# Match the nth newest binding of each key with the nth newest on the
+# other side. Unrelated keys may be interleaved differently. A linked
+# list scan costs no extra storage and matches the usual quadratic lookup.
+function _dict_entries_equal(l::ImmutableDict, r::ImmutableDict, cmp::F) where {F}
+    anymissing = false
+    for (i, (key, val)) in enumerate(l)
+        n = 1
+        p = l
+        for _ in 1:i-1
+            n += isequal(p.key, key)
+            p = p.parent
+        end
+        p = r
+        while !isempty(p)
+            n -= isequal(p.key, key)
+            n == 0 && break
+            p = p.parent
+        end
+        isempty(p) && return false
+        same = cmp(val, p.value)
+        if ismissing(same)
+            anymissing = true
+        elseif !same
+            return false
+        end
+    end
+    return anymissing ? missing : true
+end
+
+# An ordinary dictionary has just one value per key. A shadowed binding
+# cannot be matched a second time, even when both values are identical.
+function _dict_entries_equal(l::ImmutableDict, r, cmp::F) where {F}
+    if r isa Dict && length(r) > 16
+        # The Dict already indexes the keys. Mark one bit per matched
+        # slot, unless a large size hint left the table very sparse.
+        if length(r.slots) ÷ 64 <= length(r)
+            matched = falses(length(r.slots))
+            anymissing = false
+            for (k, v) in l
+                i = ht_keyindex(r, k)
+                (i < 0 || matched[i]) && return false
+                matched[i] = true
+                # Compare in the same order as in(k => v, r, cmp).
+                same = cmp(r.vals[i], v)
+                if ismissing(same)
+                    anymissing = true
+                elseif !same
+                    return false
+                end
+            end
+            return anymissing ? missing : true
+        else
+            seen = Set{keytype(l)}()
+            for (k, _) in l
+                in!(k, seen) && return false
+            end
+        end
+        return _dict_pairs_equal(l, r, cmp)
+    end
+    _has_shadowed_bindings(l) && return false
+    return _dict_pairs_equal(l, r, cmp)
+end
+
+function _has_shadowed_bindings(p::ImmutableDict)
+    while !isempty(p)
+        haskey(p.parent, p.key) && return true
+        p = p.parent
+    end
+    return false
+end
+
+# Whether `==` of two values of the type `T` is surely a `Bool`: they are no collections or
+# structures, which can have `missing` in them, or collections of nothing else.
+function _compares_to_bool(@nospecialize T)
+    @_foldable_meta
+    T <: Union{Number, AbstractString, AbstractChar, Symbol, Nothing} && return true
+    T isa Union && return _compares_to_bool(getfield(T, :a)) && _compares_to_bool(getfield(T, :b))
+    T isa DataType || return false
+    if T <: Tuple
+        for p in getfield(T, :parameters)
+            _compares_to_bool(unwrapva(p)) || return false
+        end
+        return true
+    end
+    return T <: AbstractArray && _compares_to_bool(eltype(T))
+end
+
+function _dict_entries_equal(l::AbstractDict, r::ImmutableDict, cmp::F) where {F}
+    # A Dict can index the bindings directly. Other left operands need only iterate.
+    l isa Dict && return _dict_entries_equal(r, l, cmp)
+    _has_shadowed_bindings(r) && return false
+    # With one binding per key `in` finds the right one, and its result is a `Bool`.
+    _compares_to_bool(Union{valtype(l), valtype(r)}) && return all(pair -> in(pair, r, cmp), l)
+    # Compare the value directly, so that `missing` can propagate. The values of
+    # somebody else's dictionary needn't be of the type that it declares.
+    return all(l) do (key, value)
+        v = get(r, key, secret_table_token)
+        v !== secret_table_token && cmp(value, v)
+    end
+end
+
 empty(::ImmutableDict, ::Type{K}, ::Type{V}) where {K, V} = ImmutableDict{K,V}()
 
 """

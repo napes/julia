@@ -563,8 +563,8 @@ julia> BitArray(x+y == 3 for x = 1:2 for y = 1:3)
  0
 ```
 """
-BitArray(itr) = gen_bitarray(IteratorSize(itr), itr)
-BitArray{N}(itr) where N = gen_bitarrayN(BitArray{N}, IteratorSize(itr), itr)
+BitArray(itr) = gen_bitarray(_collect_size(itr), itr)
+BitArray{N}(itr) where N = gen_bitarrayN(BitArray{N}, _collect_size(itr), itr)::BitArray{N}
 
 convert(::Type{T}, a::AbstractArray) where {T<:BitArray} = a isa T ? a : T(a)::T
 
@@ -575,15 +575,13 @@ gen_bitarray(isz::IteratorSize, itr) = gen_bitarray_from_itr(itr)
 # generic iterable with known shape
 function gen_bitarray(::HasShape, itr)
     B = BitArray(undef, size(itr))
-    for (I,x) in zip(CartesianIndices(axes(itr)), itr)
-        B[I] = x
-    end
-    return B
+    return _copyto_iter!(B, itr, true)
 end
 
 # generator with known shape or length
-function gen_bitarray(::HasShape, itr::Generator)
-    B = BitArray(undef, size(itr))
+function gen_bitarray(isz::HasShape, itr::Generator)
+    # `enumerate`, `zip` and `pairs` have a shape, but no `ndims`
+    B = BitArray(undef, map(length, _similar_shape(itr, isz)))
     return fill_bitarray_from_itr!(B, itr)
 end
 function gen_bitarray(::HasLength, itr)
@@ -591,6 +589,10 @@ function gen_bitarray(::HasLength, itr)
     return fill_bitarray_from_itr!(b, itr)
 end
 
+function gen_bitarray(::SizeUnknown, itr)
+    _may_end(itr) || throw(ArgumentError("infinite-size iterable used in BitArray constructor"))
+    return gen_bitarray_from_itr(itr)
+end
 gen_bitarray(::IsInfinite, itr) =  throw(ArgumentError("infinite-size iterable used in BitArray constructor"))
 
 gen_bitarrayN(::Type{BitVector}, itsz, itr)                        = gen_bitarray(itsz, itr)
@@ -642,12 +644,17 @@ function fill_bitarray_from_itr!(B::BitArray, itr)
         @inbounds C[ind] = x
         ind += 1
         if ind > bitcache_size
+            ((cind-1) << 6) + bitcache_size <= length(B) || _collection_too_long()
             dumpbitcache(Bc, cind, C)
             cind += bitcache_chunks
             ind = 1
         end
         y = iterate(itr, st)
     end
+    # Include pending bits in the count, before padding the cache.
+    filled = ((cind-1) << 6) + ind - 1
+    filled > length(B) && _collection_too_long()
+    filled < length(B) && _collection_too_short()
     if ind > 1
         @inbounds C[ind:bitcache_size] .= false
         dumpbitcache(Bc, cind, C)
@@ -1128,11 +1135,7 @@ end
 
 function splice!(B::BitVector, r::Union{AbstractUnitRange{Int}, Integer}, ins)
     Bins = BitVector(undef, length(ins))
-    i = 1
-    for x in ins
-        Bins[i] = x
-        i += 1
-    end
+    _copyto_iter!(Bins, ins, true)
     return splice!(B, r, Bins)
 end
 
@@ -1530,20 +1533,100 @@ function findnext(pred::Fix2{<:Union{typeof(isequal),typeof(==)},Bool},
 end
 #findfirst(B::BitArray, v) = findnext(B, 1, v)  ## defined in array.jl
 
-# returns the index of the first element for which the function returns true
-findnext(testf::Function, B::BitArray, start::Integer) = _findnext_int(testf, B, Int(start))
-function _findnext_int(testf::Function, B::BitArray, start::Int)
-    f0::Bool = testf(false)
-    f1::Bool = testf(true)
-    !f0 && f1 && return findnext(B, start)
-    f0 && !f1 && return findnextnot(B, start)
+# Scan whole chunks for known predicates. Other predicates may have side effects
+# or throw on a value the search never reaches.
+const _BitTruePredicate = Union{typeof(identity),typeof(!iszero),typeof(isone),typeof(isodd)}
+const _BitFalsePredicate = Union{typeof(!),typeof(~),typeof(iszero),typeof(iseven)}
+# Both calls are safe only for known comparisons on built-in scalars.
+# Even an isbits value of a user-defined type can have an effectful ==.
+const _BitComparison = Union{typeof(==),typeof(isequal),typeof(!=),typeof(<),
+                             typeof(<=),typeof(>),typeof(>=),typeof(isless)}
+const _BitScalar = Union{Bool,BitInteger,IEEEFloat}
+_bit_scalar_test(f) = f isa Union{Fix1{<:_BitComparison},Fix2{<:_BitComparison}} && _bit_scalar(f.x) ||
+    f isa Fix2{typeof(in),<:Union{Array{<:_BitScalar},Tuple{Vararg{_BitScalar}},UnitRange{<:BitInteger}}}
+_bit_scalar(x) = x isa _BitScalar # mpfr.jl adds the number types that are defined later
 
-    start > 0 || throw(BoundsError(B, start))
-    start > length(B) && return nothing
-    f0 && f1 && return start
-    return nothing # last case: !f0 && !f1
+# A result that `Bool` takes, as 1 and 0, counts as in a typed variable.
+@inline _bithit(f::F, v::Bool) where {F} = convert(Bool, f(v))::Bool
+
+# After the first miss, scan the leading run in packed storage. The loop
+# over that finite range can disappear for a constant predicate result.
+# This says nothing about the effects or termination of the predicate.
+@noinline function _findinrun(f::F, ::Val{v}, indices::Union{UnitRange{Int}, StepRange{Int,Int}}) where {F,v}
+    @_terminates_locally_meta
+    for i in indices
+        _bithit(f, v) && return i
+    end
+    return nothing
 end
-#findfirst(testf::Function, B::BitArray) = findnext(testf, B, 1)  ## defined in array.jl
+
+@inline _bitindices(start, stop, rev) = rev ? (start:-1:stop) : (start:stop)
+
+# Expose both constants to inference. A constant miss need not be pure,
+# so use the result only to select a loop, never to omit a call.
+@inline _bitmatch(f, v) = (v ? _bithit(f, true) : _bithit(f, false)) ? 1 : nothing
+@noinline function _findbitmiss(f::F, B::BitArray, start, stop, rev) where F
+    @_terminates_locally_meta
+    for i in _bitindices(start, stop, rev)
+        # Recheck both bounds after each callback. A nonthrowing read lets
+        # the optimizer discard the loop when both calls are pure misses.
+        1 <= i <= length(B) || return nothing
+        chunks = B.chunks
+        j, k = get_chunks_id(i)
+        checkbounds(Bool, chunks, j) || return nothing
+        word = memoryrefget(memoryrefnew(chunks.ref, j, false), :not_atomic, false)
+        v = (word & (UInt64(1) << k)) != 0
+        _bitmatch(f, v) === nothing || return i
+    end
+    return nothing
+end
+
+@inline function _findbit(f::F, B, start, rev) where F
+    f === ismissing && return nothing
+    if _bit_scalar_test(f)
+        f0, f1 = f(false), f(true)
+        f0 == f1 && return f0 ? start : nothing
+        if rev
+            return f1 ? findprev(B, start) : findprevnot(B, start)
+        else
+            return f1 ? findnext(B, start) : findnextnot(B, start)
+        end
+    end
+    stop = rev ? 1 : length(B)
+    # Captured arrays or counters need a live scalar scan.
+    if isbits(f)
+        if @isdefined(_return_type) && _return_type(_bitmatch, Tuple{F,Bool}) === Nothing
+            return _findbitmiss(f, B, start, stop, rev)
+        end
+        v = B[start]
+        _bithit(f, v) && return start
+        start == stop && return nothing
+        step = rev ? -1 : 1
+        start += step
+        j = if rev
+            v ? findprevnot(B, start) : findprev(B, start)
+        else
+            v ? findnextnot(B, start) : findnext(B, start)
+        end
+        run = _bitindices(start, j === nothing ? stop : j - step, rev)
+        i = v ? _findinrun(f, Val(true), run) : _findinrun(f, Val(false), run)
+        (i !== nothing || j === nothing) && return i
+        start = j
+    end
+    for i in _bitindices(start, stop, rev)
+        _bithit(f, B[i]) && return i
+    end
+    return nothing
+end
+
+@inline function findnext(testf::F, B::BitArray, start::Integer) where {F<:Function}
+    testf isa _BitTruePredicate && return findnext(B, start)
+    testf isa _BitFalsePredicate && return findnextnot(B, Int(start))
+    i = Int(start)
+    i > 0 || throw(BoundsError(B, i))
+    i > length(B) && return nothing
+    return _findbit(testf, B, i, false)
+end
 
 function unsafe_bitfindprev(Bc::Vector{UInt64}, start::Int)
     chunk_start = _div64(start-1)+1
@@ -1606,20 +1689,14 @@ function findprev(pred::Fix2{<:Union{typeof(isequal),typeof(==)},Bool},
 end
 #findlast(B::BitArray, v) = findprev(B, 1, v)  ## defined in array.jl
 
-# returns the index of the previous element for which the function returns true
-findprev(testf::Function, B::BitArray, start::Integer) = _findprev_int(testf, B, Int(start))
-function _findprev_int(testf::Function, B::BitArray, start::Int)
-    f0::Bool = testf(false)
-    f1::Bool = testf(true)
-    !f0 && f1 && return findprev(B, start)
-    f0 && !f1 && return findprevnot(B, start)
-
-    start > 0 || return nothing
-    start > length(B) && throw(BoundsError(B, start))
-    f0 && f1 && return start
-    return nothing # last case: !f0 && !f1
+@inline function findprev(testf::F, B::BitArray, start::Integer) where {F<:Function}
+    testf isa _BitTruePredicate && return findprev(B, start)
+    testf isa _BitFalsePredicate && return findprevnot(B, Int(start))
+    i = Int(start)
+    i > length(B) && throw(BoundsError(B, i))
+    i > 0 || return nothing
+    return _findbit(testf, B, i, true)
 end
-#findlast(testf::Function, B::BitArray) = findprev(testf, B, 1)  ## defined in array.jl
 
 function findmax(a::BitArray)
     isempty(a) && throw(ArgumentError("BitArray must be non-empty"))

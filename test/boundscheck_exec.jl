@@ -7,6 +7,25 @@ using Test, Random, InteractiveUtils
 @enum BCOption bc_default bc_on bc_off
 bc_opt = BCOption(Base.JLOptions().check_bounds)
 
+@testset "Tuple type inference with and without bounds checks" begin
+    @test Core.Compiler.return_type(collect, Tuple{Tuple{Int, Float64}}) === Vector{Real}
+    @test Core.Compiler.return_type(Set, Tuple{Tuple{Int, Float64}}) === Set{Real}
+    union_eltype() = Base._compute_eltype(Union{Tuple{}, Tuple{Int}, Tuple{Missing}, Tuple{Float64}})
+    @test Core.Compiler.return_type(union_eltype, Tuple{}) === Core.TypeEgal{Union{Missing,Real}}
+    merge_example() = Base.merge_fallback((a=1, b=2.0), (b="x", c=3), (:a, :b), (:b, :c))
+    @test Core.Compiler.return_type(merge_example, Tuple{}) === @NamedTuple{a::Int, b::String, c::Int}
+    has_real_ancestor() = Base._has_ancestor_typename(Int, Real.name) ? :yes : 0
+    @test Core.Compiler.return_type(has_real_ancestor, Tuple{}) === Symbol
+
+    # Also cover tuples beyond the length where map unrolls.
+    names = ntuple(i -> Symbol(:field, i), 32)
+    T = NamedTuple{names, NTuple{32,Int}}
+    merged_types(nt) = Base.merge_types(keys(nt), NamedTuple{(),Tuple{}}, typeof(nt))
+    @test Core.Compiler.return_type(merged_types, Tuple{T}) === Core.TypeEgal{NTuple{32,Int}}
+    partial_types(nt) = Base.merge_types(keys(nt), NamedTuple{(),Tuple{}}, NamedTuple{keys(nt)})
+    @test Core.Compiler.return_type(partial_types, Tuple{T}) === Core.TypeEgal{NTuple{32,Any}}
+end
+
 # test for boundscheck block eliminated at same level
 @inline function A1()
     r = 0

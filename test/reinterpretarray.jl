@@ -975,3 +975,16 @@ end
     copyto!(O3, src3)
     @test [O3[i, j, k] for i in 1:4, j in 6:7, k in -1:0] == src3
 end
+
+@testset "replace of a reshaped reinterpret (Verne #3779)" begin
+    A = reinterpret(reshape, Float32, [1.0, 2.0])
+    M = Array(A)
+    for f in (A -> replace(A, 0 => 9), A -> replace(A, 0 => 9; count=1), A -> replace(x -> x + 1, A),
+              A -> replace(A, 0 => missing), A -> replace!(copy(A), 0 => 9))
+        @test isequal(f(A), f(M))
+        @test typeof(f(A)) == typeof(f(M))
+    end
+    B = reinterpret(reshape, Float32, [1.0, 2.0])
+    @test replace!(B, 0 => 9) === B
+    @test B == [9 9; 1.875 2]
+end

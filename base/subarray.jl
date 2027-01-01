@@ -276,7 +276,24 @@ _maybe_reindex(V, I, A::Tuple{Any, Vararg{Any}}) = (@inline; _maybe_reindex(V, I
 function _maybe_reindex(V, I, ::Tuple{})
     @inline
     @inbounds idxs = to_indices(V.parent, reindex(V.indices, I))
+    # Reindexing can carry a Slice of an intermediate axis back to a
+    # larger parent axis. Such a slice leaves gaps between blocks.
+    if IndexStyle(V) isa IndexCartesian && IndexStyle(V.parent) isa IndexLinear &&
+            viewindexing(idxs) isa IndexLinear && _has_slice_gap(V.parent, idxs, 1)
+        return SubArray(IndexCartesian(), V.parent, ensure_indexable(idxs), index_dimsum(idxs...))
+    end
     SubArray(V.parent, idxs)
+end
+
+_has_slice_gap(parent, ::Tuple{}, d) = false
+function _has_slice_gap(parent, I::Tuple, d)
+    @inline
+    I isa Tuple{Any, Vararg{ScalarIndex}} && return false
+    isempty(I[1]) && return false
+    if I[1] isa Slice && length(I[1]) != size(parent, d)
+        return !any(isempty, tail(I)) && any(i -> length(i) > 1, tail(I))
+    end
+    _has_slice_gap(parent, tail(I), d + 1)
 end
 
 ## Re-indexing is the heart of a view, transforming A[i, j][x, y] to A[i[x], j[y]]
@@ -468,18 +485,14 @@ first_index(V::SubArray) = compute_linindex(parent(V), V.indices)
 # If the parent is a vector, then we offset the parent's own indices with parameters of I
 compute_offset1(parent::AbstractVector, stride1::Integer, I::Tuple{AbstractRange}) =
     (@inline; Int(first(I[1])) - stride1*Int(first(axes1(I[1]))))
-# If the result is one-dimensional and it's a Colon, then linear
-# indexing uses the indices along the given dimension.
-# If the result is one-dimensional and it's a range, then linear
-# indexing might be offset if the index itself is offset
-# Otherwise linear indexing always matches the parent.
+# A vector uses the range's own axis, even for a Slice. After reindexing
+# a view of a view, that axis need not start where the parent's does.
+# All other views have one-based linear indices.
 compute_offset1(parent, stride1::Integer, I::Tuple) =
-    (@inline; compute_offset1(parent, stride1, find_extended_dims(1, I...), find_extended_inds(I...), I))
-compute_offset1(parent, stride1::Integer, dims::Tuple{Int}, inds::Tuple{Slice}, I::Tuple) =
-    (@inline; compute_linindex(parent, I) - stride1*Int(first(axes(parent, dims[1]))))  # index-preserving case
-compute_offset1(parent, stride1::Integer, dims, inds::Tuple{AbstractRange}, I::Tuple) =
-    (@inline; compute_linindex(parent, I) - stride1*Int(first(axes1(inds[1])))) # potentially index-offsetting case
-compute_offset1(parent, stride1::Integer, dims, inds, I::Tuple) =
+    (@inline; compute_offset1(parent, stride1, find_extended_inds(I...), I))
+compute_offset1(parent, stride1::Integer, inds::Tuple{AbstractRange}, I::Tuple) =
+    (@inline; compute_linindex(parent, I) - stride1*Int(first(axes1(inds[1]))))
+compute_offset1(parent, stride1::Integer, inds, I::Tuple) =
     (@inline; compute_linindex(parent, I) - stride1)
 function compute_linindex(parent, I::NTuple{N,Any}) where N
     @inline
@@ -498,9 +511,6 @@ function compute_linindex(f, s, IP::Tuple, I::Tuple{Any})
 end
 compute_linindex(f, s, IP::Tuple, I::Tuple{}) = f
 
-find_extended_dims(dim, ::ScalarIndex, I...) = (@inline; find_extended_dims(dim + 1, I...))
-find_extended_dims(dim, i1, I...) = (@inline; (dim, find_extended_dims(dim + 1, I...)...))
-find_extended_dims(dim) = ()
 find_extended_inds(::ScalarIndex, I...) = (@inline; find_extended_inds(I...))
 find_extended_inds(i1, I...) = (@inline; (i1, find_extended_inds(I...)...))
 find_extended_inds() = ()
@@ -512,7 +522,7 @@ function pointer(V::SubArray{<:Any,<:Any,<:Array,<:Tuple{Vararg{RangeIndex}}}, i
     index = first_index(V)
     strds = strides(V)
     for d = 1:N
-        index += (is[d]-1)*strds[d]
+        index += (is[d] - Int(firstindex(V, d)))*strds[d]
     end
     return pointer(V.parent, index)
 end

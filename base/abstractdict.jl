@@ -71,8 +71,6 @@ function iterate(v::Union{KeySet,ValueIterator}, state...)
     return (y[1][isa(v, KeySet) ? 1 : 2], y[2])
 end
 
-copy(v::KeySet) = copymutable(v)
-
 in(k, v::KeySet) = get(v.dict, k, secret_table_token) !== secret_table_token
 
 """
@@ -229,13 +227,22 @@ function merge!(d::AbstractDict, others::AbstractDict...)
         if haslength(d) && haslength(other)
             sizehint!(d, length(d) + length(other); shrink = false)
         end
-        for (k,v) in other
-            d[k] = v
-        end
+        _merge_into!(d, other)
     end
     return d
 end
 typeof(merge!).name.max_methods = UInt8(1)
+
+_merge_entries(d::AbstractDict) = d
+
+_merge_entries(d, other) = _merge_entries(other) # to store in `d`
+_merge_into!(d, other) = _merge_pairs!(d, _merge_entries(d, other))
+function _merge_pairs!(d, pairs)
+    for (k, v) in pairs
+        d[k] = v
+    end
+    return d
+end
 
 """
     mergewith!(combine, d::AbstractDict, others::AbstractDict...) -> d
@@ -289,7 +296,7 @@ end
 typeof(mergewith!).name.max_methods = UInt8(1)
 
 function mergewith!(combine, d1::AbstractDict, d2::AbstractDict)
-    for (k, v) in d2
+    for (k, v) in _merge_entries(d1, d2)
         d1[k] = haskey(d1, k) ? combine(d1[k], v) : v
     end
     return d1
@@ -504,28 +511,22 @@ function eltype(::Type{<:AbstractDict{K,V}}) where {K,V}
     end
 end
 
-function isequal(l::AbstractDict, r::AbstractDict)
-    l === r && return true
-    if isa(l,IdDict) != isa(r,IdDict)
-        return false
-    end
-    if length(l) != length(r) return false end
-    for pair in l
-        if !in(pair, r, isequal)
-            return false
-        end
-    end
-    true
-end
+isequal(l::AbstractDict, r::AbstractDict) = l === r || _dict_equal(l, r, isequal)::Bool
+==(l::AbstractDict, r::AbstractDict) = _dict_equal(l, r, ==)
 
-function ==(l::AbstractDict, r::AbstractDict)
+function _dict_equal(l::AbstractDict, r::AbstractDict, cmp::F) where {F}
     if isa(l,IdDict) != isa(r,IdDict)
         return false
     end
     length(l) != length(r) && return false
+    return _dict_entries_equal(l, r, cmp)::Union{Missing,Bool}
+end
+
+_dict_entries_equal(l, r, cmp::F) where {F} = _dict_pairs_equal(l, r, cmp)
+function _dict_pairs_equal(l, r, cmp::F) where {F}
     anymissing = false
     for pair in l
-        isin = in(pair, r)
+        isin = cmp === isequal ? in(pair, r, isequal) : in(pair, r)
         if ismissing(isin)
             anymissing = true
         elseif !isin

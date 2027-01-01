@@ -1851,12 +1851,17 @@ quoted(@nospecialize(x)) = isa_ast_node(x) ? QuoteNode(x) : x
 
 # Implementation of generated functions
 function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
-                                    loc::LineNumberNode, world::UInt)
+                                    loc::LineNumberNode, world::UInt, flisp::Bool=false)
     # TODO: This is the wrong world to pass to lowering (we actually want the
     # TLS/@generated age) but historically we've exposed "when" the generator
     # runs by allowing it to use macros defined in later worlds.  See #65558.
-    ci = ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
-               defmod, ex, world, 0, loc)[1]
+    ci = if flisp
+        ccall(:jl_fl_lower, Any, (Any, Any, Csize_t, Cint, Any),
+              defmod, ex, world, 0, loc)[1]
+    else
+        ccall(:jl_lower, Any, (Any, Any, Csize_t, Cint, Any),
+              defmod, ex, world, 0, loc)[1]
+    end
     if !isa(ci, CodeInfo)
         if isa(ci, Expr) && ci.head === :error
             msg = ci.args[1]
@@ -1867,6 +1872,10 @@ function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
     # `getfield`/`setfield!`: the `CodeInfo` property methods in deprecated.jl would
     # invalidate this code, which early-defined generators run in their old world
     setfield!(ci, :isva, isva)
+    return _generated_binding_edges!(ci)
+end
+
+function _generated_binding_edges!(ci::CodeInfo)
     code = getfield(ci, :code)
     bindings = IdSet{Core.Binding}()
     for i = 1:length(code)
@@ -1881,6 +1890,22 @@ function generated_body_to_codeinfo(ex::Expr, defmod::Module, isva::Bool,
     return ci
 end
 
+# A generated body is lowered separately. Pass the boxes of locals captured
+# in the return annotation as extra arguments to its resolver. Relocation
+# maps these back to the original slots, preserving even an empty box.
+# `method.generator.gen` is the function that makes the code, with a return type or without one
+getproperty(g::Core.GeneratedWithReturnType, s::Symbol) = getfield(s === :gen ? getfield(g, :generator) : g, s)
+
+function _generated_argnames(names, g::Core.GeneratedWithReturnType)
+    args = Any[names...]
+    info = g.value.args
+    for i in 3:3:length(info)
+        id = info[i].id
+        id > length(names) && push!(args, g.source.slotnames[id])
+    end
+    return args
+end
+
 # invoke and wrap the results of @generated expression
 function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecialize args...)
     # args is (spvals..., argtypes...)
@@ -1891,6 +1916,16 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
     lam = Expr(:lambda, Expr(:argnames, g.argnames...).args,
                Expr(:var"scope-block",
                     Expr(:block, loc, Expr(:return, body))))
+    annotated = isdefined(source, :generator) && source.generator isa Core.GeneratedWithReturnType
+    if annotated
+        lam.args[1] = _generated_argnames(g.argnames, source.generator)
+        meta = Expr(:meta, Symbol("ret-type"), source.generator, length(g.argnames))
+        info = source.generator.value.args
+        for i in 3:3:length(info)
+            info[i+2] && push!(meta.args, source.generator.source.slotnames[info[i].id])
+        end
+        pushfirst!(lam.args[2].args[1].args, meta)
+    end
     if g.spnames !== Core.svec()
         lam = Expr(Symbol("with-static-parameters"), lam, g.spnames...)
     end
@@ -1899,5 +1934,89 @@ function (g::Core.GeneratedFunctionStub)(world::UInt, source::Method, @nospecial
         source.module,
         source.isva,
         loc,
-        world)
+        world, annotated)
+end
+
+# Unlike the generated body, a return annotation belongs to the lexical
+# environment of the definition. Lower it there once. At specialization time
+# put that prologue in front of the generated code and refer to its result.
+# Leave the prologue's slot and statement numbers alone. Only the generated
+# code moves. Arguments and captured locals are shared between the halves.
+function _relocate_generated(@nospecialize(x), g::Core.GeneratedWithReturnType, slots)
+    x === g && return g.value.args[2]
+    n = g.prefix_length
+    if x isa Core.SSAValue
+        return Core.SSAValue(x.id + n)
+    elseif x isa Core.SlotNumber
+        return slots[x.id]
+    elseif x isa Expr
+        for i in eachindex(x.args)
+            x.args[i] = _relocate_generated(x.args[i], g, slots)
+        end
+    elseif x isa Core.GotoNode
+        return Core.GotoNode(x.label + n)
+    elseif x isa Core.GotoIfNot
+        return Core.GotoIfNot(_relocate_generated(x.cond, g, slots), x.dest + n)
+    elseif x isa Core.EnterNode
+        dest = iszero(x.catch_dest) ? 0 : x.catch_dest + n
+        return isdefined(x, :scope) ?
+            Core.EnterNode(dest, _relocate_generated(x.scope, g, slots)) : Core.EnterNode(dest)
+    elseif x isa Core.ReturnNode && isdefined(x, :val)
+        return Core.ReturnNode(_relocate_generated(x.val, g, slots))
+    elseif x isa Core.NewvarNode
+        return Core.NewvarNode(slots[x.slot.id])
+    end
+    return x
+end
+
+function (g::Core.GeneratedWithReturnType)(world::UInt, source::Method, @nospecialize args...)
+    body = g.generator(world, source, args...)::CodeInfo
+    def = g.source
+    n = g.prefix_length
+    nargs = Int(source.nargs)
+    names = copy(def.slotnames)
+    flags = copy(def.slotflags)
+    slots = Core.SlotNumber[]
+    for i in 1:nargs
+        push!(slots, Core.SlotNumber(i))
+        flags[i] = (flags[i] | body.slotflags[i]) & ~0x10
+    end
+    # An assigned argument has a separate mutable slot in the prologue.
+    info = g.value.args
+    for i in 3:3:length(info)
+        id = info[i].id
+        if id <= nargs
+            slots[id] = info[i+1]
+        else
+            push!(slots, info[i+1])
+        end
+    end
+    body.nargs = def.nargs
+    for i in length(slots)+1:length(body.slotnames)
+        push!(names, body.slotnames[i])
+        push!(flags, body.slotflags[i])
+        push!(slots, Core.SlotNumber(length(names)))
+    end
+    body.slotnames = names
+    body.slotflags = flags
+    for i in eachindex(body.code)
+        body.code[i] = _relocate_generated(body.code[i], g, slots)
+    end
+    # Preserve the original source range for each half.
+    lines = zeros(Int32, 3 * (n + length(body.code)))
+    for i in 1:n+length(body.code)
+        lines[3i-2] = source.line
+        lines[3i-1] = i <= n ? 1 : 2
+        lines[3i] = i <= n ? i : i - n
+    end
+    locs = ccall(:jl_compress_codelocs, Any, (Int32, Any, Int),
+                 source.line, lines, div(length(lines),3))::String
+    body.debuginfo = Core.DebugInfo(source.file, nothing,
+                                  Core.svec(def.debuginfo, body.debuginfo), locs)
+    prepend!(body.code, copy_exprargs(def.code[1:n]))
+    prepend!(body.ssaflags, def.ssaflags[1:n])
+    body.ssavaluetypes = length(body.code)
+    body.has_fcall |= def.has_fcall
+    body.has_image_globalref |= def.has_image_globalref
+    return _generated_binding_edges!(body)
 end

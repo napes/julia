@@ -48,6 +48,8 @@ function Slices(A::P, slicemap::SM, ax::AX) where {P,SM,AX}
     Slices{P,SM,AX,S,N}(A, slicemap, ax)
 end
 
+_hasviewelements(::Slices{P,SM,AX,S}) where {P,SM,AX,S} = S <: SubArray
+_hasviewelements(A::SubArray) = _hasviewelements(parent(A))
 dataids(A::Slices) = dataids(A.parent)
 unaliascopy(A::Slices) = typeof(A)(unaliascopy(A.parent), A.slicemap, A.axes)
 
@@ -95,6 +97,12 @@ slices object will have the same dimensionality as the underlying array, with in
 dimensions having size 1.
 
 See [`stack`](@ref)`(slices; dims)` for the inverse of `eachslice(A; dims::Integer)`.
+
+!!! note
+    The slices are views of `A`: storing one slice in the place of another changes `A`, and
+    every view of that place with it. So `s[1], s[2] = s[2], s[1]` doesn't swap two slices.
+    Use `s[1], s[2] = copy(s[2]), copy(s[1])`. Functions that move elements in place, like
+    [`sort!`](@ref) and [`reverse!`](@ref), do move whole slices.
 
 !!! compat "Julia 1.1"
      This function requires at least Julia 1.1.

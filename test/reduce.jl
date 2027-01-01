@@ -52,6 +52,111 @@ end
 # reduce
 @test reduce(+, Int64[]) === Int64(0) # In reference to issue #20144 (PR #20160)
 @test reduce(+, Int16[]) === Int16(0) # In reference to issues #21536
+# The unit survives only if the two large terms cancel first.
+let a = zeros(66)
+    a[3], a[4], a[35] = 0x1p54, 1.0, -0x1p54
+    @test reduce(+, a) === 1.0
+    @test foldl(+, a) == foldr(+, a) == 0.0
+end
+
+# An array whose elements come from a stream: each can be read only once.
+struct ReadOnceVector{T} <: AbstractVector{T}
+    io::IOBuffer
+    len::Int
+end
+ReadOnceVector(v::Vector{T}, len) where {T} =
+    ReadOnceVector{T}(IOBuffer(collect(reinterpret(UInt8, v))), len)
+Base.size(v::ReadOnceVector) = (v.len,)
+Base.IndexStyle(::Type{<:ReadOnceVector}) = IndexLinear()
+Base.getindex(v::ReadOnceVector{T}, ::Int) where {T} = read(v.io, T)
+
+@testset "sums read each element once" begin
+    for T in (Float32, Float64), n in (2, 3, 15, 16, 17, 1025), f in (identity, abs, abs2)
+        for special in (T[Inf, -Inf], T[NaN, 1], T[1, 1])
+            v = [special; ones(T, 2n - 2)]
+            for w in (identity, a -> view(a, 1:n), a -> reshape(a, n, 1))
+                a = ReadOnceVector(v, n)
+                @test isequal(sum(f, w(a)), foldl(+, map(f, v[1:n])))
+                @test bytesavailable(a.io) == n * sizeof(T) # the next n are still there
+            end
+        end
+    end
+    # from the left where each element is a call, as in 1.14.0-rc2
+    a = [0x1p54; 1.0; -0x1p54; zeros(63)]
+    @test sum(ReadOnceVector(a, 66)) === foldl(+, a) === 0.0
+end
+
+# The order that 1.14.0-rc2 has on x86 with AVX2. provisional, crutcher/verne#3884
+@testset "fixed addition order" begin
+    # Plain loops in the same order: columns of rows, the columns in halves, then the rest.
+    add(f, s, x) = f === abs2 ? fma(x, x, s) : s + f(x)
+    function columns(f, s, a, N, U)
+        k = N * U * div(length(a), N * U)
+        k == 0 && return s, a
+        x = fill(-zero(s), N, U)
+        x[1] = s
+        for j in 1:k
+            x[mod1(j, N * U)] = add(f, x[mod1(j, N * U)], a[j])
+        end
+        y = x[:, 1]
+        for u in 2:U, j in 1:N
+            y[j] += x[j, u]
+        end
+        while (h = div(length(y), 2)) > 0
+            y = [y[j] + y[j + h] for j in 1:h]
+        end
+        return y[1], a[k+1:end]
+    end
+    function reference(f, a, E=4, block=1024)
+        n = length(a)
+        n < 16 && return foldl(+, map(f, a))
+        n > block && return reference(f, a[1:cld(n, 2)], E, block) + reference(f, a[cld(n, 2)+1:end], E, block)
+        s, a = columns(f, f(a[1]) + f(a[2]), a[3:end], eltype(a) === Float32 ? 8 : 4, 4)
+        s, a = columns(f, s, a, E, 1)
+        return foldl((s, x) -> add(f, s, x), a; init=s)
+    end
+    for T in (Float32, Float64)
+        a = zeros(T, 66)
+        a[3], a[4], a[35] = T(0x1p54), one(T), -T(0x1p54)
+        @test sum(a) === reduce(+, a) === sum(skipmissing(a)) === one(T)
+        @test only(sum(reshape(a, :, 1); dims=1)) === one(T)
+        @test sum(a; init=zero(T)) === zero(T)
+        nan = T === Float32 ? reinterpret(T, 0xffc00001) : reinterpret(T, 0xfff8000000000001)
+        @test sum([nan]) === nan
+        for n in (2, 15, 16, 17, 19, 31, 34, 66, 1023, 1024, 1025, 2049, 4096, 4097)
+            @test sum(fill(-zero(T), n)) === -zero(T)
+            # the first NaN from the left, on every machine
+            @test sum([fill(nan, n - 1); T(NaN)]) === nan
+            @test sum([T(Inf); fill(T(-Inf), n - 1)]) === -T(NaN)
+            a = randn(T, 2n)
+            v = view(a, 2:2:2n)
+            c = collect(v)
+            for f in (identity, abs, abs2)
+                @test (@inferred sum(f, v)) === reference(f, c, T === Float32 ? 8 : 4)
+                @test (@inferred sum(f, c)) === reference(f, c)
+                @test mapreduce(f, +, c) === reference(f, c, 4, f === abs2 ? 4096 : 1024)
+                n > 16 && @test sum(f, [c c]; dims=1) == [sum(f, c) sum(f, c)]
+            end
+        end
+    end
+    # What the official 1.14.0-rc2 gives
+    v(T, n) = T[(mod(7919j, 1009) - 500) / T(j % 97 + 1) for j in 1:n]
+    for (T, f, n, bits) in ((Float64, identity, 16, 0x406a5f68944fc5ad),
+                            (Float64, identity, 1025, 0x406629833205a11f),
+                            (Float64, abs, 300, 0x40b0ad4fd63443a8),
+                            (Float64, abs2, 47, 0x40e9941c41a1bec5),
+                            (Float64, abs2, 5000, 0x415ae1305d798330),
+                            (Float32, identity, 34, 0x435e7739),
+                            (Float32, identity, 5000, 0x44ec7923),
+                            (Float32, abs, 40, 0x444d6993),
+                            (Float32, abs2, 63, 0x474e11a4))
+        @test reinterpret(typeof(bits), sum(f, v(T, n))) === bits
+    end
+    @test reinterpret(UInt64, mapreduce(abs2, +, v(Float64, 3000))) === 0x414f245ec25de4dd
+    @test reinterpret(UInt64, sum(abs2, range(0.1, 7.3, 37))) === 0x40851a0000000000
+    @test reinterpret(UInt64, sum(abs2, LinRange(0.1, 7.3, 31))) === 0x4081b9e76c8b4395
+    @test reinterpret(UInt64, sum(reinterpret(Float64, collect(reinterpret(ComplexF64, v(Float64, 42)))))) === 0x406cca663685cb13
+end
 @test reduce((x,y)->"($x+$y)", 9:11) == "((9+10)+11)"
 @test reduce(max, [8 6 7 5 3 0 9]) == 9
 @test reduce(+, 1:5; init=1000) == (1000 + 1 + 2 + 3 + 4 + 5)

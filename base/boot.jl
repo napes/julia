@@ -315,6 +315,9 @@ ccall(:jl_toplevel_eval_in, Any, (Any, Any),
       end)
 
 function iterate end
+# A lowering environment can supply its own Generator and Filter.
+# Give the internal adapter for filtered patterns a fixed binding.
+function _unpack end
 
 macro nospecialize(x)
     _expr(:escape, _expr(:meta, :nospecialize, x))
@@ -395,13 +398,16 @@ kwcall(kwargs, ::Type{Union{}}, a...) = Union{}(a...)
 
 # resolve_typegroup must be defined before any struct definition, since all structs
 # are now lowered using the typegroup mechanism (for #60919 safety).
-function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector, old_types::SimpleVector)
+# With `declare`, all the types also become constants of `mod` at once, or none if an error is thrown.
+function resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector, old_types::SimpleVector, declare::Bool)
     n = _svec_len(typevars)
     if n === 0
         return ()
     end
-    return ccall(:jl_resolve_typegroup, Any, (Any, Any, Any, Any), mod, typevars, struct_infos, old_types)
+    return ccall(:jl_resolve_typegroup, Any, (Any, Any, Any, Any, Any), mod, typevars, struct_infos, old_types, declare)
 end
+resolve_typegroup(mod::Module, typevars::SimpleVector, struct_infos::SimpleVector, old_types::SimpleVector) =
+    resolve_typegroup(mod, typevars, struct_infos, old_types, false)
 
 # n.b. TypeApp and apply_type_or_typeapp must be defined before the first
 # struct definition, whose lowered field-type thunks may call them.
@@ -1007,6 +1013,17 @@ struct GeneratedFunctionStub
     GeneratedFunctionStub(@nospecialize(gen), argnames::SimpleVector, spnames::SimpleVector) = new(gen, argnames, spnames)
 end
 
+# The part of the defining method before :meta generated computes the
+# return type. Keep it even for a generated-only method with no fallback.
+struct GeneratedWithReturnType
+    generator
+    source::CodeInfo
+    prefix_length::Int
+    value
+    GeneratedWithReturnType(@nospecialize(gen), src::CodeInfo, n::Int, @nospecialize(value)) =
+        new(gen, src, n, value)
+end
+
 # If the generator is a subtype of this trait, inference caches the generated unoptimized
 # code, sacrificing memory space to improve the performance of subsequent inferences.
 # This tradeoff is not appropriate in general cases (e.g., for `GeneratedFunctionStub`s
@@ -1265,11 +1282,17 @@ struct Pair{A, B}
     end
 end
 
-function _hasmethod(@nospecialize(tt)) # this function has a special tfunc
+function _whichmethod(@nospecialize(tt)) # shares the tfunc and invalidation edges of _hasmethod
     @nospecializeinfer
     @noinline
     world = ccall(:jl_get_tls_world_age, UInt, ()) # tls_world_age()
-    return Intrinsics.not_int(ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tt, nothing, world) === nothing)
+    return ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), tt, nothing, world)
+end
+
+function _hasmethod(@nospecialize(tt))
+    @nospecializeinfer
+    @noinline
+    return Intrinsics.not_int(_whichmethod(tt) === nothing)
 end
 
 # for backward compat

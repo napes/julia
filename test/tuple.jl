@@ -245,6 +245,10 @@ end
     @test eltype((true, false)) === Bool
     @test eltype((1, 2.0, false)) === typejoin(Int, Float64, Bool)
     @test eltype(()) === Union{}
+    @test eltype(Tuple{1, T} where T) === Union{}
+    @test eltype(Tuple{Int, :x, T} where T) === Union{}
+    @test eltype(Tuple{T, 1} where T) === Any
+    @test Base.return_types(eltype, (Tuple{Vararg{Int}},)) == Any[Type]
     @test eltype(Tuple{Int, Float64, Vararg{Bool}}) === typejoin(Int, Float64, Bool)
     @test eltype(Tuple{Int, T, Vararg{Bool}} where T <: AbstractFloat) ===
         typejoin(Int, AbstractFloat, Bool)
@@ -947,3 +951,14 @@ end
 
 @test NTuple == Base.infer_return_type(reverse, Tuple{NTuple})
 @test Tuple{Vararg{Int}} == Base.infer_return_type(reverse, Tuple{Tuple{Vararg{Int}}})
+
+@testset "tuple types that `convert` meets without `isa`" begin
+    @test NTuple((1, 2.5, "a")) === (1, 2.5, "a")
+    @test isequal(NTuple((1, missing)), (1, missing))
+    @test (Tuple{T,T} where T)((1, 2.5)) === (1, 2.5)
+    @test map(NTuple, [(1, "a")]) == [(1, "a")]
+    @test Tuple{Type{Float64}}((Float64,)) === (Float64,)
+    @test Tuple{Type{Int},Int}((Int, 2.0)) === (Int, 2)
+    @test NamedTuple{(:T,),Tuple{Type{Float64}}}((Float64,)).T === Float64
+    @test Core.Compiler.return_type(Tuple{Int,Int}, Tuple{Tuple{Any,Any}}) === Tuple{Int,Int}
+end

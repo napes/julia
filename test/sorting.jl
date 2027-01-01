@@ -57,6 +57,14 @@ end
     @test sortperm(OffsetVector([8.0, -2.0, 0.5], -4)) == OffsetVector([-2, -1, -3], -4)
     @test sortperm!(Int32[1, 2], [2.0, 1.0]) == Int32[2, 1]
     @test_throws ArgumentError sortperm!(Int32[1, 2], [2.0, 1.0]; dims=1)
+    for A in (zeros(0, 3), zeros(3, 0), zeros(Int, 0, 30), zeros(2, 40, 0))
+        for d in 1:ndims(A)
+            @test sort(A; dims=d) == A
+            @test sort(A; dims=d, scratch=eltype(A)[]) == A
+            @test sort!(A; dims=d) === A
+            @test size(sortperm(A; dims=d)) == size(A)
+        end
+    end
     let A = rand(4, 4, 4)
         for dims = 1:3
             perm = sortperm(A; dims)
@@ -147,6 +155,56 @@ end
     # index vector must hold all indices of v, regardless of eltype(k)
     @test partialsortperm([300:-1:1;], Int8(3)) === 298
     @test partialsortperm([300:-1:1;], UInt8(1):UInt8(2)) == [300, 299]
+end
+
+@testset "searchsorted with an unordered query" begin
+    for T in (Float16, Float32, Float64), n in (0, 1, 3, 6)
+        r = range(T(1), step=T(1), length=n)
+        for a in (r, LinRange(T(1), T(n), n), reverse(r)), x in (T(NaN), NaN)
+            lt = Base.Order.Lt(<)
+            o = first(a) > last(a) ? Base.Order.ReverseOrdering(lt) : lt
+            @test searchsorted(a, x, o) === 1:n
+            @test searchsortedfirst(a, x, o) === 1
+            @test searchsortedlast(a, x, o) === n
+        end
+        @test searchsorted(r, T(NaN)) === (n+1):n
+    end
+end
+
+@testset "searchsorted across rounded ties" begin
+    for r in (LinRange(1., nextfloat(1.), 6), LinRange(nextfloat(1.), 1., 6),
+              range(1., step=2e-17, length=20), StepRangeLen{Float64}(1f0, 1f-8, 10),
+              LinRange(0., 2 * nextfloat(0.), 4), LinRange(1., nextfloat(1.), UInt(6)))
+        v = collect(r)
+        rev = first(v) > last(v)
+        for x in unique(v)
+            @test searchsorted(r, x; rev) === searchsorted(v, x; rev)
+            @test searchsortedfirst(r, x; rev) === searchsortedfirst(v, x; rev)
+            @test searchsortedlast(r, x; rev) === searchsortedlast(v, x; rev)
+        end
+    end
+end
+
+@testset "searchsorted in floating ranges as long as their index type allows" begin
+    for (L, n) in ((UInt8, 255), (UInt8, 254), (Int8, 127), (UInt16, 65535), (UInt64, 5), (BigInt, 5), (Int128, 5)),
+        T in (Float32, Float64), (a, d) in ((1, 1), (n, -1), (0, 0.5))
+        r = StepRangeLen{T,T,T,L}(T(a), T(d), n)
+        v = collect(r)
+        rev = d < 0
+        for x in (a - d, a - d/2, a, a + d/2, a + d, a + (n-2)*d, a + (n-1)*d)
+            @test searchsorted(r, x; rev) == searchsorted(v, x; rev)
+            @test searchsortedfirst(r, x; rev) == searchsortedfirst(v, x; rev)
+            @test searchsortedlast(r, x; rev) == searchsortedlast(v, x; rev)
+        end
+        for x in (-Inf, Inf, NaN), search in (searchsortedfirst, searchsortedlast)
+            i = search(v, x; rev)
+            (L === BigInt || i <= typemax(L)) && @test search(r, x; rev) == i
+        end
+    end
+    n = typemax(UInt64)
+    r = StepRangeLen{Float64,Float64,Float64,UInt64}(1., 1., n)
+    @test searchsorted(r, 0.) == 1:0
+    @test searchsorted(r, 5.) == 5:5
 end
 
 # exercise the codepath in searchsorted* methods for ranges that check for zero step range
@@ -659,6 +717,14 @@ end
         @test sort([false, true, false]) == [false, false, true]
         @test sort([false, true, false], by=x->0) == [false, true, false]
         @test sort([false, true, false], rev=true) == [true, false, false]
+        key(x) = 1 ÷ x
+        @test sort(Bool[], by=key) == Bool[]
+        @test sort([true], by=key) == [true]
+        @test sort(trues(65), by=key) == trues(65)
+        @test partialsort(trues(3), 2, by=key)
+        @test sort(falses(3), lt=(x,y)->key(!x)<key(!y)) == falses(3)
+        @test sort!(view([false, true, true], 2:3), by=key) == [true, true]
+        @test_throws DivideError sort([false, true], by=key)
     end
 
     @testset "fallback" begin
@@ -1106,6 +1172,32 @@ Base.similar(A::MyArray49392, ::Type{T}, dims::Dims{N}) where {T, N} = MyArray49
     @test all(sort!(y, dims=2) .== sort!(x,dims=2))
 end
 
+struct MissingTie end
+Base.ismissing(::MissingTie) = true
+Base.isless(::MissingTie, ::Missing) = false
+Base.isless(::Missing, ::MissingTie) = false
+Base.isless(::MissingTie, ::MissingTie) = false
+@testset "Stable ties with missing" begin
+    a = repeat(Union{Missing,MissingTie}[missing, MissingTie()], 30)
+    for rev in (false, true)
+        @test sortperm(a; rev) == eachindex(a)
+        @test all(map(===, sort(a; rev), a))
+    end
+end
+
+@testset "Custom missing markers retain their own order" begin
+    struct OrderedHole end
+    Base.ismissing(::OrderedHole) = true
+    Base.isless(::OrderedHole, ::Int) = true
+    Base.isless(::Int, ::OrderedHole) = false
+    Base.isless(::OrderedHole, ::OrderedHole) = false
+    a = Union{Missing,OrderedHole,Int}[OrderedHole(), (1:50)...]
+    for rev in (false, true)
+        @test issorted(sort(a; rev); rev)
+        @test issorted(a[sortperm(a; rev)]; rev)
+    end
+end
+
 @testset "MissingOptimization fastpath for Perm ordering when lo:hi ≠ eachindex(v)" begin
     v = [rand() < .5 ? missing : rand() for _ in 1:100]
     ix = collect(1:100)
@@ -1212,6 +1304,14 @@ end
         for i = I
             @test searchsorted(rg,i) === searchsorted(rgv,i)
             @test searchsorted(rg_r,i,rev=true) === searchsorted(rgv_r,i,rev=true)
+        end
+    end
+
+    # `isless` puts -0.0 before 0, and `<` doesn't
+    for r in (-1:0, -1:1, 0:1, -2:0, -3:3:3, -2:2:4, 0:0, -4:2:0), x in (-0.0, 0.0, -0.0f0, 0.5, -0.5), lt in (isless, <)
+        for f in (searchsorted, searchsortedfirst, searchsortedlast)
+            @test f(r, x; lt) === f(collect(r), x; lt)
+            @test f(reverse(r), x; lt, rev=true) === f(reverse(collect(r)), x; lt, rev=true)
         end
     end
 
@@ -1322,7 +1422,7 @@ end
             r = 1f8-10:1f8
             @test collect(r) == Float32[9.999999e7, 9.999999e7, 9.999999e7, 9.999999e7, 1.0e8, 1.0e8, 1.0e8, 1.0e8, 1.0e8]
             for i in r
-                @test_broken searchsorted(collect(r), i) == searchsorted(r, i)
+                @test searchsorted(collect(r), i) == searchsorted(r, i)
             end
         end
     end
@@ -1381,6 +1481,115 @@ end
         end
     end
 end
+@testset "inferred types of a search in an abstract range" begin
+    infer(f) = Base.infer_return_type((r, x) -> f(r, x), Tuple{AbstractRange, Real})
+    @test infer(searchsortedfirst) === infer(searchsortedlast) === Int
+    @test infer(searchsorted) === UnitRange{Int}
+    for R in (LinRange{Float64}, StepRangeLen{Float64}, StepRangeLen, AbstractVector), X in (Any, Real)
+        @test Base.infer_return_type(searchsorted, Tuple{R, X}) === UnitRange{Int}
+        @test Base.infer_return_type(insorted, Tuple{X, R}) === Bool
+    end
+end
+
+@testset "sort slices in place" begin
+    A = [3 1 2 5 1; 30 10 20 50 7; 7 9 8 6 9]
+    @testset "$slices" for slices in Any[eachcol, A -> eachrow(permutedims(A)), A -> view(eachcol(A), 5:-1:1)]
+        sorts = Any[
+            sort!, v -> sort!(v; rev=true), v -> sort!(v; by=sum), v -> sort!(v; by=last, lt=(>)),
+            v -> partialsort!(v, 2:3), v -> sort!(v; scratch=similar(v, 5)),
+            v -> sort!(v, 2, 4, InsertionSort, Base.Order.Forward), v -> sort!(v, 2, 4, QuickSort, Base.Order.Forward),
+            v -> sort!(v, 2, 4, MergeSort, Base.Order.Forward), v -> sort!(v, 1, 5, PartialQuickSort(1:5), Base.Order.Forward),
+            [v -> sort!(v; alg) for alg in (InsertionSort, MergeSort, QuickSort, PartialQuickSort(1:5))]...]
+        for sort! in sorts
+            x, y = slices(copy(A)), map(copy, slices(A))
+            @test sort!(x) == sort!(y)
+            @test x == y
+        end
+    end
+    x = copy(A)
+    @test partialsort!(eachcol(x), 2) == [1, 10, 9]
+    m = [3 1 4 2; 30 10 40 20]
+    sort!(reshape(eachcol(m), 1, 4); dims=2)
+    @test m == [1 2 3 4; 10 20 30 40]
+    # slices that are sorted already aren't stored
+    v = eachcol(reshape(1:4, 2, 2))
+    @test sort!(v) === v
+    # nor does it matter then whether they can be copied
+    A = Matrix{BigInt}(undef, 2, 3)
+    A[1, :] = 1:3
+    v, m = eachcol(A), reshape(eachcol(A), 1, 3)
+    for sort! in Any[v -> sort!(v; by=first), v -> sort!(v, 1, 3, MergeSort, Base.Order.By(first)),
+                     v -> partialsort!(v, 1:2; by=first), v -> sort!(m; by=first, dims=2)]
+        sort!(v)
+        @test A[1, :] == 1:3
+    end
+    @test_throws UndefRefError sort!(v; by=first, rev=true)
+    @test A[1, :] == 1:3
+    # only the slices to sort are read
+    A = Matrix{BigInt}(undef, 2, 4)
+    A[:, 2:3] = [2 1; 20 10]
+    for alg in (InsertionSort, QuickSort, MergeSort, PartialQuickSort(2:3), Base.DEFAULT_STABLE), rev in (false, true)
+        order = rev ? Base.Order.Reverse : Base.Order.Forward
+        @test sort!(eachcol(A), 2, 3, alg, order)[2:3] == (rev ? [[2, 20], [1, 10]] : [[1, 10], [2, 20]])
+        @test !isassigned(A, 1, 1) && !isassigned(A, 2, 4)
+    end
+    @test sort!(eachcol(A), 3, 2, MergeSort, Base.Order.Forward)[2] == [2, 20]
+    f(n) = (v = eachcol(zeros(Int, 2, n)); v[1] .= 1; sort!(v, 1, 2, QuickSort, Base.Order.Forward); @allocated sort!(v, 1, 2, QuickSort, Base.Order.Reverse))
+    f(10)
+    @test f(10) == f(10^4)
+    # `by` and `lt` get the views
+    A = [2 1; 3 4]
+    sort!(eachcol(A); by=sum ∘ parent)
+    @test A == [2 1; 3 4]
+    sort!(eachcol(A); by=(x::SubArray) -> -parentindices(x)[2])
+    @test A == [1 2; 4 3]
+    partialsort!(eachrow(A), 1; lt=(x::SubArray, y::SubArray) -> parentindices(x)[1] > parentindices(y)[1])
+    @test A == [4 3; 1 2]
+    # axes that Base has no array for
+    A = [3 1 2; 30 10 20]
+    v = view(eachcol(A), Base.IdentityUnitRange(2:3))
+    @test sort!(v) === v && A == [3 1 2; 30 10 20]
+    @test sort!(v; rev=true) === v && A == [3 2 1; 30 20 10]
+    @test partialsort!(v, 2) == [1, 10] && A == [3 1 2; 30 10 20]
+end
+
+@testset "dims=1 for a vector" begin
+    @test sortperm([1, 1, 1, 1]; dims=1, scratch=Int32[]) == 1:4 # (a counting sort needs none)
+    for v in Any[[3, 1, 2], [3.0, 1.0, 2.0], ["c", "a", "b"], view([0, 3, 1, 2], 2:4), 3:-1:1, BitVector([1, 0, 1]), Int[]]
+        @test sort(v; dims=1) == sort(v)
+        @test sort(v; dims=1, rev=true) == sort(v; rev=true)
+        @test sortperm(v; dims=1) == sortperm(v)
+        @test_throws ArgumentError sort(v; dims=2)
+        @test_throws ArgumentError sortperm(v; dims=2)
+    end
+    v = [3, 1, 2]
+    @test sort!(v; dims=1) === v == [1, 2, 3]
+end
+
 # The "searchsorted" testset is at the end of the file because it is slow.
 
+end
+
+struct ByWholeColumns <: Base.Sort.Algorithm; end
+function Base.sort!(v::Base.ColumnSlices, lo::Integer, hi::Integer, ::ByWholeColumns, o::Base.Order.Ordering)
+    a = parent(v)
+    a[:, lo:hi] = a[:, sort(lo:hi, by=i -> v[i], order=o)]
+    return v
+end
+@testset "columns with a package's own algorithm" begin
+    a = [2 1; 4 3]
+    sort!(eachcol(a), alg=ByWholeColumns())
+    @test a == [1 2; 3 4]
+    v, i = eachcol([2 1]), big(typemax(Int)) + 1
+    @test sort!(v, i, i - 1, InsertionSort, Base.Forward) === v && parent(v) == [2 1]
+end
+
+struct OneHalf <: Real; end
+Base.isless(::OneHalf, i::Int8) = i > 0
+Base.isless(i::Int8, ::OneHalf) = i <= 0
+Base.floor(::Type{Integer}, ::OneHalf) = 0
+Base.ceil(::Type{Integer}, ::OneHalf) = 1
+@testset "searchsorted compares with the element type of the range" begin
+    @test searchsorted(Int8(0):Int8(1), OneHalf()) == searchsorted(Int8[0, 1], OneHalf()) == 2:1
+    @test searchsorted(-1:0, -0.0) == searchsorted([-1, 0], -0.0) == 2:1
 end

@@ -6,6 +6,16 @@ using .Main.OffsetArrays
 
 using Dates
 
+# a real number that can't be compared with a float
+struct NoFloat <: Real
+    x::Int
+end
+Base.iszero(a::NoFloat) = iszero(a.x)
+Base.zero(::NoFloat) = NoFloat(0)
+Base.:(==)(a::NoFloat, b::NoFloat) = a.x == b.x
+Base.promote_rule(::Type{NoFloat}, ::Type{NoFloat}) = NoFloat
+Base.hash(a::NoFloat, h::UInt) = hash(a.x, h)
+
 @testset "Construction, collect" begin
     @test Set([1,2,3]) isa Set{Int}
     @test Set{Int}([3]) isa Set{Int}
@@ -392,6 +402,21 @@ end
     @test !(Set([1,2,3]) <= Set([1,2,4]))
 end
 
+# a vector of somebody else, whose `in` tells equal elements apart
+struct VectorWithIn <: AbstractVector{Any}
+    xs::Vector{Any}
+end
+Base.size(v::VectorWithIn) = size(v.xs)
+Base.getindex(v::VectorWithIn, i::Int) = v.xs[i]
+Base.in(x, v::VectorWithIn) = (vector_in_calls[] += 1; any(y -> y === x, v.xs))
+struct SetWithIn <: AbstractSet{Any}
+    xs::Vector{Any}
+end
+Base.length(s::SetWithIn) = length(s.xs)
+Base.iterate(s::SetWithIn, i=1) = iterate(s.xs, i)
+Base.in(x, s::SetWithIn) = (vector_in_calls[] += 1; any(isequal(x), s.xs))
+const vector_in_calls = Ref(0)
+
 @testset "issubset, symdiff, isdisjoint" begin
     for S in (Set, BitSet, Vector)
         for (l,r) in ((S([1,2]),     S([3,4])),
@@ -477,6 +502,18 @@ end
     @test issubset(Set(Bool[]), rand(Bool, 100)) == true
     # neither has a fast in, right doesn't have a length
     @test isdisjoint([1, 3, 5, 7, 9], Iterators.filter(iseven, 1:10))
+    # a complex number that isn't real needs no comparison with a real one
+    @test !isequal(Complex(NoFloat(1), NoFloat(5)), NaN)
+    @test !isequal(NaN, Complex(NoFloat(1), NoFloat(5)))
+    @test isdisjoint([Complex(NoFloat(1), NoFloat(5))], [NaN])
+    @test isdisjoint([NaN], [Complex(NoFloat(1), NoFloat(5))])
+    # ranges that repeat one integer
+    for r in (LinRange{Int}(1, 1, 2), StepRangeLen(1, 0, 3))
+        @test !isdisjoint(r, r)
+        @test !isdisjoint(r, 1:3)
+        @test isdisjoint(r, 2:3)
+        @test isdisjoint(r, r .+ 1)
+    end
 
     # range fast-path
     for (truth, a, b) in (
@@ -516,9 +553,188 @@ end
         @test isdisjoint(b, reverse(a)) == truth
         @test isdisjoint(reverse(b), a) == truth
     end
+    for n in (1, 69, 70, 71, 100), x in (-0.0, NaN), b in (zeros(n), fill(NaN, n))
+        @test isdisjoint([x], b) == isempty(intersect([x], b))
+    end
+    @test isempty(intersect(Set([-0.0]), 0:2))
+    @test issubset(Set([0., -0.]), [0.])
+    @test issubset(Base.IdSet{Any}(Any[true, 1, 1.0]), Set([1]))
+    # more elements than the other side has: decided without comparing any
+    @test !issubset(BitSet([1, 3]), [missing])
+    @test !issubset(Set([1, 3]), [missing])
+    @test !issubset(Base.IdSet{Any}([1, 3]), [missing])
+    @test !issubset(Set([0.0, -0.0]), [missing])
+    @test !issubset(Set([0.0, -0.0]), Dict(1 => 2))
+    @test !issubset(Set([0.0, -0.0]), Set([0.0]))
+    # equal elements on the left don't hide one that a long list doesn't have
+    @test issubset(Base.IdSet{Any}(Any[1, 1.0]), fill(1, 80))
+    @test !issubset(Base.IdSet{Any}(Any[1, 1.0, NaN]), [1; fill(NaN, 80)])
+    @test !issubset(keys(IdDict{Any,Int}(1 => 1, 1.0 => 1, missing => 1)), [1; fill(missing, 80)])
+    @test !issubset(Base.IdSet{Any}(Any[1, 1.0]), VectorWithIn(Any[1 for _ in 1:80]))
+    @test !issubset(Base.IdSet{Any}(Any[1:80; 1.0:80.0]), VectorWithIn(Any[1:80;]))
+    @test vector_in_calls[] == 0
+    @test issubset(Base.IdSet{Any}(Any[1, 1.0]), [1; fill(2, 80)])
+    @test issubset(Base.IdSet{Any}(Any[0.0, -0.0]), fill(0.0, 80))
+    # somebody else's set isn't asked either if the count decides
+    @test !issubset(Base.IdSet{Any}(Any[1, 1.0]), SetWithIn(Any[1]))
+    @test !issubset(Set(Any[0.0, -0.0]), SetWithIn(Any[0.0]))
+    @test !issubset(SetWithIn(Any[1, 1.0]), [1])
+    @test vector_in_calls[] == 0
+    @test issubset(SetWithIn(Any[1]), [1, 2])
+    @test issubset(Base.IdSet{Any}(Any[1, 1.0]), Iterators.reverse(Any[1]))
+    @test issubset(Base.IdSet{Any}(Any[1, 1.0]), Base.IdSet{Any}(Any[1])) == false
+    # nor in a set that is longer than the list
+    @test issubset(Base.IdSet{Any}(Any[1:80; 1.0:80.0]), collect(1:80))
+    @test issubset(Base.IdSet{Any}(Any[0:79; -0.0]), collect(0.0:79.0))
+    @test !issubset(Base.IdSet{Any}(Any[1:80; 1.0:80.0; NaN]), [1:80; NaN])
+    # a long list with `missing` answers as a `Set` does, provisional, crutcher/verne#3431
+    @test issubset([missing], [missing; 1:100])
+    @test !issubset([1, 200], [missing; 1:100])
     @test isdisjoint(10:9, 1:10) # empty range
     @test !isdisjoint(1e-100:.1:1, 0:.1:1)
     @test !isdisjoint(eps()/4:.1:.71, 0:.1:1)
+end
+
+struct UnhashedValue <: Real
+    n::Int
+end
+Base.isequal(a::UnhashedValue, b::UnhashedValue) = a.n == b.n
+@test allunique(UnhashedValue, [1, 2])
+@test !allunique(UnhashedValue, [1, 1])
+@test allunique(Int8, [999])
+
+@testset "Constructors returning unwrapped values" begin
+    struct Unwrap
+        value
+    end
+    Unwrap(x::Unwrap) = x.value
+    for n in (2, 35)
+        it = Iterators.map(Unwrap, fill(Unwrap(1), n))
+        @test Set(it) == Set([1])
+        @test unique(it) == [1]
+        @test !allunique(it)
+    end
+end
+
+@testset "unary symdiff on iterators (#3806)" begin
+    @test symdiff(eachline(IOBuffer("a\na")))::Vector{String} == ["a"]
+    io = IOBuffer("b\na\nb\nc")
+    @test symdiff(Iterators.take(eachline(io), 3)) == ["b", "a"]
+    @test readline(io) == "c"
+    @test isequal(symdiff(Iterators.Stateful([NaN, -0.0, 0.0, NaN])), [NaN, -0.0, 0.0])
+    @test symdiff(BitVector([true, false, true])) isa BitVector
+end
+
+@testset "a first argument that can be read only once (#3783)" begin
+    ≅(x, y) = isequal(x, y)
+    lines() = eachline(IOBuffer("a\nb\nc\nb\n"))
+    once(v) = Iterators.Stateful(v)
+    for wrap in (identity, x -> (y for y in x), x -> Iterators.filter(!isempty, x), x -> Iterators.take(x, 9))
+        @test setdiff(wrap(lines()), ["b"]) == ["a", "c"]
+        @test intersect(wrap(lines()), ["c", "b"]) == ["b", "c"]
+        @test symdiff(wrap(lines()), ["b", "d"]) == ["a", "c", "d"]
+        @test union(wrap(lines()), ["b", "d"]) == ["a", "b", "c", "d"]
+    end
+    for f in (union, intersect, setdiff, symdiff), a in ([3, 1, 2, 1], [1.0, NaN, -0.0], Any[1, "a", missing]), b in ([1, 5, 0, 5], [NaN, 0.0])
+        r = f(a, b)
+        @test f(once(a), b) ≅ f(once(a), once(b)) ≅ f(a, once(b)) ≅ r
+        @test eltype(f(once(a), b)) === eltype(r)
+        @test f(once(a), once(b), once([1, 7])) ≅ f(a, b, [1, 7])
+        f === symdiff || @test f(once(a)) ≅ f(a)
+    end
+    @test setdiff(once([3, 1, 2]), [1])::Vector{Int} == [3, 2]
+    # of equal elements that cancel, only the last one goes into the set, as for collections
+    @test isempty(symdiff!(UnitRange{Int}[], (x for x in Any[[1, 2], 1:2]), [1:2]))
+    # an argument is only read when its turn comes
+    reads = Int[]
+    count(k, v) = (push!(reads, k); v)
+    @test_throws MethodError symdiff!([1], ["a"], (count(1, x) for x in 1:3))
+    @test_throws MethodError symdiff!([1], (count(2, x) for x in ["a", "b"]), (count(1, x) for x in 1:3))
+    @test reads == [2, 2]
+    # iterators over collections are read twice, not stored
+    small(f, x) = (f(x); @allocated(f(x)) < 1_000_000)
+    @test small(x -> intersect(Iterators.flatten((x,)), (1,)), collect(1:32000))
+    # and storing a generator takes less than a second set would
+    difference(x) = setdiff((y for y in x), x)
+    bytes(x) = (difference(x); @allocated(difference(x)))
+    @test bytes(collect(1:128)) < 4096
+end
+
+@testset "equal elements that another set tells apart (#3783)" begin
+    a, b, c = [1], [1], [2]
+    same(x, y) = length(x) == length(y) && all(map(===, x, y))
+    # `Set(itr)` keeps the last of equal elements, and the result has the first
+    for f in (x -> Iterators.reverse(reverse(x)), x -> (y for y in x), x -> Iterators.flatten((x,)), copy)
+        for s in (Base.IdSet{Vector{Int}}, x -> keys(IdDict(y => 1 for y in x)))
+            @test same(intersect(f([b, a]), s([b])), [])
+            @test same(intersect(f([b, a]), s([a])), [b])
+            @test same(intersect(f([b, c, a]), s([a, c])), [b, c])
+            @test same(intersect(f([b, a, c]), [a], s([b])), [])
+            @test same(setdiff(f([b, c, a]), s([b])), [c])
+            @test same(setdiff(f([b, c, a]), s([c])), [b])
+            @test same(symdiff(f([b, c, a]), s([c])), [b])
+            @test same(union(f([b, c, a]), s([a])), [b, c])
+        end
+    end
+end
+
+# a channel of somebody else, whose `in` is its own
+struct ChannelWithIn <: AbstractChannel{Int}
+    xs::Vector{Int}
+end
+Base.IteratorSize(::Type{ChannelWithIn}) = Base.SizeUnknown()
+Base.iterate(c::ChannelWithIn, s=1) = iterate(c.xs, s)
+Base.in(x, ::ChannelWithIn) = x == 42
+
+@testset "a second argument that can be read only once (#3791)" begin
+    @test issubset([42], ChannelWithIn([1, 2]))
+    @test !issubset([1], ChannelWithIn([1, 2]))
+    lines() = eachline(IOBuffer("a\nb\nc\n"))
+    once(v) = Iterators.Stateful(v)
+    @test issubset(["b", "a"], lines())
+    @test issubset(("c", "a", "a"), (x for x in lines()))
+    @test !issubset(["b", "d", "a"], lines())
+    @test issubset(BitSet([1, 200, 3]), once(300:-1:1))
+    @test issubset(300:-1:1, once(1:300))
+    @test issubset(["b", "a"], Iterators.flatten((lines(), lines())))
+    @test issubset(["b", "a"], Iterators.flatten([lines(), lines()]))
+    @test issubset((x for x in [1, 3, 2, 1, 3]), once(1:3))
+    @test issubset([2, 1], skipmissing(once([missing, 1, 2])))
+    c = Channel{Int}(3)
+    foreach(x -> put!(c, x), 1:3)
+    close(c)
+    @test issubset([2, 1], c)
+    @test symdiff(["x", "a"], lines()) == ["x", "b", "c"]
+    @test symdiff!([1, 2], once([2, 3]), once([3, 4])) == [1, 4]
+    # equal by `==`, as for other collections
+    @test issubset([0.0, 1], once([-0.0, 1]))
+    @test !issubset([1, NaN], once([NaN, 1]))
+    # with `missing` only the rest of the stream is asked
+    @test !issubset([1, 2], once([missing, 2, 1]))
+    @test !issubset([1, 3], once([missing, 2, 1]))
+    @test_throws TypeError issubset([2, 3], once([1, 2, missing]))
+    # a generator can be read again, and may change what it gave
+    b = [0]
+    @test issubset([[2], [1]], (setindex!(b, x, 1) for x in 1:3))
+    # elements in the same order are read as before, and no further
+    it = once([1, 2, 1, 3, 4])
+    @test issubset([1, 2, 1], it)
+    @test collect(it) == [3, 4]
+    ordered(n) = issubset(1:n, once(1:n))
+    ordered(2)
+    @test (@allocated ordered(8000)) < 8192
+    # parts that can be read again are, and only those that are needed
+    it = once([3, 4])
+    @test issubset([2, 1], Iterators.flatten(([1, 2], it)))
+    @test collect(it) == [3, 4]
+    v = Vector{Any}(undef, 2)
+    @test issubset([], Iterators.flatten(v))
+    v[1] = [1, 2]
+    @test issubset([2, 1], Iterators.flatten(v))
+    @test_throws UndefRefError issubset([3], Iterators.flatten(v))
+    it = once([1, 2])
+    @test issubset(Int[], it)
+    @test collect(it) == [1, 2]
 end
 
 @testset "unique" begin
@@ -548,6 +764,12 @@ end
     @test unique(x for x in Real[1, 1.0])::Vector{Real} == [1]
     @test @inferred(unique(Integer[1, 1, 2]))::Vector{Integer} == [1, 2]
     @test unique(x for x in []) isa Vector{Any}
+end
+
+# provisional, crutcher/verne#3407
+@testset "intersect compares by isequal, also with a range" begin
+    @test isempty(intersect(0:2, [-0.0])) && isempty(intersect(collect(0:2), [-0.0]))
+    @test intersect(0:2, [0.0, 1.0]) == [0, 1]
 end
 
 @testset "unique!" begin
@@ -1110,4 +1332,323 @@ end
     @test sizehint!(set, 1) === set
     @test sizehint!(set, 1; shrink = true) === set
     @test sizehint!(set, 1; shrink = false) === set
+end
+
+@testset "empty constructor generators retain the constructor type" begin
+    @test unique(Iterators.map(Int, Any[])) isa Vector{Int}
+    @test unique(Iterators.map(String, AbstractString[])) isa Vector{String}
+    @test Set(Iterators.map(Int, Any[])) isa Set{Int}
+    @test Set(Iterators.map(String, AbstractString[])) isa Set{String}
+    @test Core.Compiler.return_type(x -> Set(Iterators.map(Int, x)), Tuple{Vector{Any}}) === Set{Int}
+    # provisional, crutcher/verne#4462: a package's method can give something else than an `Int`.
+    # In a process of its own, since the method changes what inference knows of `Int`.
+    code = """
+        struct Holds; x::Any; end
+        Base.Int(n::Holds) = n.x
+        print(Set(Iterators.map(Int, Any[Holds("text")])))
+        print(Core.Compiler.return_type(x -> Set(Iterators.map(Int, x)), Tuple{Vector{Any}}) == Set)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "Set([\"text\"])true"
+end
+
+struct SubsetProbe
+    calls::Ref{Int}
+end
+Base.hash(k::SubsetProbe, h::UInt) = hash(1, h)
+Base.isequal(x::Int, k::SubsetProbe) = (k.calls[] += 1; x == 1)
+Base.isequal(k::SubsetProbe, x::Int) = isequal(x, k)
+
+@testset "a longer BitSet needs no probes or temporary set" begin
+    k = SubsetProbe(Ref(0))
+    @test !issubset(BitSet(1:2), Set([k]))
+    @test k.calls[] == 0
+    a, b = BitSet(1:4096), Set(1:4095)
+    @test !issubset(a, b)
+    @test (@allocated issubset(a, b)) < 4096
+end
+
+@testset "a longer set needs no temporary set for distinct numbers" begin
+    for a in (Set(1:4096), Set(Float64.(1:4096)), BitSet(1:4096)), m in (2048, 4095)
+        b = collect(1:m)
+        @test !issubset(a, b)
+        @test (@allocated issubset(a, b)) < 4096
+    end
+end
+
+struct ZeroHashReal <: Real
+    x::Int
+end
+Base.hash(x::ZeroHashReal, h::UInt) = hash(-0.0, h)
+Base.:(==)(x::ZeroHashReal, y::ZeroHashReal) = x.x == y.x
+
+@testset "A longer Set with abstract keys need not copy its elements" begin
+    a = Set{Any}(1:4096)
+    for b in (collect(1:4095), 1:4095, Set(1:4095))
+        @test !issubset(a, b)
+        @test (@allocated issubset(a, b)) < 4096
+    end
+    @test !issubset(Set{Any}([ZeroHashReal(1), ZeroHashReal(2)]), [1])
+end
+
+@testset "Unary symdiff of an abstract set" begin
+    T = Base.infer_return_type(symdiff, Tuple{AbstractSet{Int}})
+    @test Set{Int} <: T <: Union{AbstractSet,AbstractVector}
+    for s in (Set(1:3), keys(Dict(1 => 2)), BitSet(1:3), IdSet{Int}(1:3))
+        @test symdiff(s) == s
+        @test typeof(symdiff(s)) === typeof(copy(s))
+        @test symdiff(s) !== s
+    end
+end
+
+struct OwnLengthSet <: AbstractSet{Int} end
+Base.length(::OwnLengthSet) = 3
+struct OwnUnsignedFloat <: AbstractFloat
+    x::Float64
+end
+Base.iszero(a::OwnUnsignedFloat) = iszero(a.x)
+Base.hash(a::OwnUnsignedFloat, h::UInt) = hash(a.x, h)
+
+@testset "the count decides about longer sets without reading them" begin
+    @test !issubset(OwnLengthSet(), [1])
+    @test !issubset(OwnLengthSet(), Set(1))
+    @test !issubset(Set([OwnUnsignedFloat(-0.0), OwnUnsignedFloat(1.0)]), [1])
+    allocated(a, b) = @allocated issubset(a, b)
+    for a in (keys(Dict(i => i for i in 1:5000)), Set{Any}(Any[-0.0; 1:5000]),
+              Base.IdSet{Int}(1:5000), keys(IdDict(i => i for i in 1:5000))),
+            b in ([1], collect(1:length(a)-1))
+        @test !issubset(a, b)
+        allocated(a, b)
+        @test allocated(a, b) < 10_000
+    end
+    # the signs of zero still count as one, also with other numbers
+    for a in (Any[0.0, -0.0, 1], Any[0, -0.0, 1], Any[-0f0, 0//1, 1], Any[big"-0.0", 0.0, 1])
+        @test issubset(Set{Any}(a), [0, 1])
+        @test issubset(keys(Dict{Any,Int}(a .=> 1)), [0, 1])
+        @test !issubset(Set{Any}(a), [0, 2])
+    end
+end
+
+@testset "issubset uses membership when signed zeros coincide" begin
+    for T in (Float16, Float32, Float64)
+        @test !issubset(Set(T[0, -0.0, NaN]), T[0, NaN])
+    end
+    @test !issubset(Base.IdSet{Any}(Any[NaN, NaN32]), [NaN])
+end
+
+struct SubsetNear
+    x::Int
+end
+Base.:(==)(a::SubsetNear, b::SubsetNear) = abs(a.x - b.x) <= 1
+
+@testset "issubset remembers actual stream values" begin
+    c = Channel{SubsetNear}(1)
+    put!(c, SubsetNear(0))
+    close(c)
+    for b in (c, Iterators.Stateful([SubsetNear(0)]))
+        @test !issubset(SubsetNear.([1, 2]), b)
+    end
+    it = Iterators.Stateful([1, 2, 1, 3, 4])
+    @test issubset([1, 2, 1], it)
+    @test collect(it) == [3, 4]
+end
+
+@testset "issubset reads a filtered first argument just once" begin
+    for keep in (n -> true, n -> n in (1, 2, 3, 6)), b in ([1, 2], 1:2)
+        calls = Ref(0)
+        a = Iterators.filter(x -> keep(calls[] += 1), [1, 2, 99])
+        @test !issubset(a, Iterators.Stateful(b))
+        @test calls[] == 3
+    end
+    ordered(n) = issubset(1:n, Iterators.Stateful(1:n))
+    @test ordered(2)
+    @test (@allocated ordered(8000)) < 8192
+end
+
+@testset "issubset preserves the remainder of ordered streams" begin
+    for b in (eachline(IOBuffer("a\na\n")), (x for x in Iterators.Stateful(["a", "a"])))
+        @test issubset(["a", "a"], b)
+        @test isempty(collect(b))
+    end
+end
+
+@testset "the first answer of a stream needs no look at the other elements" begin
+    a = Vector{Any}(undef, 2)
+    a[1] = 99
+    @test !issubset(a, Iterators.Stateful([1, 2]))
+    a = Any[99; 1:300_000]
+    f(a) = @elapsed issubset(a, Iterators.Stateful([1, 2]))
+    f(a)
+    @test minimum(f(a) for _ in 1:5) < 0.001
+end
+
+struct MembershipChannel <: AbstractChannel{Int} end
+Base.IteratorSize(::Type{MembershipChannel}) = Base.SizeUnknown()
+Base.iterate(::MembershipChannel, i=1) = iterate((1, 2), i)
+Base.in(x, ::MembershipChannel) = x == 42
+
+@testset "custom channels keep their own membership" begin
+    @test issubset([42], MembershipChannel())
+    @test !issubset([1], MembershipChannel())
+end
+
+struct MembershipEntries <: AbstractDict{Int,Int} end
+Base.length(::MembershipEntries) = 1
+Base.iterate(::MembershipEntries, i=1) = iterate((1 => 2,), i)
+Base.in(p::Pair, ::MembershipEntries) = isequal(p, 1 => 2)
+
+@testset "isdisjoint needs only two-argument dictionary membership" begin
+    for (p, expected) in ((1 => 2, false), (1 => 3, true))
+        @test isdisjoint([p], MembershipEntries()) == expected
+        @test isdisjoint(MembershipEntries(), [p]) == expected
+    end
+end
+
+@testset "stream order through wrappers and lazy flattened arrays" begin
+    for wrap in (skipmissing, s -> Iterators.flatten((s,)), s -> Iterators.flatmap(identity, [s]))
+        s = Iterators.Stateful([1, 1, 3])
+        @test issubset([1, 1], wrap(s))
+        @test collect(s) == [3]
+    end
+    for wrap in (zip, Iterators.product)
+        s = Iterators.Stateful([1, 1, 3])
+        @test issubset([(1,), (1,)], wrap(s))
+        @test collect(s) == [3]
+    end
+    v = Vector{Any}(undef, 2)
+    @test issubset([], Iterators.flatten(v))
+    v[1] = [1, 2]
+    @test issubset([2, 1], Iterators.flatten(v))
+    @test_throws UndefRefError issubset([3], Iterators.flatten(v))
+end
+
+struct MembershipToken end
+Base.in(::MembershipToken, ::Channel) = true
+Base.in(::MembershipToken, ::Iterators.Stateful) = true
+
+@testset "one query needs no stream cache" begin
+    for a in ([MembershipToken()], (MembershipToken(),), Set([MembershipToken()]))
+        c = Channel{Int}(1)
+        put!(c, 7)
+        close(c)
+        for b in (c, Iterators.Stateful([7]))
+            @test issubset(a, b)
+            @test collect(b) == [7]
+        end
+    end
+end
+
+struct MembershipPlain
+    x::Int
+end
+membershipkey(x) = x
+Base.in(::Type{MembershipPlain}, ::Channel) = true
+Base.in(::Int, ::Channel{MembershipToken}) = true
+Base.in(::Int, ::Base.Generator{<:Iterators.Stateful,typeof(membershipkey)}) = true
+
+@testset "issubset asks a stream itself unless only Base can define `in`" begin
+    closed(v) = (c = Channel{eltype(v)}(length(v)); foreach(x -> put!(c, x), v); close(c); c)
+    once(v) = Iterators.Stateful(v)
+    t = MembershipToken()
+    for b in (() -> closed([7]), () -> once([7])), n in 2:4
+        for a in (fill(t, n), ntuple(Returns(t), n), Any[t for _ in 1:n], (t for _ in 1:n))
+            s = b()
+            @test issubset(a, s)
+            @test collect(s) == [7]
+        end
+        @test issubset(Any[7, t, t], b())
+        @test !issubset(Any[t, 8, t], b())
+    end
+    # for a type as the element, and for a stream or a function of one's own
+    @test issubset([MembershipPlain, MembershipPlain], closed([7]))
+    @test issubset([1, 2], closed([t]))
+    @test issubset([1, 2], Base.Generator(membershipkey, once([7])))
+    # as before with `in` from Base
+    for b in (closed, once)
+        @test issubset([2, 1], b([1, 2]))
+        @test issubset(Union{Int,Char}[2, 'a', 1], b(Union{Int,Char}[1, 'a', 2]))
+        # a missing answer isn't taken from what was read before
+        @test !issubset((0.0, missing), b([0.0]))
+        @test !issubset([1, 3], b([missing, 1]))
+        @test !issubset([1, 3], b(Any[missing, 1]))
+        @test !issubset([(1, 2), (1, missing)], b([(1, 2)]))
+        @test !issubset([[1, 2], [1, missing]], b([[1, 2]]))
+        @test_throws TypeError issubset([missing], b([1]))
+        @test_throws TypeError issubset((0.0, missing), b([0.0, 1.0]))
+        @test issubset([(2, "b"), (1, "a")], b([(1, "a"), (2, "b")]))
+        @test issubset([[2], [1]], b([[1], [2]]))
+        @test !issubset([2, 1, 3], b([1, 2]))
+        @test issubset(Any[1, 2], b([1, 2]))
+        @test !issubset(Any[1, 2, 3], b([1, 2]))
+    end
+    # an undefined element is an error only when it is reached
+    v = Vector{Any}(undef, 2)
+    v[1] = 3
+    @test !issubset(v, once([1, 2]))
+    v[1] = 1
+    @test_throws UndefRefError issubset(v, once([1, 2]))
+end
+
+struct CountedStep; calls::Vector{Int}; end
+Base.Float64(::CountedStep) = 1.0
+Base.:*(n::Integer, s::CountedStep) = (push!(s.calls, n); Float64(n))
+@testset "unique of a rounded range calculates with its elements" begin
+    r = StepRangeLen{Float16}(2049, 0, 3)
+    @test unique(r) == [2048] && only(unique(r) .- 2048.0) === 0.0
+    r = StepRangeLen{Float16}(1.0, 2.0^-30, 3)
+    @test unique(r) == [1] && step(unique(r)) == 1
+    r = StepRangeLen{Float32}(1.0, typemax(Int)//1, 3, 3)
+    @test allunique(r) && !allequal(r) && issorted(r)
+    r = StepRangeLen(1.0, 1//1, UInt(3), 2)
+    @test allunique(r) && unique(r) === r
+    h = CountedStep(Int[])
+    @test allunique(StepRangeLen{Float64}(1.0, h, 3)) && isempty(h.calls)
+end
+
+struct ByIdentity <: AbstractSet{Vector{Int}}; items::Vector{Vector{Int}}; end
+Base.length(s::ByIdentity) = length(s.items)
+Base.iterate(s::ByIdentity, state...) = iterate(s.items, state...)
+Base.in(x, s::ByIdentity) = any(y -> y === x, s.items)
+Base.hasfastin(::Type{ByIdentity}) = false
+@testset "isdisjoint asks a set itself" begin
+    a, b = ByIdentity([[1]]), ByIdentity([[1]])
+    @test isdisjoint(a, b) && isempty(intersect(a, b))
+    @test !isdisjoint(a, a) && !isdisjoint(a, ByIdentity([[2], only(a)]))
+end
+
+@testset "what is left of a stream" begin
+    s = Iterators.Stateful([1, 1, 3])
+    @test issubset([1, 1], Iterators.flatten((s, (9,)))) && collect(s) == [3]
+    s = Iterators.Stateful(Iterators.map(identity, [1, 1, 3]))
+    @test issubset([1, 1], s) && collect(s) == [3]
+    # What can be read again is read again
+    for a in ([1, 1], [2, 1], [1, 2])
+        s = Iterators.Stateful([3, 4])
+        @test issubset(a, Iterators.flatten(([1, 2], s))) && collect(s) == [3, 4]
+    end
+    s = Iterators.Stateful([5, 6])
+    @test issubset([9, 9], Iterators.flatten((Iterators.Stateful([1]), (9,), s))) && collect(s) == [5, 6]
+    # The order still doesn't matter
+    s = Iterators.Stateful(Iterators.map(identity, [2, 1, 3]))
+    @test issubset([1, 2], s)
+    for f in (allunique, allequal)
+        s = Iterators.Stateful(1:3)
+        @test f(Iterators.take(Iterators.cycle(s), 1)) && collect(s) == 1:3
+        @test f(Iterators.take(Iterators.cycle(Int[]), 1)) && f(Iterators.take(Iterators.cycle([1, 2]), 0))
+    end
+    @test !allunique(Iterators.take(Iterators.cycle([1]), 2)) && allequal(Iterators.take(Iterators.cycle([1]), 2))
+    s = Iterators.Stateful(1:3)
+    @test !isdisjoint([1], Iterators.take(Iterators.cycle(s), 2)) && collect(s) == 2:3
+end
+
+struct ByRows <: AbstractMatrix{Int}; data::Matrix{Int}; end
+Base.size(a::ByRows) = reverse(size(a.data))
+Base.getindex(a::ByRows, i::Int, j::Int) = a.data[j, i]
+Base.setindex!(a::ByRows, v, i::Int, j::Int) = (a.data[j, i] = v; a)
+Base.eachindex(a::ByRows) = PermutedDimsArray(CartesianIndices(a), (2, 1))
+@testset "replace counts in the order of the array" begin
+    a = ByRows([1 3; 2 4])
+    r = replace(-, a; count=2)
+    @test [r[i, j] for i in 1:2, j in 1:2] == [-1 -2; 3 4]
+    replace!(-, a; count=2)
+    @test a.data == [-1 3; -2 4]
 end

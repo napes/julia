@@ -5,7 +5,8 @@ module Sort
 using Base.Order
 
 using Base: copymutable, midpoint, require_one_based_indexing, uinttype, tail,
-    sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned
+    sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned,
+    _hasviewelements
 
 import Base:
     sort,
@@ -94,7 +95,49 @@ function issorted(itr;
     end
 end
 
+# The elements `v[I]` at the same indices, in memory of their own. Only these can be used.
+struct PartOfVector{T,V<:AbstractVector{T}} <: AbstractVector{T}
+    v::V
+    part::Vector{T}
+    offset::Int
+    function PartOfVector(v::V, I::UnitRange{Int}) where {T, V<:AbstractVector{T}}
+        part = Vector{T}(undef, length(I))
+        for (j, i) in enumerate(I)
+            part[j] = v[i]
+        end
+        new{T,V}(v, part, first(I) - 1)
+    end
+end
+Base.axes(w::PartOfVector) = axes(w.v)
+Base.size(w::PartOfVector) = size(w.v)
+Base.IndexStyle(::Type{<:PartOfVector}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(w::PartOfVector, i::Int) = w.part[i - w.offset]
+Base.@propagate_inbounds Base.setindex!(w::PartOfVector, x, i::Int) = (w.part[i - w.offset] = x; w)
+
+# A package's algorithm can have a `sort!` for `v` itself, and knows how to store its elements.
+_is_own(a::Algorithm) = parentmodule(typeof(a)) === Sort
+
+# The elements of `v` are views of what `v` stores (as in `sort!(eachcol(m))`), and every algorithm
+# keeps elements while it overwrites others. So `sort!` an array of the same views, whose order can
+# change while what they show doesn't, and then store copies of those that moved. Nothing outside
+# of `v[lo:hi]` is read.
+function _sort_viewelements!(sort!::F, v::AbstractVector, lo::Integer=firstindex(v), hi::Integer=lastindex(v)) where F
+    lo > hi && return v
+    I = Int(lo):Int(hi)
+    w = PartOfVector(v, I)
+    sort!(w)
+    moved = [(i, Base._detachelement(w[i])) for i in I if w[i] !== v[i]]
+    for (i, x) in moved
+        Base._storeviewelement!(v, i, x)
+    end
+    return v
+end
+
 function partialsort!(v::AbstractVector, k::Union{Integer,OrdinalRange}, o::Ordering; scratch::Union{Nothing, Vector} = nothing)
+    if _hasviewelements(v)
+        _sort_viewelements!(w -> partialsort!(w, k, o), v)
+        return maybeview(v, k)
+    end
     # TODO move k from `alg` to `kw`
     # Don't perform InitialOptimizations before Bracketing. The optimizations take O(n)
     # time and so does the whole sort. But do perform them before recursive calls because
@@ -240,7 +283,256 @@ end
 
 const FastRangeOrderings = Union{DirectOrdering,Lt{typeof(<)},ReverseOrdering{Lt{typeof(<)}}}
 
+using Base: _RoundedRange
+
+# A rounded index only identifies the whole match if adjacent elements are
+# separated. Allow for roundoff in the step, position and element, including
+# subnormals. Use binary search when arithmetic can be narrower than storage.
+function _separated(a::_RoundedRange, f, h, l)
+    T = eltype(a)
+    T <: Base.IEEEFloat || return false
+    if a isa StepRangeLen && !(a isa Union{StepRangeLen{T,T,T}, StepRangeLen{T,Float64,Float64},
+                                         StepRangeLen{T,Base.TwicePrecision{Float64},Base.TwicePrecision{Float64}}})
+        return false
+    end
+    return abs(h) > (8 * eps(T)) * (abs(f) + abs(l)) + floatmin(T)
+end
+
+# A rational displacement is rounded once before the addition. Allow
+# for rounding the step estimate itself, even when both integer inputs
+# to the division are too large to convert exactly.
+function _ratio_separated(r, m)
+    h = abs(Float64(numerator(r.step))) / denominator(r.step)
+    span = h * length(r)
+    h > Float64(eps(m)) + 8 * Float64(eps(typeof(m)(span))) && return true
+    # At exactly one ulp the strict inequality cannot succeed. For a
+    # reciprocal power of two each displacement is exact up to maxintfloat.
+    # An aligned reference then makes every sum a multiple of the spacing.
+    return isfinite(m) && h == Float64(eps(m)) && length(r) <= Base.maxintfloat(typeof(m)) &&
+        abs(numerator(r.step)) == 1 && ispow2(denominator(r.step)) && isinteger(r.ref / typeof(m)(h))
+end
+
+# A step that certifies order after rounding, or zero if uncertain.
+# Sorting finite elements can reverse ties. A stable permutation and
+# deduplication need strict order.
+function _order_step(r::LinRange{E}; strict=true, scan=true) where E
+    # Interpolation uses the concrete endpoint type even when the range
+    # advertises AbstractFloat. Keep the original range and its type.
+    T = E === AbstractFloat && typeof(r.start) === typeof(r.stop) ? typeof(r.start) : E
+    # At reduced precision, bound the two fused operations at the
+    # working precision, provided the inputs already fit.
+    local_precision = !(T <: Base.IEEEFloat) && T === Base.BigFloat && length(r) isa Base.BitInteger &&
+        precision(T) >= 8 && max(precision(r.start), precision(r.stop)) <= precision(T)
+    (local_precision || _order_precision(T, length(r))) || return 0
+    a, b = first(r), last(r)
+    h = step(r)
+    isfinite(h) || (h = (b/2 - a/2) / r.lendiv)
+    # For IEEE endpoints lerpi forms the fraction in at least Float64.
+    tol = T <: Base.IEEEFloat ? eps(T) + 8 * eps(Float64) : 16 * eps(T)
+    m = max(abs(a), abs(b))
+    isfinite(h) && abs(h) > tol * m + 4 * floatmin(T) && return h
+    if T <: Base.IEEEFloat && length(r) isa Base.BitInteger &&
+            length(r) <= Base.maxintfloat(Float64) && isfinite(m)
+        # Fraction and product errors scale with the span, not with
+        # the endpoints. Only the last addition and conversion see m.
+        delta = abs(Float64(b) - Float64(a))
+        gap = delta / r.lendiv
+        gap > Float64(eps(m)) + 8 * eps(Float64) * delta + floatmin(Float64) && return h
+        # In a single bin of equally spaced floats, a span of exactly
+        # n-1 ulps puts each ideal point on the grid. For n <= 2^48 the
+        # error in the fraction moves the product by at most 1/32 ulp
+        # of that grid. The ideal product is representable, so rounding
+        # the product can at most double this error, even at underflow.
+        if length(r) <= 0x1p48 && signbit(a) == signbit(b) && eps(a) == eps(b)
+            delta == Float64(eps(m)) * r.lendiv && return h
+        end
+    end
+    return scan && isfinite(m) ? _scan_step(r, h, strict) : 0
+end
+
+# BigFloat elements and BigInt indices can involve configurable arithmetic.
+function _order_precision(::Type{T}, n) where T
+    isconcretetype(T) && (T <: Base.IEEEFloat || T === Base.BigFloat) || return false
+    n isa Base.BitInteger && T <: Base.IEEEFloat && return true
+    return (n isa Base.BitInteger || n isa Base.BigInt) &&
+           precision(Base.BigFloat) >= 53 && rounding(Base.BigFloat) === RoundNearest
+end
+
+function _order_step(r::StepRangeLen{E}; strict=true, scan=true) where E
+    T = E === AbstractFloat && typeof(r.ref) === typeof(r.step) ? typeof(r.ref) : E
+    # With a BigInt displacement the product and sum are formed in
+    # BigFloat. Allow directed rounding with extra room for both errors.
+    wide = !(length(r) isa Base.BitInteger) && length(r) isa Base.BigInt && T <: Base.IEEEFloat &&
+           r.ref isa T && r.step isa T && precision(Base.BigFloat) >= precision(T)
+    (wide || _order_precision(T, length(r))) || return 0
+    if r isa StepRangeLen{E,<:Base.TwicePrecision,<:Base.TwicePrecision}
+        a, h = r.ref.hi, r.step.hi
+        typeof(a) === typeof(h) && h isa Base.IEEEFloat || return 0
+        # The parts are public. Guard against cancellation in an arbitrary
+        # split before bounding intermediate shifts by the endpoint scale.
+        abs(r.ref.lo) <= abs(a)/16 && abs(r.step.lo) <= abs(h)/16 || return 0
+    elseif T <: Base.IEEEFloat && r.ref isa Base.IEEEFloat &&
+           r.step isa Base.BitInteger && length(r) isa Base.BitInteger
+        # Machine displacements can wrap before the conversion to a float.
+        # Check the sign and bound each product by the full span.
+        n = length(r)
+        P = promote_type(typeof(n), typeof(r.step))
+        if ((n isa Unsigned || P <: Unsigned) && r.offset > 1) || (P <: Unsigned && r.step < 0)
+            return 0
+        end
+        x, y = r.step % P, (n % P) - one(P)
+        if P <: Union{Int128,UInt128}
+            # The 128-bit overflow check divides. A bit count suffices
+            # when the product fits without using the sign bit.
+            leading_zeros(Base.uabs(x)) + leading_zeros(y) >= 128 + (P <: Signed) || return 0
+        else
+            _, overflow = Base.mul_with_overflow(x, y)
+            overflow && return 0
+        end
+        a, h = r.ref, oftype(r.ref, r.step)
+    elseif T <: Base.IEEEFloat && r.ref isa T && r.step isa Rational{<:Base.BitSigned64} &&
+           length(r) isa Base.BitInteger64 && denominator(r.step) > 0
+        # Reducing a displacement by the denominator can only shrink
+        # the multiplier. Check both signed products before indexing.
+        p = numerator(r.step)
+        P = promote_type(typeof(p), typeof(r.offset))
+        P <: Unsigned && (p < 0 || r.offset > 1) && return 0
+        _, left = Base.mul_with_overflow(p % P, one(P) - (r.offset % P))
+        _, right = Base.mul_with_overflow(p % P, (length(r) - r.offset) % P)
+        (left || right) && return 0
+        a, h = r.ref, T(r.step)
+    elseif T <: Base.IEEEFloat && r isa StepRangeLen{E,Int,Int,Int}
+        left, lo = Base.mul_with_overflow(1 - r.offset, r.step)
+        right, hi = Base.mul_with_overflow(length(r) - r.offset, r.step)
+        _, a1 = Base.add_with_overflow(r.ref, left)
+        _, a2 = Base.add_with_overflow(r.ref, right)
+        (lo | hi | a1 | a2) && return 0
+        a, h = T(r.ref), T(r.step)
+    elseif T === Base.BigFloat && r.ref isa Base.IEEEFloat &&
+           r.step isa Base.BigInt && length(r) isa Int
+        a, h = r.ref, T(r.step)
+    else
+        a, h = r.ref, r.step
+        (a isa Base.IEEEFloat && h isa Base.IEEEFloat) ||
+            (typeof(a) === typeof(h) && _order_precision(typeof(h), length(r))) || return 0
+    end
+    f, l = first(r), last(r)
+    # The displacement can exceed floatmax/2 even with finite, well-separated
+    # elements. Scale the larger endpoint instead of adding the magnitudes.
+    m = max(abs(f), abs(l))
+    tol = (wide ? 16 : 4) * max(eps(T), eps(typeof(h)))
+    tiny = max(floatmin(T), floatmin(typeof(h)))
+    isfinite(h) && abs(h) > tol * m + tiny && return h
+    r isa Base._FloatRatioRange && _ratio_separated(r, m) && return h
+    # With zero low parts, add12 and the final rounding have the same
+    # error bound as one rounded sum. A nonzero residual can move an
+    # interior element across a midpoint even if both endpoints agree.
+    if T <: Base.IEEEFloat && (r isa StepRangeLen{E,T,T} ||
+            (r isa StepRangeLen{E,Base.TwicePrecision{T},Base.TwicePrecision{T}} &&
+             iszero(r.ref.lo) && iszero(r.step.lo))) &&
+            length(r) isa Base.BitInteger && length(r) <= Base.maxintfloat(T) && isfinite(m)
+        # Bound rounding of the shift and the addition separately.
+        shift = abs(h) * length(r)
+        isfinite(shift) && abs(h) > eps(shift) + eps(m) && return h
+        # Multiples of the largest spacing are exact throughout the span.
+        abs(h) == eps(m) && shift <= m && isinteger(a/h) && return h
+    end
+    return scan ? _scan_step(r, h, strict) : 0
+end
+
+# An inconclusive bound need not force a vector. Check the actual elements
+# before reversing a permutation or allocating a set.
+# A machine index starts at one and advances only while it is below n.
+# No iterate result has to be unpacked, even at the largest length.
+function _range_pairs(f, r::_RoundedRange, n::Base.BitInteger)
+    i = oneunit(n)
+    i >= n && return true
+    prev = Base.unsafe_getindex(r, i)
+    Base.@assume_effects :terminates_locally while i < n
+        i += oneunit(i)
+        x = Base.unsafe_getindex(r, i)
+        f(prev, x) || return false
+        prev = x
+    end
+    return true
+end
+
+function _range_pairs(f, r::_RoundedRange, n)
+    n <= 1 && return true
+    prev, state = iterate(r)
+    for x in Base.Iterators.rest(r, state)
+        f(prev, x) || return false
+        prev = x
+    end
+    return true
+end
+
+function _scan_step(r, h, strict)
+    !isnan(h) && !iszero(h) || return 0
+    ok = _range_pairs(r, length(r)) do prev, x
+        a, b = h > 0 ? (prev, x) : (x, prev)
+        strict ? isless(a, b) : !isless(b, a)
+    end
+    ok || return 0
+    return !strict && isequal(first(r), last(r)) ? abs(h) : h
+end
+
+# Only the number of remaining indices controls termination. Each pass leaves
+# at most half that many, regardless of how a pair of elements compares.
+function _rounded_bound(a, x, o, n::Int, upper::Bool)
+    lo = 1
+    Base.@assume_effects :terminates_locally while n > 0
+        d = n >>> 1
+        i = lo + d
+        y = a[i]
+        if upper ? !lt(o, x, y) : lt(o, y, x)
+            lo = i + 1
+            n -= d + 1
+        else
+            n = d
+        end
+    end
+    return lo - upper
+end
+
+function _rounded_search(which, a, x, o)
+    n = length(a)
+    if !(n isa Int)
+        # The general search also needs the index behind the last one.
+        m = n < typemax(Int) ? Int(n) : widen(n)
+        return which(a, x, oneunit(m), m, o)
+    end
+    f, h, l = first(a), step(a), last(a)
+    if !_separated(a, f, h, l)
+        which === searchsortedlast && return _rounded_bound(a, x, o, n, true)
+        lo = _rounded_bound(a, x, o, n, false)
+        which === searchsortedfirst && return lo
+        return lo:_rounded_bound(a, x, o, n, true)
+    end
+    if n == 0 || (which === searchsortedfirst ? !lt(o, f, x) : lt(o, x, f))
+        return _rounded_result(which, 1, 0)
+    elseif which === searchsortedlast ? !lt(o, x, l) : lt(o, l, x)
+        return _rounded_result(which, n + 1, n)
+    elseif which === searchsorted && !lt(o, f, x) && !lt(o, x, l)
+        # With Lt(<), NaN compares equivalent to every element. It has no rounded index.
+        return 1:n
+    end
+    # Convert the indices, so that the type of the result is known even if that of `x` or of the
+    # elements isn't.
+    i::Int = round(Int, (x - f) / h + 1)
+    y = a[i]
+    which === searchsortedlast && return i - lt(o, x, y)
+    lo::Int = i + lt(o, y, x)
+    which === searchsortedfirst && return lo
+    hi::Int = i - lt(o, x, y)
+    return lo:hi
+end
+_rounded_result(::typeof(searchsortedfirst), lo, hi) = lo
+_rounded_result(::typeof(searchsortedlast), lo, hi) = hi
+_rounded_result(::typeof(searchsorted), lo, hi) = lo:hi
+
 function searchsortedlast(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)::keytype(a)
+    a isa _RoundedRange && return _rounded_search(searchsortedlast, a, x, o)
     require_one_based_indexing(a)
     f, h, l = first(a), step(a), last(a)
     if lt(o, x, f)
@@ -254,6 +546,7 @@ function searchsortedlast(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderin
 end
 
 function searchsortedfirst(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)::keytype(a)
+    a isa _RoundedRange && return _rounded_search(searchsortedfirst, a, x, o)
     require_one_based_indexing(a)
     f, h, l = first(a), step(a), last(a)
     if !lt(o, f, x)
@@ -266,6 +559,15 @@ function searchsortedfirst(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderi
     end
 end
 
+# The largest integer that the ascending order of `o` doesn't put after `x`. By `isless` that is
+# -1 for `-0.0`.
+# Compare `x` with a zero like `f`, an element: a type of one's own may take no other integer.
+_searchsorted_floor(x::Integer, o::FastRangeOrderings, f) = floor(Integer, x)
+function _searchsorted_floor(x::Real, o::FastRangeOrderings, f)
+    n = floor(Integer, x)
+    return iszero(n) && lt(o isa ReverseOrdering ? o.fwd : o, x, zero(f)) ? n - oneunit(n) : n
+end
+
 function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
     f, h, l = first(a), step(a), last(a)
@@ -273,9 +575,12 @@ function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrde
         0
     elseif h == 0 || !lt(o, x, l)
         length(a)
+    elseif !(h isa Integer)
+        # A LinRange of integers can have a rounded floating-point step.
+        searchsortedlast(a, x, firstindex(a), lastindex(a), o)
     else
         if !(o isa ReverseOrdering)
-            fld(maybe_unsigned(floor(Integer, x) - f), uabs(h)) + 1
+            fld(maybe_unsigned(_searchsorted_floor(x, o, f) - f), uabs(h)) + 1
         else
             fld(maybe_unsigned(f - ceil(Integer, x)), uabs(h)) + 1
         end
@@ -289,17 +594,21 @@ function searchsortedfirst(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrd
         1
     elseif h == 0 || lt(o, l, x)
         length(a) + 1
+    elseif !(h isa Integer)
+        searchsortedfirst(a, x, firstindex(a), lastindex(a), o)
     else
         if !(o isa ReverseOrdering)
             cld(maybe_unsigned(ceil(Integer, x) - f), uabs(h)) + 1
         else
-            cld(maybe_unsigned(f - floor(Integer, x)), uabs(h)) + 1
+            cld(maybe_unsigned(f - _searchsorted_floor(x, o, f)), uabs(h)) + 1
         end
     end
 end
 
-searchsorted(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings) =
-    searchsortedfirst(a, x, o) : searchsortedlast(a, x, o)
+function searchsorted(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)
+    a isa _RoundedRange && return _rounded_search(searchsorted, a, x, o)
+    return searchsortedfirst(a, x, o) : searchsortedlast(a, x, o)
+end
 
 for s in [:searchsortedfirst, :searchsortedlast, :searchsorted]
     @eval begin
@@ -651,11 +960,12 @@ elements that are not
 
 function _sort!(v::AbstractVector, a::MissingOptimization, o::Ordering, kw)
     @getkw lo hi
-    if o isa DirectOrdering && eltype(v) >: Missing && nonmissingtype(eltype(v)) != eltype(v)
-        lo, hi = send_to_end!(ismissing, v, o; lo, hi)
+    # Custom values can tie with missing or sort after it. Keep their order.
+    if o isa DirectOrdering && Missing <: eltype(v) <: Base._PlainMember
+        lo, hi = send_to_end!(x -> x === missing, v, o; lo, hi)
         _sort!(WithoutMissingVector(v, unsafe=true), a.next, o, (;kw..., lo, hi))
     elseif o isa Perm && o.order isa DirectOrdering && eltype(v) <: Integer &&
-                eltype(o.data) >: Missing && nonmissingtype(eltype(o.data)) != eltype(o.data) &&
+                Missing <: eltype(o.data) <: Base._PlainMember &&
                 all(i === j for (i,j) in zip(v, eachindex(o.data)))
         # TODO make this branch known at compile time
         # This uses a custom function because we need to ensure stability of both sides and
@@ -665,7 +975,7 @@ function _sort!(v::AbstractVector, a::MissingOptimization, o::Ordering, kw)
         cv = eachindex(o.data) # equal to copy(v)
         for i in lo:hi
             x = o.data[cv[i]]
-            if ismissing(x) == (o.order == Reverse) # should x go at the beginning/end?
+            if (x === missing) == (o.order == Reverse) # should x go at the beginning/end?
                 v[lo_i] = i
                 lo_i += 1
             else
@@ -745,16 +1055,24 @@ struct BoolOptimization{T <: Algorithm} <: Algorithm
 end
 _sort!(v::AbstractVector, a::BoolOptimization, o::Ordering, kw) = _sort!(v, a.next, o, kw)
 function _sort!(v::AbstractVector{Bool}, ::BoolOptimization, o::Ordering, kw)
-    first = lt(o, false, true) ? false : lt(o, true, false) ? true : return v
     @getkw lo hi scratch
-    count = 0
-    @inbounds for i in lo:hi
-        if v[i] == first
-            count += 1
+    # Count packed words or vectorized bytes when the whole vector is in play.
+    ntrue = if v isa Union{Vector{Bool}, BitVector} && lo == 1 && hi == length(v)
+        count(v)
+    else
+        c = 0
+        @inbounds for i in lo:hi
+            c += v[i]
         end
+        c
     end
-    @inbounds v[lo:lo+count-1] .= first
-    @inbounds v[lo+count:hi] .= !first
+    # A custom ordering may only be defined for values in the slice.
+    n = hi - lo + 1
+    (ntrue == 0 || ntrue == n) && return scratch
+    first = lt(o, false, true) ? false : lt(o, true, false) ? true : return scratch
+    nfirst = first ? ntrue : n - ntrue
+    @inbounds v[lo:lo+nfirst-1] .= first
+    @inbounds v[lo+nfirst:hi] .= !first
     scratch
 end
 
@@ -1613,7 +1931,7 @@ function print_tree(io::IO, alg::Algorithm, cols::Int)
     end
     print(io, ')')
 end
-show_type(io::IO, alg::Algorithm) = Base.show_type_name(io, typeof(alg).name)
+show_type(io::IO, alg::Algorithm) = Base.show_type_name(io, getfield(typeof(alg), :name))
 show_type(io::IO, alg::Small{N}) where N = print(io, "Base.Sort.Small{$N}")
 
 defalg(v::AbstractArray) = DEFAULT_STABLE
@@ -1729,12 +2047,15 @@ julia> sort([2, NaN, 1, NaN, 3], lt=<) # wrong sort due to invalid lt. This beha
 ```
 """
 function sort!(v::AbstractVector{T};
+               dims::Integer=1,
                alg::Algorithm=defalg(v),
                lt=isless,
                by=identity,
                rev::Union{Bool,Nothing}=nothing,
                order::Ordering=Forward,
                scratch::Union{Vector{T}, Nothing}=nothing) where T
+    dims == 1 || throw(ArgumentError("dimension out of range"))
+    _hasviewelements(v) && _is_own(alg) && return _sort_viewelements!(w -> sort!(w; alg, lt, by, rev, order), v)
     _sort!(v, maybe_apply_initial_optimizations(alg), ord(lt,by,rev,order), (;scratch))
     v
 end
@@ -1977,6 +2298,7 @@ function sortperm(A::AbstractArray;
     end
 end
 function _sortperm(A::AbstractArray; alg, order, scratch, dims...)
+    isa(A,Vector) && get(values(dims), :dims, 1) != 1 && throw(ArgumentError("dimension out of range"))
     if order === Forward && isa(A,Vector) && eltype(A)<:Integer
         n = length(A)
         if n > 1
@@ -2133,6 +2455,7 @@ function sort(A::AbstractArray{T};
 end
 
 @noinline function sort_chunks!(Av, n, alg, order, scratch)
+    n == 0 && return Av
     inds = LinearIndices(Av)
     sort_chunks!(Av, n, alg, order, scratch, first(inds), last(inds))
 end
@@ -2190,11 +2513,12 @@ function sort!(A::AbstractArray{T};
                by=identity,
                rev::Union{Bool,Nothing}=nothing,
                order::Ordering=Forward, # TODO stop eagerly over-allocating.
-               scratch::Union{Vector{T}, Nothing}=size(A, dims) < 10 ? nothing : Vector{T}(undef, size(A, dims))) where T
+               scratch::Union{Vector{T}, Nothing}=isempty(A) || size(A, dims) < 10 ? nothing : Vector{T}(undef, size(A, dims))) where T
     nd = ndims(A)
     1 <= dims <= nd || throw(ArgumentError("dimension out of range"))
     alg2 = maybe_apply_initial_optimizations(alg)
     order2 = ord(lt, by, rev, order)
+    isempty(A) && return A
     foreach(ntuple(Val, nd)) do d
         get_value(d) == dims || return
         # We assume that an Integer between 1 and nd must be equal to one of the
@@ -2203,7 +2527,7 @@ function sort!(A::AbstractArray{T};
 
         idxs = CartesianIndices(ntuple(i -> i == get_value(d) ? 1 : axes(A, i), ndims(A)))
         get_view(idx) = view(A, ntuple(i -> i == get_value(d) ? Colon() : idx[i], ndims(A))...)
-        if d == Val(1) || size(A, get_value(d)) < 30
+        if d == Val(1) || size(A, get_value(d)) < 30 || _hasviewelements(A)
             for idx in idxs
                 sort!(get_view(idx); alg=alg2, order=order2, scratch)
             end
@@ -2452,6 +2776,7 @@ end
 
 function sort!(v::AbstractVector, lo::Integer, hi::Integer, a::QuickSortAlg, o::Ordering)
     checkbounds(v, lo:hi)
+    _hasviewelements(v) && return _sort_viewelements!(w -> sort!(w, lo, hi, a, o), v, lo, hi)
     _quicksort!(v, lo, hi, a, o)
 end
 
@@ -2481,6 +2806,7 @@ sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Orderi
 function sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Ordering,
         t0::Union{AbstractVector{T}, Nothing}=nothing) where T
     checkbounds(v, lo:hi)
+    _hasviewelements(v) && return _sort_viewelements!(w -> sort!(w, lo, hi, a, o), v, lo, hi)
     _mergesort!(v, lo, hi, a, o, t0)
 end
 
@@ -2532,6 +2858,7 @@ end
 function sort!(v::AbstractVector, lo::Integer, hi::Integer, a::PartialQuickSort,
                o::Ordering)
     checkbounds(v, lo:hi)
+    _hasviewelements(v) && return _sort_viewelements!(w -> sort!(w, lo, hi, a, o), v, lo, hi)
     _partialquicksort!(v, lo, hi, a, o)
 end
 
@@ -2570,12 +2897,14 @@ end
 sort!(v::AbstractVector, a::Algorithm, o::Ordering) = sort!(v, firstindex(v), lastindex(v), a, o)
 function sort!(v::AbstractVector, lo::Integer, hi::Integer, a::Algorithm, o::Ordering)
     checkbounds(v, lo:hi)
+    _hasviewelements(v) && _is_own(a) && return _sort_viewelements!(w -> sort!(w, lo, hi, a, o), v, lo, hi)
     _sort!(v, a, o, (; lo, hi, legacy_dispatch_entry=a))
     v
 end
 sort!(v::AbstractVector, lo::Integer, hi::Integer, a::Algorithm, o::Ordering, _) = sort!(v, lo, hi, a, o)
 function sort!(v::AbstractVector, lo::Integer, hi::Integer, a::Algorithm, o::Ordering, scratch::Vector)
     checkbounds(v, lo:hi)
+    _hasviewelements(v) && _is_own(a) && return _sort_viewelements!(w -> sort!(w, lo, hi, a, o), v, lo, hi)
     _sort!(v, a, o, (; lo, hi, scratch, legacy_dispatch_entry=a))
     v
 end

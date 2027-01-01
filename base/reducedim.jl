@@ -18,20 +18,23 @@ reduced_indices(a::AbstractArrayOrBroadcasted, region) = reduced_indices(axes(a)
 reduced_indices0(a::AbstractArray, region) = reduced_indices0(axes(a), region)
 
 function reduced_indices(axs::Indices{N}, region) where N
-    _check_valid_region(region)
-    ntuple(d -> d in region ? reduced_index(axs[d]) : axs[d], Val(N))
+    dims = _check_valid_region(region)
+    ntuple(d -> d in dims ? reduced_index(axs[d]) : axs[d], Val(N))
 end
 
 function reduced_indices0(axs::Indices{N}, region) where N
-    _check_valid_region(region)
-    ntuple(d -> d in region && !isempty(axs[d]) ? reduced_index(axs[d]) : axs[d], Val(N))
+    dims = _check_valid_region(region)
+    ntuple(d -> d in dims && !isempty(axs[d]) ? reduced_index(axs[d]) : axs[d], Val(N))
 end
 
+_refused_dim(d) = !(d isa Integer && d >= 1)
 function _check_valid_region(region)
+    region = _reusable_dims(region, _refused_dim)
     for d in region
         isa(d, Integer) || throw(ArgumentError("reduced dimension(s) must be integers"))
         d < 1 && throw(ArgumentError("region dimension(s) must be ≥ 1, got $d"))
     end
+    return region
 end
 
 ###### Generic reduction functions #####
@@ -56,7 +59,7 @@ reducedim_initarray(A::AbstractArrayOrBroadcasted, region, init::T) where {T} = 
 #
 # The current scheme is basically following Steven G. Johnson's original implementation
 #
-promote_union(T::Union) = promote_type(promote_union(T.a), promote_union(T.b))
+promote_union(T::Union) = promote_type(promote_union(getfield(T, :a)), promote_union(getfield(T, :b)))
 promote_union(T) = T
 
 _realtype(::Type{<:Complex}) = Real
@@ -89,6 +92,7 @@ for (f1, f2, initval, typeextreme) in ((:min, :max, :Inf, :typemax), (:max, :min
     @eval function reducedim_init(f, op::typeof($f1), A::AbstractArray, region)
         # First compute the reduce indices. This will throw an ArgumentError
         # if any region is invalid
+        region = _check_valid_region(region)
         ri = reduced_indices(A, region)
 
         # Next, throw if reduction is over a region with length zero
@@ -131,6 +135,7 @@ end
 function reducedim_init(f::ExtremaMap, op::typeof(_extrema_rf), A::AbstractArray, region)
     # First compute the reduce indices. This will throw an ArgumentError
     # if any region is invalid
+    region = _check_valid_region(region)
     ri = reduced_indices(A, region)
 
     # Next, throw if reduction is over a region with length zero
@@ -1028,8 +1033,18 @@ for (fname, op) in [(:sum, :add_sum), (:prod, :mul_prod),
 end
 
 ##### findmin & findmax #####
-# The initial values of Rval are not used if the corresponding indices in Rind are 0.
-#
+# Zero can be a valid key, even for a multidimensional array. A column
+# starts new slices when all its reduced coordinates are at their first
+# index. Any trailing axes omitted from the output are also reduced.
+@inline function _firstreducedcolumn(I, keep, starts)
+    for d in eachindex(starts)
+        if (d > length(keep) || !keep[d]) && I[d] != starts[d]
+            return false
+        end
+    end
+    return true
+end
+
 function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
     (isempty(Rval) || isempty(A)) && return Rval, Rind
     check_reducedims(Rval, A)
@@ -1042,19 +1057,21 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
     keep, Idefault = Broadcast.shapeindexer(indsRt)
     ks = keys(A)
     y = iterate(ks)
-    zi = zero(eltype(ks))
+    starts = map(first, indsAt)
     if reducedim1(Rval)
         i1 = first(axes1(Rval))
         for IA in CartesianIndices(indsAt)
             IR = Broadcast.newindex(IA, keep, Idefault)
+            fresh = _firstreducedcolumn(IA, keep, starts)
             @inbounds tmpRv = Rval[i1,IR]
             @inbounds tmpRi = Rind[i1,IR]
             for i in axes(A,1)
                 k, kss = y::Tuple
                 tmpAv = f(@inbounds(A[i,IA]))
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if fresh || op(tmpRv, tmpAv)
                     tmpRv = tmpAv
                     tmpRi = k
+                    fresh = false
                 end
                 y = iterate(ks, kss)
             end
@@ -1064,12 +1081,12 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
     else
         for IA in CartesianIndices(indsAt)
             IR = Broadcast.newindex(IA, keep, Idefault)
+            fresh = _firstreducedcolumn(IA, keep, starts)
             for i in axes(A, 1)
                 k, kss = y::Tuple
                 tmpAv = f(@inbounds(A[i,IA]))
                 @inbounds tmpRv = Rval[i,IR]
-                @inbounds tmpRi = Rind[i,IR]
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if fresh || op(tmpRv, tmpAv)
                     @inbounds Rval[i,IR] = tmpAv
                     @inbounds Rind[i,IR] = k
                 end
@@ -1140,6 +1157,8 @@ julia> findmin(abs2, A, dims=2)
 findmin(f, A::AbstractArray; dims::D=:) where {D} = _findmin(f, A, dims)
 
 function _findmin(f, A, region::D) where {D}
+    # `reduced_indices0` checks it. Checking it here as well costs the inferred type of the result.
+    region = _reusable_dims(region, _refused_dim)
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0
@@ -1213,6 +1232,8 @@ julia> findmax(abs2, A, dims=2)
 findmax(f, A::AbstractArray; dims::D=:) where {D} = _findmax(f, A, dims)
 
 function _findmax(f, A, region::D) where {D}
+    # `reduced_indices0` checks it. Checking it here as well costs the inferred type of the result.
+    region = _reusable_dims(region, _refused_dim)
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0

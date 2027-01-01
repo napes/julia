@@ -162,6 +162,14 @@ timesofar("promotions")
         @check_bit_operation copyto!(b2, u1) T
     end
 
+    @testset "isassigned" begin
+        b = falses(2, 2, 2)
+        for I in ((2, 2, 2), (1, 1), (1, 3), (1, 3, 1), (1, 1, 3), (1, 1, 1, 1), (1, 1, 1, 2), (1, 1, typemin(Int) + 1))
+            @test isassigned(b, I...) == checkbounds(Bool, b, I...)
+            @test isassigned(b, CartesianIndex(I)) == checkbounds(Bool, b, CartesianIndex(I))
+        end
+    end
+
     @testset "copyto!" begin
         # BitArray copy bounds must not wrap their computed end indices.
         @test_throws BoundsError copyto!(falses(2), Int8(2), trues(2), Int8(2), typemax(Int8))
@@ -1406,6 +1414,41 @@ end
 timesofar("find")
 
 @testset "Findnext/findprev" begin
+    @testset "only call the predicate on visited bits" begin
+        f(x) = 1 ÷ x > 0
+        @test findfirst(f, trues(1)) == 1
+        @test findlast(f, trues(1)) == 1
+        @test findfirst(f, BitVector()) === nothing
+        @test findlast(f, BitVector()) === nothing
+        b = BitVector([false, true, false])
+        @test findnext(f, b, 2) == findprev(f, b, 2) == 2
+        @test findnext(f, b, 4) === nothing
+        @test findprev(f, b, 0) === nothing
+        @test_throws BoundsError findnext(f, b, 0)
+        @test_throws BoundsError findprev(f, b, 4)
+        @test_throws DivideError findfirst(f, b)
+        @test_throws DivideError findlast(f, b)
+        # a result that Bool takes, in a closure too
+        c = Ref(0)
+        for g in (+, x -> x ? 1.0 : 0.0, x -> (c[] += 1; Int(x)))
+            @test findfirst(g, b) == findlast(g, b) == 2
+            @test findfirst(g, falses(70)) === findlast(g, falses(70)) === nothing
+        end
+        @test_throws InexactError findfirst(x -> 2, b)
+        calls = Ref(0)
+        third(x) = (calls[] += 1) == 3
+        @test findfirst(third, falses(4)) == 3
+        calls[] = 0
+        @test findlast(third, falses(4)) == 2
+        for b in (trues(129), falses(129))
+            @test findfirst(x -> !x, b) == findfirst(iszero, b)
+            @test findlast(x -> !x, b) == findlast(iszero, b)
+        end
+        live = trues(4)
+        flip(x) = (live[3] = false; !x)
+        @test findfirst(flip, live) == 3
+    end
+
     b1 = trues(v1)
     b2 = falses(v1)
     for i = 1:v1
@@ -1994,4 +2037,49 @@ end
 let b = trues(10)
     copyto!(b, view([0,0,0], :))
     @test b == [0,0,0,1,1,1,1,1,1,1]
+end
+
+# A package can specialize a search on its own predicate and Bool vectors.
+struct PackedOn <: Function end
+(::PackedOn)(x) = x
+Base.findfirst(::PackedOn, v::AbstractVector{Bool}) = findfirst(identity, v)
+Base.findlast(::PackedOn, v::AbstractVector{Bool}) = findlast(identity, v)
+let b = BitVector([0,1,0,1])
+    @test findfirst(PackedOn(), b) == 2
+    @test findlast(PackedOn(), b) == 4
+end
+
+@testset "impossible bit searches take constant time" begin
+    # Warm up on the same two runs. Take the best of several trials to
+    # tolerate descheduling. A scalar scan takes milliseconds.
+    b = falses(20_000_000)
+    b[1] = b[end] = true
+    function timedmiss(search, f, b)
+        t = time_ns()
+        result = search(f, b)
+        return result === nothing && time_ns() - t < 1_000_000
+    end
+    for search in (findfirst, findlast), f in (==(2), ismissing, x -> x == 2,
+            ==(big(2)), <(big(0)), Base.Fix1(==, 2), ==(1//2), ==(2+0im), ==(big(0.5)),
+            in((2, 3)), in([2, 3]), in(2:3), in(Set([2, 3])))
+        timedmiss(search, f, BitVector([true, false, true]))
+        @test any(_ -> timedmiss(search, f, b), 1:3)
+    end
+end
+
+@testset "a BitArray of a generator over any iterator" begin
+    x, y = [1, 5, 3], [2, 4, 6]
+    @test BitArray(a < b for (a, b) in zip(x, y)) == BitVector(a < b for (a, b) in zip(x, y)) == [true, false, true]
+    @test BitArray(isodd(i) for (i, v) in enumerate(x)) == [true, false, true]
+    @test BitVector(v > 2 for (i, v) in pairs(x)) == [false, true, true]
+    @test BitArray(Iterators.map(<, x, y)) == [true, false, true]
+    @test BitMatrix(a < b for (a, b) in zip([1 5; 3 1], [2 4; 6 0])) == [true false; true false]
+    odd(x) = isodd(hash(x))
+    @testset for f in (identity, x -> zip(x), x -> zip(x, x), x -> zip(x, 1:9), enumerate, pairs, eachindex, Iterators.reverse,
+                       x -> Iterators.take(x, 2), x -> Iterators.drop(x, 1), x -> Iterators.partition(x, 2),
+                       x -> Iterators.product(x, 1:2), x -> Iterators.flatten((x, x)), x -> enumerate(zip(x, x)))
+        @testset for a in ([1, 2, 3], [1 2; 3 4], 1:4, (1, 2, 3), "abc", Int[], fill(1))
+            @test BitArray(odd(v) for v in f(a)) == collect(odd(v) for v in f(a))
+        end
+    end
 end

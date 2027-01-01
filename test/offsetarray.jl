@@ -971,6 +971,8 @@ end
 @testset "isvalid(String, ::OffsetVector)" begin
     @test !isvalid(String, OffsetVector(UInt8[0xff, 0x61], -1))
     @test isvalid(String, OffsetVector(UInt8[0x61, 0xce, 0xb2], 5))
+    @test isvalid(String, OffsetVector(UInt8[0x61, 0xce, 0xb2], typemax(Int) - 3))
+    @test !isvalid(String, OffsetVector(UInt8[0x61, 0xce], typemax(Int) - 2))
 end
 
 @testset "SecretBuffer! from an OffsetVector" begin
@@ -979,4 +981,25 @@ end
     @test read(s, String) == "ab"
     @test all(iszero, d)
     Base.shred!(s)
+end
+
+@testset "Zero is a valid winning index" begin
+    @test findmin!([0], [0], IdentityUnitRange(0:1)) == ([0], [0])
+    for (fn, fn!, arg, sign) in ((findmin, findmin!, argmin, 1), (findmax, findmax!, argmax, -1))
+        for start in (-1, 0)
+            a = OffsetArray(sign .* abs.(start:1), start:1)
+            @test fn!([0], [0], a) == ([0], [0])
+        end
+        A = OffsetArray(sign .* [1 1 1; 1 0 0; 1 0 0], -2, -2)
+        for dims in (1, 2, (1, 2))
+            v, k = fn(A; dims)
+            I = CartesianIndex(ntuple(d -> d in dims ? first(axes(v, d)) : 0, 2))
+            @test v[I] == 0
+            @test k[I] == CartesianIndex(0, 0)
+            @test arg(A; dims) == k
+            @test fn!(similar(v), similar(k), A) == (v, k)
+        end
+        # The output may omit a reduced trailing dimension.
+        @test fn!([0], [CartesianIndex(1, 1)], A) == ([0], [CartesianIndex(0, 0)])
+    end
 end

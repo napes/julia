@@ -919,6 +919,10 @@ using .Main.OffsetArrays
                 Broadcast.broadcasted(+, [1,2], 2), # IndexLinear
             ]
         bci = Broadcast.instantiate(bc)
+        for d in 1:(ndims(bc) + 1)
+            @test size(bc, d) == size(copy(bc), d)
+        end
+        @test_throws BoundsError size(bc, 0)
         for (Ilin, Icart) in zip(eachindex(IndexLinear(), bc), eachindex(IndexCartesian(), bc))
             @test bc[Ilin] == bc[Icart]
         end
@@ -1299,6 +1303,28 @@ end
     @test rt <: SubArray{Float64, 1, Matrix{Float64}}
 end
 
+@testset "empty broadcasts with many applicable methods" begin
+    # Another test file may have given `Int` a constructor whose result can't be
+    # inferred, so ask a process of its own.
+    checks = """
+        using Test
+        @test @inferred(broadcast(Int, Any[1, 2.0])) == [1, 2]
+        @test sum(Int.(Any[])) === 0
+        @test sum(Float64.(Real[])) === 0.0
+        @test identity.(Int.(Any[])) isa Vector{Int}
+        struct Interval31890 <: Number; lo::Float64; hi::Float64; end
+        Base.eltype(::Interval31890) = Float64
+        @test (Interval31890(0.0, 0.5) .=> Int.(Any[])) isa Vector{Pair{Interval31890,Int}}
+    """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $checks`; stdout, stderr))
+    @test Int.(Union{}[]) isa Vector{Union{}}
+    many(::Int) = 1
+    many(::Float64) = 2
+    many(::Bool) = 3
+    many(::Char) = 4
+    @test many.(Any[]) isa Vector{Int}
+end
+
 @testset "fused broadcast eltype through intermediate unions" begin
     f62564(c, x, y) = sqrt.(ifelse.(c, x, y))
     @test @inferred(f62564([true, false], [1, 4], [0.25, 0.25])) == [1.0, 0.5]
@@ -1307,6 +1333,32 @@ end
     @test @inferred(g62564([1.0, -1.0])) == [2.0, 0.0]
     h62564(x) = exp.(.-((v -> v > 0 ? v : 0).(x)))
     @test @inferred(h62564([1.0, -1.0])) == [exp(-1.0), 1.0]
+end
+
+@testset "eltype of broadcasts over types" begin
+    # an empty result has the eltype of a non-empty one
+    for xs in (Int[], [1])
+        @test tuple.(Int, xs) isa Vector{Tuple{DataType, Int}}
+        @test tuple.(xs, xs, Vector) isa Vector{Tuple{Int, Int, UnionAll}}
+        @test (xs .=> Int) isa Vector{Pair{Int, DataType}}
+        @test broadcast((x, T) -> T, xs, Int) isa Vector{DataType}
+    end
+    struct TypeField{T}
+        t::T
+        x::Int
+    end
+    @test TypeField.(Int, [1]) == [TypeField(Int, 1)]
+    # another type that is `== Int`
+    let T = Union{T, S} where {T<:Int, S<:Int}
+        @test T == Int && T !== Int
+        @test tuple.(T, Int[]) isa Vector{Tuple{UnionAll, Int}}
+        @test tuple.(T, [1]) isa Vector{Tuple{UnionAll, Int}}
+    end
+end
+
+@testset "eltype of broadcasts over an array of types" begin
+    @test identity.(Type{Int}[]) isa Vector{Type}
+    @test tuple.(Type{Int}[], Int[]) isa Vector{Tuple{Type, Int}}
 end
 
 @testset "issue #31890" begin

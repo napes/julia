@@ -156,6 +156,21 @@ function _safeindex(ex)
 end
 
 vect() = Vector{Any}()
+# Type{T} can contain equal types with different tags. Split on the tag so
+# inference sees a concrete allocation in each case. The one slot is in
+# bounds and its type is exactly typeof(x), so the store cannot throw.
+function vect(x::Union{DataType,Union,UnionAll})
+    @inline
+    @_nothrow_noub_meta
+    if x isa DataType
+        return __safe_setindex!(Vector{DataType}(undef, 1), x, 1)
+    elseif x isa Union
+        return __safe_setindex!(Vector{Union}(undef, 1), x, 1)
+    end
+    vec = Vector{UnionAll}(undef, 1)
+    memoryrefset!(vec.ref, x, :not_atomic, false)
+    return vec
+end
 function vect(X::T...) where T
     @_terminates_locally_meta
     vec = Vector{T}(undef, length(X))
@@ -444,7 +459,21 @@ julia> getindex(Int8, 1, 2, 3)
 """
 function getindex(::Type{T}, vals...) where T
     @inline
+    return _typed_vector(T, vals...)
+end
+
+# Elements that already are a `T` aren't converted, so only then is there no effect.
+# Otherwise `convert` may have some.
+function _typed_vector(::Type{T}, vals::T...) where T
+    @inline
     @_effect_free_terminates_locally_meta
+    return _fill_vector(T, vals...)
+end
+_typed_vector(::Type{T}, vals...) where T = (@inline; _fill_vector(T, vals...))
+
+function _fill_vector(::Type{T}, vals...) where T
+    @inline
+    @_terminates_locally_meta
     a = Vector{T}(undef, length(vals))
     if vals isa NTuple
         @_safeindex for i in 1:length(vals)
@@ -661,7 +690,12 @@ promote_rule(a::Type{Array{T,n}}, b::Type{Array{S,n}}) where {T,n,S} = el_same(p
 ## Constructors ##
 
 # constructors should make copies
-Array{T,N}(x::AbstractArray{S,N})         where {T,N,S} = copyto_axcheck!(Array{T,N}(undef, size(x)), x)
+function Array{T,N}(x::AbstractArray{S,N}) where {T,N,S}
+    a = Array{T,N}(undef, size(x))::Array{T,N}
+    y = copyto_axcheck!(a, x)
+    # a method of `copyto!` for another type may return something else
+    return y isa Array{T,N} ? y : a
+end
 AbstractArray{T,N}(A::AbstractArray{S,N}) where {T,N,S} = copyto_axcheck!(similar(A,T), A)
 
 ## copying iterators to containers
@@ -681,11 +715,50 @@ julia> collect(Float64, 1:2:5)
  5.0
 ```
 """
-collect(::Type{T}, itr) where {T} = _collect(T, itr, IteratorSize(itr))
+collect(::Type{T}, itr) where {T} = _collect(T, itr, _collect_size(itr))
+
+_collection_too_short() = throw(ArgumentError("iterator produced fewer elements than expected"))
+
+# Whether an iterator with a length may give another number of elements, since a cycle in it
+# ends if its source is empty, and reading the other inputs may fill or empty that source. Such
+# an iterator is read like one of unknown size, and nothing asks for its length before.
+# Iterators adds the methods. (provisional, crutcher/verne#3427)
+_may_stop_early(itr) = false
+_sure_length(itr) = haslength(itr) && !_may_stop_early(itr)
+_collect_size(itr) = _collect_size(itr, IteratorSize(itr))
+_collect_size(itr, isz) = isz
+_collect_size(itr, isz::HasLength) = _may_stop_early(itr) ? SizeUnknown() : isz
+# False if `itr` isn't known to end, though its size is unknown. Then it can't be collected, as
+# if it were `IsInfinite`. Iterators adds the methods.
+_may_end(itr) = true
+_check_end(itr) = _may_end(itr) || throw(MethodError(_similar_shape, (itr, IsInfinite())))
+
+# A specialized copy may be the only way to read a source, even if it
+# also implements iterate. Check the generic iteration loop for a full fill.
+_collect_copy!(dest, src::AbstractArray) = copyto!(dest, src)
+function _collect_copy!(dest, src)
+    if dest isa AbstractArray
+        # An open cycle can stop short of the shape used for allocation.
+        if _may_stop_early(src)
+            i = firstindex(dest)
+            for x in src
+                _comprehension_setindex!(dest, x, i)
+                i += 1
+            end
+            return _finish_collection(dest, i, src)
+        end
+        tt = Tuple{typeof(copyto!), Core.Typeof(dest), Core.Typeof(src)}
+        if Core._whichmethod(tt) === Core._whichmethod(Tuple{typeof(copyto!), AbstractArray, Any})
+            return _copyto_iter!(dest, src, !(src isa Tuple))
+        end
+    end
+    return copyto!(dest, src)
+end
 
 _collect(::Type{T}, itr, isz::Union{HasLength,HasShape}) where {T} =
-    copyto!(_array_for_inner(T, isz, _similar_shape(itr, isz)), itr)
+    _collect_copy!(_array_for_inner(T, isz, _similar_shape(itr, isz)), itr)
 function _collect(::Type{T}, itr, isz::SizeUnknown) where T
+    _check_end(itr)
     a = Vector{T}()
     for x in itr
         push!(a, x)
@@ -698,7 +771,7 @@ _similar_for(c, ::Type{T}, itr, isz, shp) where {T} = similar(c, T)
 
 _similar_shape(itr, ::SizeUnknown) = nothing
 _similar_shape(itr, ::HasLength) = length(itr)::Integer
-_similar_shape(itr, ::HasShape) = axes(itr)
+_similar_shape(itr, ::HasShape) = _may_stop_early(itr) ? Iterators._open_axes(itr) : axes(itr)
 
 _similar_for(c::AbstractArray, ::Type{T}, itr, ::SizeUnknown, ::Nothing) where {T} =
     similar(c, T, 0)
@@ -714,6 +787,38 @@ _array_for_inner(::Type{T}, ::HasShape{N}, axs) where {T,N} = similar(Array{T,N}
 
 # used by syntax lowering for simple typed comprehensions
 _array_for(::Type{T}, itr, isz) where {T} = _array_for_inner(T, isz, _similar_shape(itr, isz))
+function _array_for(::Type{T}, itr, isz::SizeUnknown) where {T}
+    _check_end(itr)
+    return _array_for_inner(T, isz, _similar_shape(itr, isz))
+end
+
+# An iterator may outgrow its reported size, even during evaluation of
+# the comprehension body. Check explicitly even with bounds checks off.
+# Leave setindex! checked so inference can still establish :noub.
+function _comprehension_setindex!(dest, x, i)
+    @inline
+    checkbounds(dest, i)
+    return setindex!(dest, x, i)
+end
+
+# These iterators cannot stop short. UnitRange{Int} can wrap its length
+# to zero, so check the first store even for a range.
+function _fixed_count(itr)
+    @inline
+    return itr isa Union{Tuple,OneTo{Int},UnitRange{Int},
+                         LinRange{<:Any,Int},StepRangeLen{<:Any,<:Any,<:Any,Int}}
+end
+
+function _finish_collection(dest, next, itr=nothing)
+    @inline
+    _fixed_count(itr) || next == lastindex(dest) + 1 || return _short_collection(dest, next, itr)
+    return dest
+end
+# A product with a cycle that gave nothing. Now its size can be asked.
+function _short_collection(dest, next, itr)
+    dest isa Array && next == firstindex(dest) && _may_stop_early(itr) || _collection_too_short()
+    return similar(dest, axes(itr))
+end
 
 
 """
@@ -768,16 +873,17 @@ julia> [rand(Bool) ? 1 : missing for _ in [""]]
  1
 ```
 """
-collect(itr) = _collect(1:1 #= Array =#, itr, IteratorEltype(itr), IteratorSize(itr))
+collect(itr) = _collect(1:1 #= Array =#, itr, IteratorEltype(itr), _collect_size(itr))
 
 collect(A::AbstractArray) = _collect_indices(axes(A), A)
 
-collect_similar(cont, itr) = _collect(cont, itr, IteratorEltype(itr), IteratorSize(itr))
+collect_similar(cont, itr) = _collect(cont, itr, IteratorEltype(itr), _collect_size(itr))
 
 _collect(cont, itr, ::HasEltype, isz::Union{HasLength,HasShape}) =
-    copyto!(_similar_for(cont, eltype(itr), itr, isz, _similar_shape(itr, isz)), itr)
+    _collect_copy!(_similar_for(cont, eltype(itr), itr, isz, _similar_shape(itr, isz)), itr)
 
 function _collect(cont, itr, ::HasEltype, isz::SizeUnknown)
+    _check_end(itr)
     a = _similar_for(cont, eltype(itr), itr, isz, nothing)
     for x in itr
         push!(a,x)
@@ -818,10 +924,10 @@ end
 # gets inlined into the caller before recursion detection
 # gets a chance to see it, so that recursive calls to the caller
 # don't trigger the inference limiter
-macro default_eltype(itr)
+macro default_eltype(itr, trust_constructor=true)
     I = esc(itr)
     return quote
-        if $I isa Generator && ($I).f isa Type
+        if $trust_constructor && $I isa Generator && ($I).f isa Type
             T = ($I).f
         else
             T = Base._return_type(_iterator_upper_bound, Tuple{typeof($I)})
@@ -830,43 +936,74 @@ macro default_eltype(itr)
     end
 end
 
+# A constructor may return a value of a different type. Keep its name as
+# the default for empty inputs, but infer the bound for nonempty inputs
+# from the call itself. This also handles constructors with many methods.
+function _constructor_eltype(itr::Generator)
+    @inline
+    @isdefined(_return_type) || return Any
+    et = @default_eltype(itr, false)
+    isconcretetype(et) && return et
+    # What the type says holds for all elements. A value may speak of the rest only.
+    S = IteratorEltype(typeof(itr.iter)) isa HasEltype ? eltype(typeof(itr.iter)) : Any
+    return promote_typejoin_union(_return_type(itr.f, Tuple{S}))
+end
+
+function _collect_first(itr, et, v1)
+    @inline
+    if itr isa Generator && itr.f isa Type
+        et = _constructor_eltype(itr)
+        # Let inference specialize the allocation even for abstract inputs.
+        if isconcretetype(et) && !(et <: Type)
+            v1 = v1::et
+        end
+    end
+    return v1, et <: Type ? Type : et
+end
+
 function collect(itr::Generator)
-    isz = IteratorSize(itr.iter)
+    isz = _collect_size(itr, IteratorSize(itr.iter))
     et = @default_eltype(itr)
     if isa(isz, SizeUnknown)
+        _check_end(itr)
         return grow_to!(Vector{et}(), itr)
     else
         shp = _similar_shape(itr, isz)
         y = iterate(itr)
         if y === nothing
-            return _array_for_inner(et, isz, shp)
+            dest = _array_for_inner(et, isz, shp)
+            return _finish_collection(dest, firstindex(dest), itr.iter)
         end
         v1, st = y
+        v1, et′ = _collect_first(itr, et, v1)
         dest = _array_for_inner(typeof(v1), isz, shp)
         # The typeassert gives inference a helping hand on the element type and dimensionality
         # (work-around for #28382)
-        et′ = et <: Type ? Type : et
         RT = !(dest isa AbstractArray) ? Any :
              isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
         collect_to_with_first!(dest, v1, itr, st)::RT
     end
 end
 
-_collect(c, itr, ::EltypeUnknown, isz::SizeUnknown) =
-    grow_to!(_similar_for(c, @default_eltype(itr), itr, isz, nothing), itr)
+function _collect(c, itr, ::EltypeUnknown, isz::SizeUnknown)
+    _check_end(itr)
+    return grow_to!(_similar_for(c, @default_eltype(itr), itr, isz, nothing), itr)
+end
 
 function _collect(c, itr, ::EltypeUnknown, isz::Union{HasLength,HasShape})
     et = @default_eltype(itr)
     shp = _similar_shape(itr, isz)
     y = iterate(itr)
     if y === nothing
-        return _similar_for(c, et, itr, isz, shp)
+        dest = _similar_for(c, et, itr, isz, shp)
+        dest isa AbstractArray || return dest
+        return _finish_collection(dest, firstindex(dest), itr)
     end
     v1, st = y
+    v1, et′ = _collect_first(itr, et, v1)
     dest = _similar_for(c, typeof(v1), itr, isz, shp)
     # The typeassert gives inference a helping hand on the element type and dimensionality
     # (work-around for #28382)
-    et′ = et <: Type ? Type : et
     RT = !(dest isa AbstractArray) ? Any :
          isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
     collect_to_with_first!(dest, v1, itr, st)::RT
@@ -893,13 +1030,24 @@ function setindex_widen_up_to(dest::AbstractArray{T}, el, i) where T
 end
 
 function collect_to!(dest::AbstractArray{T}, itr, offs, st) where T
-    # collect to dest array, checking the type of each result. if a result does not
-    # match, widen the result type and re-dispatch.
+    source = itr isa Generator ? itr.iter : itr
+    # An array of a package's own elements can have an `iterate` of its own.
+    indexed = itr isa Generator{<:Array} && dest isa Array && _is_base_type(eltype(source))
     i = offs
     while true
-        y = iterate(itr, st)
-        y === nothing && break
-        el, st = y
+        if indexed
+            # The callback can resize the input. Stop at the shorter of
+            # the two arrays, then distinguish excess from missing values.
+            i > min(length(source), length(dest)) && break
+            val = @inbounds source[i]
+            el = itr.f(val)
+            st = i + 1
+        else
+            y = iterate(itr, st)
+            y === nothing && break
+            el, st = y
+            !_fixed_count(source) && i > lastindex(dest) && throw_boundserror(dest, i)
+        end
         if el isa T
             @inbounds dest[i] = el
             i += 1
@@ -908,7 +1056,10 @@ function collect_to!(dest::AbstractArray{T}, itr, offs, st) where T
             return collect_to!(new, itr, i+1, st)
         end
     end
-    return dest
+    if indexed && i <= length(source)
+        throw_boundserror(dest, i)
+    end
+    return _finish_collection(dest, i, source)
 end
 
 function grow_to!(dest, itr)
@@ -1440,7 +1591,7 @@ function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, i
     return a
 end
 
-append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
+append!(a::AbstractVector, iter) = _append!(a, _collect_size(iter), iter)
 push!(a::AbstractVector, iter...) = append!(a, iter)
 append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
 
@@ -1518,7 +1669,7 @@ function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, 
     return a
 end
 
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
+prepend!(a::AbstractVector, iter) = _prepend!(a, _collect_size(iter), iter)
 pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
 prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
 
@@ -1892,6 +2043,8 @@ end
 function _insert!(a::Vector{T}, i::Integer, item::T) where T
     @_noub_meta
     # Throw convert error before changing the shape of the array
+    # A `Bool` is no index, but `_growat!` would take `true` as 1
+    i isa Bool && i && throw(ArgumentError(LazyString("invalid index: ", i, " of type Bool")))
     _growat!(a, i, 1)
     # :noub, because _growat! already did bound check
     @inbounds a[i] = item
@@ -2092,18 +2245,30 @@ function splice!(a::Vector, i::Integer, ins=_default_splice)
     v = a[i]
     m = length(ins)
     if m == 0
+        iterate(ins) === nothing || _collection_too_long()
         _deleteat!(a, i, 1)
     elseif m == 1
         a[i] = only(ins)
     else
         _growat!(a, i, m-1)
-        k = 1
-        for x in ins
-            a[i+k-1] = x
-            k += 1
-        end
+        _splice_insert!(a, i, ins, m)
     end
     return v
+end
+
+function _splice_insert!(a::Vector, i, ins, n)
+    k = 0
+    for x in ins
+        k == n && _collection_too_long()
+        a[i+k] = x
+        k += 1
+    end
+    if k < n
+        # The caller retains the vector when we throw. Close the unused gap.
+        _deleteat!(a, i+k, n-k)
+        _collection_too_short()
+    end
+    return nothing
 end
 
 """
@@ -2147,6 +2312,7 @@ function splice!(a::Vector, r::AbstractUnitRange{<:Integer}, ins=_default_splice
     v = a[r]
     m = length(ins)
     if m == 0
+        iterate(ins) === nothing || _collection_too_long()
         deleteat!(a, r)
         return v
     end
@@ -2163,11 +2329,7 @@ function splice!(a::Vector, r::AbstractUnitRange{<:Integer}, ins=_default_splice
         _growat!(a, (f - 1 < n - l) ? f : (l + 1), m - d)
     end
 
-    k = 1
-    for x in ins
-        a[f+k-1] = x
-        k += 1
-    end
+    _splice_insert!(a, f, ins, m)
     return v
 end
 
@@ -2346,7 +2508,11 @@ function reverse!(v::AbstractVector, start::Integer, stop::Integer=lastindex(v))
         end
         r = n
         @inbounds for i in s:midpoint(s, n-1)
-            v[i], v[r] = v[r], v[i]
+            if _hasviewelements(v)
+                _swapviewelements!(v, i, r)
+            else
+                v[i], v[r] = v[r], v[i]
+            end
             r -= 1
         end
     end
@@ -2475,6 +2641,8 @@ Arrays, Strings, and most other collections that support [`getindex`](@ref),
 Indices are of the same type as those returned by [`keys(A)`](@ref)
 and [`pairs(A)`](@ref).
 
+Avoid modifying `A` from `predicate`. The search may read ahead and miss such changes.
+
 # Examples
 ```jldoctest
 julia> A = [1, 4, 2, 2];
@@ -2497,6 +2665,8 @@ function findnext(testf::Function, A, start)
     i = oftype(first(keys(A)), start)
     l = last(keys(A))
     i > l && return nothing
+    # the last index of a matrix without rows can lie behind the first one
+    A isa AbstractArray && isempty(A) && i >= first(keys(A)) && return nothing
     while true
         testf(A[i]) && return i
         i == l && break
@@ -2514,6 +2684,8 @@ Return `nothing` if there is no such element.
 
 Indices or keys are of the same type as those returned by [`keys(A)`](@ref)
 and [`pairs(A)`](@ref).
+
+Avoid modifying `A` from `predicate`. The search may read ahead and miss such changes.
 
 # Examples
 ```jldoctest
@@ -2549,7 +2721,7 @@ function findfirst(testf::Function, A)
 end
 
 # Needed for bootstrap, and allows defining only an optimized findnext method
-findfirst(testf::Function, A::Union{AbstractArray, AbstractString}) =
+@inline findfirst(testf::F, A::Union{AbstractArray, AbstractString}) where {F<:Function} =
     findnext(testf, A, first(keys(A)))
 
 findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::OneTo) where {T<:Integer} =
@@ -2565,6 +2737,15 @@ function findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::Abst
 end
 
 function findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::StepRange{T,S}) where {T,S}
+    isempty(r) && return nothing
+    minimum(r) <= p.x <= maximum(r) || return nothing
+    d = p.x - first(r)
+    iszero(d % step(r)) || return nothing
+    return convert(keytype(r), d ÷ step(r) + 1)
+end
+
+# overflow-safe version for integer ranges, whose span may exceed `typemax(T)`
+function findfirst(p::Union{Fix2{typeof(isequal),T},Fix2{typeof(==),T}}, r::StepRange{T,S}) where {T<:Integer,S<:Integer}
     isempty(r) && return nothing
     minimum(r) <= p.x <= maximum(r) || return nothing
     f, h = first(r), step(r)
@@ -2665,6 +2846,8 @@ Arrays, Strings, and most other collections that support [`getindex`](@ref),
 Indices are of the same type as those returned by [`keys(A)`](@ref)
 and [`pairs(A)`](@ref).
 
+Avoid modifying `A` from `predicate`. The search may read ahead and miss such changes.
+
 # Examples
 ```jldoctest
 julia> A = [4, 6, 1, 2]
@@ -2695,6 +2878,7 @@ function findprev(testf::Function, A, start)
     f = first(keys(A))
     i = oftype(f, start)
     i < f && return nothing
+    A isa AbstractArray && isempty(A) && i <= last(keys(A)) && return nothing # as in `findnext`
     while true
         testf(A[i]) && return i
         i == f && break
@@ -2712,6 +2896,8 @@ Return `nothing` if there is no such element.
 
 Indices or keys are of the same type as those returned by [`keys(A)`](@ref)
 and [`pairs(A)`](@ref).
+
+Avoid modifying `A` from `predicate`. The search may read ahead and miss such changes.
 
 # Examples
 ```jldoctest
@@ -2744,7 +2930,7 @@ function findlast(testf::Function, A)
 end
 
 # Needed for bootstrap, and allows defining only an optimized findprev method
-findlast(testf::Function, A::Union{AbstractArray, AbstractString}) =
+@inline findlast(testf::F, A::Union{AbstractArray, AbstractString}) where {F<:Function} =
     findprev(testf, A, last(keys(A)))
 
 # for monotonic ranges, there is a unique index corresponding to a value, so findfirst and findlast are identical
@@ -3208,8 +3394,16 @@ end
 union!(v::AbstractVector{T}, itrs...) where {T} =
     _grow!(_grow_filter!(sizehint!(Set{T}(), length(v))), v, itrs)
 
-symdiff!(v::AbstractVector{T}, itrs...) where {T} =
-    _grow!(_shrink_filter!(symdiff!(Set{T}(), v, itrs...)), v, itrs)
+function symdiff!(v::AbstractVector{T}, itrs...) where {T}
+    keep = symdiff!(Set{T}(), v)
+    # Each iterator is read twice, but only when its turn comes.
+    again = map(itrs) do itr
+        x, set = _read_again(itr)
+        symdiff!(keep, set)
+        return x
+    end
+    return _grow!(_shrink_filter!(keep), v, again)
+end
 
 function _shrink!(shrinker!::F, v::AbstractVector, itrs) where F
     seen = Set{eltype(v)}()
@@ -3223,25 +3417,206 @@ setdiff!(  v::AbstractVector, itrs...) = _shrink!(setdiff!, v, itrs)
 
 vectorfilter(T::Type, f, v) = T[x for x in v if f(x)]
 
+# Collections that give the same elements each time, see also iterators.jl. Anything else,
+# like `eachline` or an iterator over it, may be readable only once.
+const _Rereadable = Union{AbstractArray,AbstractSet,AbstractDict,Tuple,NamedTuple,AbstractString,Number}
+_is_rereadable(itr) = itr isa _Rereadable
+
+# The different elements of `itr` in their order, and as a set of `T`.
+function _read_unique(::Type{T}, itr) where T
+    S = @default_eltype(itr, false)
+    v = Vector{S <: T ? S : T}()
+    seen = Set{T}()
+    if haslength(itr)
+        n = Int(length(itr))::Int
+        sizehint!(v, n)
+        sizehint!(seen, n)
+    end
+    for x in itr
+        x in seen || push!(v, x)
+        # Like `Set{T}(itr)`, keep the last of equal elements, since another
+        # collection may tell them apart.
+        push!(seen, x)
+    end
+    return v, seen
+end
+
+# The elements of `v` that are in `seen`, in the storage of `v` if it has the right type.
+function _keep_in!(seen, v::Vector)
+    T = eltype(seen)
+    v isa Vector{T} || return vectorfilter(T, in(seen), v)
+    n = 0
+    for x in v
+        x in seen && (v[n += 1] = x)
+    end
+    return resize!(v, n)
+end
+
+# Something with the elements of `itr` that can be read again, and their set.
+function _read_again(itr)
+    _is_rereadable(itr) && return itr, itr
+    T = @default_eltype(itr, false)
+    v = Vector{T}()
+    set = Set{T}()
+    if haslength(itr)
+        n = Int(length(itr))::Int
+        sizehint!(v, n)
+        sizehint!(set, n)
+    end
+    for x in itr
+        push!(set, x)
+        push!(v, x)
+    end
+    return v, set
+end
+
 function intersect(itr, itrs...)
     T = promote_eltype(itr, itrs...)
+    if !_is_rereadable(itr)
+        v, seen = _read_unique(T, itr)
+        return _keep_in!(intersect!(seen, itrs...), v)
+    end
     keep = intersect!(Set{T}(itr), itrs...)
     vectorfilter(T, _shrink_filter!(keep), itr)
 end
 
 function setdiff(itr, itrs...)
     T = eltype(itr)
+    if !_is_rereadable(itr)
+        v, seen = _read_unique(T, itr)
+        return _keep_in!(setdiff!(seen, itrs...), v)
+    end
     keep = setdiff!(Set{T}(itr), itrs...)
     vectorfilter(T, _shrink_filter!(keep), itr)
 end
 
+# Some nonnumeric keys can be ruled out without scanning a numeric range.
+# Restrict both sides to built-in types since custom keys may equal numbers.
+function _disjoint_range_key(x, r)
+    return x isa Union{Char,String,Symbol,Nothing,Missing} &&
+           eltype(r) <: Union{Bool,BitInteger,IEEEFloat}
+end
+
+# Set operations compare by isequal. Numeric membership alone loses the
+# sign of zero, and both signs can occur in a single rounded range.
+_in_set(x, r::AbstractRange) = x !== missing && !_disjoint_range_key(x, r) && (x in r)::Bool
+# The generic membership test for nothing would walk the entire range.
+_in_set(::Nothing, ::AbstractRange{<:Real}) = false
+function _in_set(x::Real, r::AbstractRange{<:Real})
+    _range_real_type(typeof(x)) && _range_real_type(eltype(r)) || return x in r
+    if isnan(x)
+        isempty(r) && return false
+        # A finite numeric progression has no NaN, but infinite endpoints
+        # can produce one even in the interior.
+        isfinite(first(r)) && isfinite(last(r)) && return false
+        return any(isnan, r)
+    end
+    if iszero(x)
+        eltype(r) <: Union{Integer,Rational} && return isequal(x, 0) && x in r
+        if r isa Union{LinRange,StepRangeLen}
+            isempty(r) && return false
+            r isa LinRange && isequal(x, r[end]) && return true
+            isequal(x, _element_near(x, r)) && return true
+            order = isless(r[end], r[begin]) ? Order.Reverse : Order.Forward
+            i = searchsortedfirst(r, x, firstindex(r), lastindex(r), order)
+            return firstindex(r) <= i <= lastindex(r) && isequal(x, r[i])
+        end
+        return any(isequal(x), r)
+    end
+    return x in r
+end
+
+# A range or its stride can supply membership without exposing the
+# arithmetic needed to recover a numerical order.
+_intersection_by_membership(r) = !(r isa Union{UnitRange,StepRange,StepRangeLen,LinRange})
+_intersection_by_membership(r::Union{OneTo,UnitRange{<:Real},StepRange{<:Real},StepRangeLen{<:Real}}) =
+    !_range_real_parts(r)
+_intersection_by_membership(r::LinRange{T,L}) where {T<:Real,L} =
+    !_range_real_type(T) || !_range_integer_type(L)
+_intersection_by_membership(r::Union{Slice,IdentityUnitRange}) = _intersection_by_membership(r.indices)
+
 function intersect(v::AbstractVector, r::AbstractRange)
     T = promote_eltype(v, r)
-    common = Iterators.filter(in(r), v)
-    seen = Set{T}(common)
-    return vectorfilter(T, _shrink_filter!(seen), common)
+    if _intersection_by_membership(r)
+        common = Iterators.filter(in(r), v)
+        return vectorfilter(T, _shrink_filter!(Set{T}(common)), common)
+    end
+    common = Iterators.filter(Fix2(_in_set, r), v)
+    return vectorfilter(T, _grow_filter!(Set{T}()), common)
 end
-intersect(r::AbstractRange, v::AbstractVector) = intersect(v, r)
+# Sorting matches by their real parts only recovers range order when the
+# keys use the usual numeric order. A Real subtype may define its own isless.
+_intersection_keys_ordered(v::AbstractVector{<:Union{BitInteger,IEEEFloat,Bool}}, r) = true
+function _intersection_keys_ordered(v, r)
+    return all(v) do x
+        _disjoint_range_key(x, r) && return true
+        # Neither sentinel can be a match in a real range.
+        (x === nothing || x === missing) && return true
+        _range_input_supported(x)
+    end
+end
+
+# The value of an integer range between `lo` and `hi` that `x` matches. Only membership is
+# asked, as for the matches themselves: another number type may have an order of its own.
+function _matched_value(x, lo::T, hi::T) where {T<:Integer}
+    while lo < hi
+        m = midpoint(lo, hi)
+        if x in lo:m
+            hi = m
+        else
+            lo = m + oneunit(m)
+        end
+    end
+    return lo
+end
+
+# Put `common`, different elements that are all in `r`, in the order of `r`. Use the
+# arithmetic of a range of numbers if possible, since it may be too long to walk.
+function _order_along!(common::AbstractVector{T}, r::AbstractRange) where {T}
+    if _ordered_for_intersection(r)
+        rev = _range_descends(r)
+        _intersection_keys_ordered(common, r) && return sort!(common; by=real, rev)
+        if all(x -> x isa Real, common)
+            if r isa OrdinalRange{<:Union{BitInteger,BigInt}}
+                lo, hi = minmax(first(r), last(r))
+                return sort!(common; by=x -> _matched_value(x, lo, hi), rev)
+            elseif eltype(r) !== Bool
+                order = rev ? Order.ReverseOrdering(Order.Lt(<)) : Order.Lt(<)
+                return sort!(common; by=x -> searchsortedfirst(r, x, order))
+            end
+        end
+    elseif T === eltype(r) && r isa StepRange
+        # characters, dates: such a range compares its ends to know whether it is empty
+        return sort!(common; lt=<, rev=last(r) < first(r))
+    end
+    places = zeros(Int, length(common))
+    rest = Dict{T,Int}(x => i for (i, x) in pairs(common))
+    n = 0
+    for y in Iterators.take(r, 1 << 16)
+        n += 1
+        i = pop!(rest, y, 0)
+        iszero(i) && continue
+        places[i] = n
+        isempty(rest) && break
+    end
+    # An element can be equal to one of the range and have another hash. Look for it as
+    # `in` does, which found it.
+    for i in values(rest)
+        places[i] = something(findfirst(==(common[i]), r), typemax(Int))
+    end
+    return common[sortperm(places)]
+end
+
+function intersect(r::AbstractRange, v::AbstractVector)
+    # The matches are the elements of `v`, whatever else is in `v`. The range only orders them.
+    # A step that wraps leaves the range in no order, where `in` can miss elements: walk it.
+    if r isa StepRangeLen{<:Real} && _range_real_type(eltype(v)) && !_intersection_by_membership(r) && _wraps(r)
+        return vectorfilter(promote_eltype(r, v), _shrink_filter!(Set(v)), r)
+    end
+    common = intersect(v, r)
+    (length(common) <= 1 || _intersection_by_membership(r)) && return common
+    return _order_along!(common, r)
+end
 
 # Here instead of range.jl for bootstrapping because `@propagate_inbounds` depends on Vectors.
 @propagate_inbounds function getindex(v::AbstractRange, i::Integer)
@@ -3265,6 +3640,8 @@ function _wrap(ref::MemoryRef{T}, dims::NTuple{N, Int}) where {T, N}
     mem = ref.mem
     mem_len = length(mem) + 1 - memoryrefoffset(ref)
     len = Core.checked_dims(dims...)
+    # checked_dims normally leaves the vector length check to the allocator.
+    N == 1 && len < 0 && throw(ArgumentError("invalid Array dimensions"))
     @boundscheck mem_len >= len || invalid_wrap_err(mem_len, dims, len)
     return ref
 end

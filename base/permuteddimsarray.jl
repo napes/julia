@@ -45,6 +45,9 @@ Base.@constprop :aggressive function PermutedDimsArray(data::AbstractArray{T,N},
     PermutedDimsArray{T,N,(perm...,),(iperm...,),typeof(data)}(data)
 end
 
+Base._hasviewelements(A::PermutedDimsArray) = Base._hasviewelements(parent(A))
+Base.Iterators._still(x::PermutedDimsArray) = Base.Iterators._still(parent(x))
+Base.Iterators._has_undefined(x::PermutedDimsArray, n) = Base.Iterators._still(x) && Base.Iterators._is_undefined(x, n)
 Base.parent(A::PermutedDimsArray) = A.parent
 Base.size(A::PermutedDimsArray{T,N,perm}) where {T,N,perm} = genperm(size(parent(A)), perm)
 Base.axes(A::PermutedDimsArray{T,N,perm}) where {T,N,perm} = genperm(axes(parent(A)), perm)

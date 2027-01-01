@@ -411,6 +411,12 @@ end
 end
 
 @testset "CartesianIndices overflow" begin
+    whole = typemin(Int):typemax(Int)
+    half = 0:typemax(Int)
+    for inds in ((), (whole,), (half, 1:2), (whole, 1:0), (1:0, whole))
+        c = CartesianIndices(inds)
+        @test isempty(c) == (iterate(c) === nothing)
+    end
     @testset "incremental steps" begin
         # n.b. typemax is an odd number
         I = CartesianIndices((1:typemax(Int),))
@@ -646,4 +652,14 @@ end
     @test view(A, :, CartesianIndex()) == A[:]
     A[:, CartesianIndex()] .= 0
     @test iszero(A)
+end
+
+@testset "CartesianIndices compared with an empty prefix" begin
+    c = CartesianIndices((typemin(Int):typemax(Int),))
+    for v in (CartesianIndex{1}[], [first(c)])
+        @test c != v
+        @test !isequal(c, v)
+        @test cmp(c, v) == 1
+        @test cmp(v, c) == -1
+    end
 end

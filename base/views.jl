@@ -37,6 +37,14 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
     function handle_refexpr!(__module__::Module, ref_ex::Expr, main_ex::Expr, withex, escs::Int)
         local used_withex
         ref_ex.args[1], used_withex = replace_ref_begin_end_!(__module__, ref_ex.args[1], withex, escs)
+        if main_ex.head === :(=)
+            # The destination stays a ref. Let lowering expand its bounds
+            # and splats after the RHS. Nested reads still become views.
+            for j in 2:length(ref_ex.args)
+                ref_ex.args[j], _ = replace_ref_begin_end_!(__module__, ref_ex.args[j], :destination, escs)
+            end
+            return main_ex, used_withex
+        end
         S = gensym(:S) # temp var to cache ex.args[1] if needed. if S is a global or expression, then it has side effects to use
         assignments = []
         used_S = false # whether we actually need S
@@ -65,7 +73,7 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
             # Second pass: if any need temps, create temps for all args
             temp_vars = Tuple{Int,Symbol}[]
             for j = 2:J
-                n = nx === 0 ? ni : :($nx + $ni)
+                n = nx === 0 ? ni : :($(+)($nx, $ni))
                 exj, used_arg = replace_ref_begin_end_!(__module__, ref_ex.args[j], (:($firstindex($S,$n)),:($lastindex($S,$n))), escs)
                 used_S |= used_arg
                 ref_ex.args[j] = exj
@@ -81,7 +89,7 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
                     end
                     if isva
                         ni -= 1
-                        nx = nx === 0 ? :(length($exj)) : :($nx + length($exj))
+                        nx = nx === 0 ? :($length($exj)) : :($(+)($nx, $length($exj)))
                     end
                 end
             end
@@ -111,6 +119,7 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
         return main_ex, used_withex
     end
     if isa(ex,Symbol)
+        withex === :destination && return ex, false
         if ex === :begin
             withex === nothing && error("Invalid use of begin outside []")
             return escapes((withex::NTuple{2,Expr})[1], escs), true
@@ -131,22 +140,31 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
         elseif ex.head === :meta || ex.head === :inert || ex.head === :quote
             # not executable (`macroexpand!` leaves a `quote` only inside `module` or `toplevel`)
             return ex, used_withex
-        elseif last(string(ex.head)) == '=' &&
-               Meta.isexpr(unwrap_scopes(ex.args[1], escs), :ref)
-            lhs = ex.args[1]
-            ref_ex = ex.args[1] = unwrap_scopes(lhs, escs)::Expr
-            ref_ex.args = Any[Meta.reescape(a, lhs) for a in ref_ex.args]
-            for i = eachindex(ex.args)
-                if i == 1
-                    # we'll deal with the ref expression later
-                    continue
+        elseif last(string(ex.head)) == '='
+            # Put temporaries for begin/end around the whole update.
+            # Even under a type assertion the destination must stay a :ref.
+            dest = unwrap_scopes(ex.args[1], escs)
+            typed = Meta.isexpr(dest, :(::), 2)
+            lhs = typed ? Meta.reescape(dest.args[1], ex.args[1]) : ex.args[1]
+            ref_ex = unwrap_scopes(lhs, escs)
+            if Meta.isexpr(ref_ex, :ref)
+                ref_ex.args = Any[Meta.reescape(a, lhs) for a in ref_ex.args]
+                if typed
+                    t = Meta.reescape(dest.args[2], ex.args[1])
+                    t, used = replace_ref_begin_end_!(__module__, t, withex, escs)
+                    used_withex |= used
+                    ex.args[1] = Expr(:(::), ref_ex, t)
+                else
+                    ex.args[1] = ref_ex
                 end
-                ex.args[i], used = replace_ref_begin_end_!(__module__, ex.args[i], withex, escs)
+                for i = 2:length(ex.args)
+                    ex.args[i], used = replace_ref_begin_end_!(__module__, ex.args[i], withex, escs)
+                    used_withex |= used
+                end
+                ex, used = handle_refexpr!(__module__, ref_ex, ex, withex, escs)
                 used_withex |= used
+                return ex, used_withex
             end
-            ex, used = handle_refexpr!(__module__, ref_ex, ex, withex, escs)
-            used_withex |= used
-            return ex, used_withex
         end
         # recursive search
         for i = eachindex(ex.args)
@@ -256,8 +274,10 @@ function _views(ex::Expr)
     else
         h = string(ex.head)
         # don't use view on the lhs of an op-assignment a[i...] += ...
-        if last(h) == '=' && Meta.isexpr(ex.args[1], :ref)
-            lhs = ex.args[1]::Expr
+        dest = last(h) == '=' ? ex.args[1] : nothing
+        typed = Meta.isexpr(dest, :(::), 2)
+        lhs = typed ? dest.args[1] : dest
+        if Meta.isexpr(lhs, :ref)
 
             # temp vars to avoid recomputing a and i,
             # which will be assigned in a let block:
@@ -266,25 +286,34 @@ function _views(ex::Expr)
             # for splatted indices like a[i, j...], we need to
             # splat the corresponding temp var.
             I = similar(i, Any)
+            expansions = Any[]
             for k = 1:length(i)
                 argk1 = lhs.args[k+1]
                 if Meta.isexpr(argk1, :...)
-                    I[k] = Expr(:..., i[k])
+                    # Expand once, after evaluating all index expressions.
+                    # The iterator may be stateful or change during the update.
+                    s = Symbol(:s, k)
+                    push!(expansions, :(local $s = ($(i[k])...,)))
+                    I[k] = Expr(:..., s)
                     lhs.args[k+1] = (argk1::Expr).args[1] # unsplat
                 else
                     I[k] = i[k]
                 end
             end
 
+            # As in ordinary lowering, assert the type of the read. The
+            # destination of the write is still an indexing expression.
+            read = :($maybeview(a, $(I...)))
+            typed && (read = Expr(:(::), read, esc(_views(dest.args[2]))))
+            update = Expr(first(h) == '.' ? :(.=) : :(=), :(a[$(I...)]),
+                          Expr(:call, esc(Symbol(chop(h))), read,
+                               mapany(e -> esc(_views(e)), ex.args[2:end])...))
             Expr(:var"hygienic-scope", # assign a and i to the macro's scope
                  Expr(:let,
                       Expr(:block,
                            :(a = $(esc(_views(lhs.args[1])))),
                            Any[:($(i[k]) = $(esc(_views(lhs.args[k+1])))) for k=1:length(i)]...),
-                      Expr(first(h) == '.' ? :(.=) : :(=), :(a[$(I...)]),
-                           Expr(:call, esc(Symbol(h[1:end-1])),
-                                :($maybeview(a, $(I...))),
-                                mapany(e -> esc(_views(e)), ex.args[2:end])...))), Base)
+                      isempty(expansions) ? update : Expr(:block, expansions..., update)), Base)
         else
             exprarray(ex.head, mapany(_views, ex.args))
         end

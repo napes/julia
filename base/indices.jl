@@ -344,8 +344,11 @@ axes(S::Slice) = (axes1(S),)
 axes1(S::Slice) = IdentityUnitRange(S.indices)
 axes1(S::Slice{<:AbstractOneTo{<:Integer}}) = S.indices
 
-first(S::Slice) = first(S.indices)
-last(S::Slice) = last(S.indices)
+# the elements are `Int`s, also those at the ends
+_axis_end(i::BitIntegerSmall) = Int(i)
+_axis_end(i) = i
+first(S::Slice) = _axis_end(first(S.indices))
+last(S::Slice) = _axis_end(last(S.indices))
 size(S::Slice) = (length(S.indices),)
 getindex(S::Slice, i::Integer) = (@inline; @boundscheck checkbounds(S, i); convert(eltype(S), i))
 getindex(S::Slice, i::Bool) = throw(ArgumentError("invalid index: $i of type Bool"))
@@ -372,8 +375,8 @@ axes(S::IdentityUnitRange) = (axes1(S),)
 axes1(S::IdentityUnitRange) = S
 axes1(S::IdentityUnitRange{<:AbstractOneTo{<:Integer}}) = S.indices
 
-first(S::IdentityUnitRange) = first(S.indices)
-last(S::IdentityUnitRange) = last(S.indices)
+first(S::IdentityUnitRange) = _axis_end(first(S.indices))
+last(S::IdentityUnitRange) = _axis_end(last(S.indices))
 size(S::IdentityUnitRange) = (length(S.indices),)
 unsafe_length(S::IdentityUnitRange) = unsafe_length(S.indices)
 getindex(S::IdentityUnitRange, i::Integer) = (@inline; @boundscheck checkbounds(S, i); convert(eltype(S), i))

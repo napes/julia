@@ -44,6 +44,7 @@ end
 +(A::Array) = map(+, A)
 
 function +(A::Array, B::Array, Cs::Array...)
+    @inline
     promote_shape(A, B)
     for C in Cs
         promote_shape(A, C) # check size compatibility
@@ -121,7 +122,11 @@ function _reverse!(A::AbstractArray{<:Any,N}, dims::NTuple{M,Int}) where {N,M}
     for i in CartesianIndices(ntuple(k -> firstindex(A,k):firstindex(A,k)-1+@inbounds(halfsz[k]), Val{N}()))
         iₜ = Tuple(i)
         iᵣ = CartesianIndex(ifelse.(dimrev, last1 .- iₜ, iₜ))
-        @inbounds A[iᵣ], A[i] = A[i], A[iᵣ]
+        if _hasviewelements(A)
+            _swapviewelements!(A, iᵣ, i)
+        else
+            @inbounds A[iᵣ], A[i] = A[i], A[iᵣ]
+        end
     end
     if M > 1 && isodd(size(A, dims[1]))
         # middle slice for odd dimensions must be recursively flipped

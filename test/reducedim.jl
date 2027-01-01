@@ -17,6 +17,13 @@ end
 
 @test @inferred(mapreduce(x->my_simple_count(!iszero,x), +, [rand(1)]; init = 0.)) == 1.0
 
+@testset "mapslices with single-pass dimensions" begin
+    A = rand(1:10, 2, 3)
+    for ds in ([1], [2], [2, 1], Int[])
+        @test mapslices(sum, A; dims=Iterators.Stateful(ds)) == mapslices(sum, A; dims=ds)
+    end
+end
+
 function safe_mapslices(op, A, region)
     newregion = intersect(region, 1:ndims(A))
     return isempty(newregion) ? A : mapslices(op, A, dims = newregion)
@@ -30,6 +37,34 @@ safe_sumabs(A::Array{T}, region) where {T} = safe_mapslices(sum, abs.(A), region
 safe_sumabs2(A::Array{T}, region) where {T} = safe_mapslices(sum, abs2.(A), region)
 safe_maxabs(A::Array{T}, region) where {T} = safe_mapslices(maximum, abs.(A), region)
 safe_minabs(A::Array{T}, region) where {T} = safe_mapslices(minimum, abs.(A), region)
+
+@testset "reductions with single-pass dimensions" begin
+    A = rand(1:5, 2, 3)
+    for ds in ([1], [2], [2, 1]), f in (sum, prod, minimum, maximum, extrema, findmin, findmax)
+        @test f(A; dims=Iterators.Stateful(ds)) == f(A; dims=ds)
+    end
+    @test sum(A; dims=Iterators.Stateful([1]), init=0) == sum(A; dims=1)
+    @test_throws ArgumentError sum(A; dims=Iterators.Stateful([1, 0]))
+    # The type of the result is inferred as in 1.14.0-rc2 (#4077).
+    masked(x) = x < 0 ? missing : x
+    for f in (findmin, findmax)
+        V = Tuple{Vector{T},Vector{Int}} where T
+        @test Base.infer_return_type(a -> f(masked, a; dims=1), (Vector{Int},)) == Union{V{Missing},V{Int}}
+    end
+    # The caller still has the dimensions after a refused one, and all where `f` throws first.
+    for f in (sum, prod, minimum, maximum, extrema, findmin, findmax, any, all, count,
+              (g, A; dims) -> mapslices(g, A; dims)), bad in (0, "a", 1.5)
+        dims = Iterators.Stateful(Any[1, bad, 2, 3])
+        @test_throws ArgumentError f(iszero, A; dims)
+        @test collect(dims) == [2, 3]
+        @test_throws ArgumentError f(iszero, A; dims=Iterators.flatten((bad, Iterators.repeated(1))))
+    end
+    for f in (sum, prod), A in (A, Real[1 2; 3 4])
+        dims = Iterators.Stateful([1, 2])
+        @test_throws ErrorException f(error, A; dims)
+        @test collect(dims) == [1, 2]
+    end
+end
 
 @testset "test reductions over region: $region" for region in Any[
     1, 2, 3, 4, 5, (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
@@ -728,4 +763,48 @@ end
     @test_broken @inferred(minimum(exp, A; dims = 1))[1] === missing
     @test_broken @inferred(maximum(exp, A; dims = 1))[1] === missing
     @test_broken @inferred(extrema(exp, A; dims = 1))[1] === (missing, missing)
+end
+
+# What a mapper gives for zero or one decides about the element type (Verne #3587). A repair for
+# mappers that aren't defined there has to keep these types where every slice has its right value.
+@testset "element types of mapped reductions along a dimension" begin
+    zero_missing(x) = iszero(x) ? missing : x
+    negative_missing(x) = x < 0 ? missing : x
+    for f in (sum, prod)
+        @test f(negative_missing, [1 2; 3 4]; dims=1) isa Matrix{Int}
+        @test f(x -> x == 999 ? missing : x, [1 2; 3 4]; dims=1) isa Matrix{Int}
+    end
+    @test sum(negative_missing, zeros(Int, 16, 2); dims=1) isa Matrix{Int}
+    @test prod(zero_missing, [1;;]; dims=1) isa Matrix{Int}
+    @test write(IOBuffer(), prod(zero_missing, [1;;]; dims=1)) == sizeof(Int)
+    @test sum(zero_missing, [0]; dims=1) isa Vector{Missing}
+    @test sum(zero_missing, view([1 2; 0 1], :, 1:1); dims=1) isa Matrix{Missing}
+    @test Base.reducedim_init(zero_missing, +, [0 1], 1) isa Matrix{Missing}
+    for T in (BigInt, Rational{Int}, Real)
+        A = Union{Missing,T}[missing missing; 3 4]
+        @test minimum(A; dims=1) isa Matrix{Union{Missing,T}}
+        @test maximum(A; dims=1) isa Matrix{Union{Missing,T}}
+        @test extrema(A; dims=1) isa Matrix{Tuple{Union{Missing,T},Union{Missing,T}}}
+    end
+end
+
+# an array type with its own method for the 5-argument `findminmax!`
+struct FindMinMaxMethod{T,N} <: AbstractArray{T,N}
+    a::Array{T,N}
+end
+Base.size(x::FindMinMaxMethod) = size(x.a)
+Base.getindex(x::FindMinMaxMethod, i::Int...) = x.a[i...]
+Base.findminmax!(f, op, Rval, Rind, ::FindMinMaxMethod) = (:own, :method)
+@testset "findmin along dims calls the array's findminmax!" begin
+    @test findmin(FindMinMaxMethod([1 2; 3 4]); dims=1) === (:own, :method)
+end
+
+struct FromMissing
+    x::Union{Int,Nothing}
+end
+Base.convert(::Type{FromMissing}, ::Missing) = FromMissing(nothing)
+Base.isless(a::FromMissing, b::FromMissing) =
+    isless(something(a.x, typemax(Int)), something(b.x, typemax(Int)))
+@testset "findmin with a mapper that returns missing for one slice" begin
+    @test eltype(findmin(x -> x == 2 ? missing : FromMissing(x), [1 2; 3 2]; dims=1)[1]) === FromMissing
 end
