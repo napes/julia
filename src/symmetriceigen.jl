@@ -21,7 +21,9 @@ default_eigen_alg(@nospecialize(A)) = RobustRepresentations()
 # Eigensolvers for symmetric and Hermitian matrices
 function eigen!(A::RealHermSymComplexHerm{<:BlasReal,<:StridedMatrix}; alg::Algorithm = default_eigen_alg(A), sortby::Union{Function,Nothing}=eigsortby)
     sortby2 = sortby == eigsortby ? nothing : sortby # eigsortby is done by LAPACK.syev*
-    if alg === DivideAndConquer()
+    if isempty(A) && (alg === DivideAndConquer() || alg === QRIteration() || alg === RobustRepresentations())
+        Eigen(real(eltype(A))[], similar(A.data, 0, 0)) # LAPACK's zheevr doesn't take it
+    elseif alg === DivideAndConquer()
         Eigen(sorteig!(LAPACK.syevd!('V', A.uplo, A.data)..., sortby2)...)
     elseif alg === QRIteration()
         Eigen(sorteig!(LAPACK.syev!('V', A.uplo, A.data)..., sortby2)...)

@@ -17,6 +17,15 @@ using Main.LinearAlgebraTestHelpers: COMPREHENSIVE
 
 Random.seed!(1010)
 
+@testset "Unit triangular parents (#1918)" begin
+    for (Tri, uplo) in ((UnitUpperTriangular, :U), (UnitLowerTriangular, :L)), Wrap in (Symmetric, Hermitian)
+        A = Wrap(Tri([5 2+im; 3-im 7]), uplo)
+        for f in (copy, conj, real)
+            @test Matrix(f(A)) == f(Matrix(A))
+        end
+    end
+end
+
 @testset "Pauli σ-matrices: $σ" for σ in map(Hermitian,
         Any[ [1 0; 0 1], [0 1; 1 0], [0 -im; im 0], [1 0; 0 -1] ])
     @test ishermitian(σ)
@@ -905,6 +914,28 @@ end
     @test LinearAlgebra.hermitian_type(Int) == Int
 end
 
+@testset "Round half precision square roots after the spectral product" begin
+    x = Float16(0.5361328125)
+    for W in (Symmetric, Hermitian)
+        @test sqrt(W(fill(x, 1, 1)))[1] === Float16(0.732421875)
+        for d in (0.0, 2.0^-10, 0.5, 1.0)
+            # The eigenvalues are 1+d and 1-d, with directions (1,±1).
+            u, v = sqrt(1+d), sqrt(1-d)
+            S = sqrt(W(Float16[1 d; d 1]))
+            @test S isa W{Float16}
+            @test S == Float16.([u+v u-v; u-v u+v] / 2)
+        end
+    end
+    H = Hermitian(ComplexF16[1 -im; im 1])
+    @test sqrt(H) isa Hermitian{ComplexF16}
+    @test sqrt(H) == ComplexF16.(Matrix(H) / sqrt(2.0))
+    # The larger eigenvalue overflows Float16 but its root fits.
+    @test sqrt(Symmetric(fill(Float16(32768), 2, 2))) == fill(Float16(128), 2, 2)
+    D = Symmetric(Float16[1 0; 0 -0.0001])
+    @test sqrt(D) == Float16[1 0; 0 0]
+    @test sqrt(D; rtol=0) isa Symmetric{ComplexF16}
+end
+
 @testset "sqrt(nearly semidefinite)" begin
     let A = [0.9999999999999998 4.649058915617843e-16 -1.3149405273715513e-16 9.9959579317056e-17; -8.326672684688674e-16 1.0000000000000004 2.9280733590254494e-16 -2.9993900031619594e-16; 9.43689570931383e-16 -1.339206523454095e-15 1.0000000000000007 -8.550505126287743e-16; -6.245004513516506e-16 -2.0122792321330962e-16 1.183061278035052e-16 1.0000000000000002],
         B = [0.09648289218436859 0.023497875751503007 0.0 0.0; 0.023497875751503007 0.045787575150300804 0.0 0.0; 0.0 0.0 0.0 0.0; 0.0 0.0 0.0 0.0],
@@ -1410,6 +1441,84 @@ Base.zero(A::ZeroTestWrap) = ZeroTestWrap(zero(A.parent))
     @test zero(Symmetric(rand(4, 4))) isa Symmetric
     @test iszero(zero(Hermitian(rand(ComplexF64, 4, 4))))
     @test zero(Hermitian(rand(ComplexF64, 4, 4))) isa Hermitian
+end
+
+@testset "Triangles respect the Hermitian diagonal" begin
+    data = [1+2im 3im; 6im 4+5im]
+    for uplo in (:U, :L), op in (triu, tril)
+        A = Hermitian(data, uplo)
+        @test tr(@inferred op(A)) == tr(A)
+        for k in -1:1
+            @test op(A, k) == op(Matrix(A), k)
+        end
+        D = op(Hermitian(Diagonal(diag(data)), uplo))
+        @test D isa Diagonal
+        @test diag(D) == [1, 4]
+    end
+    @test diag(data) == [1+2im, 4+5im]
+
+    # Neither a discarded conjugate nor an unassigned entry is needed.
+    B = fill(complex(0//1), 2, 2)
+    B[1, 2] = complex(0//1, typemin(Int)//1)
+    @test triu(Hermitian(B)) == B
+    C = Matrix{Complex{BigInt}}(undef, 2, 2)
+    C[1, 2] = 2
+    @test triu(Hermitian(C), 1) == [0 2; 0 0]
+    @test !isassigned(triu(Hermitian(C)), 1, 1)
+end
+
+# A dense array can supply a view instead of a copy for the unshifted triangle.
+struct DenseTriangleParent{T} <: DenseMatrix{T}
+    data::Matrix{T}
+end
+Base.size(A::DenseTriangleParent) = size(A.data)
+Base.IndexStyle(::Type{<:DenseTriangleParent}) = IndexLinear()
+Base.getindex(A::DenseTriangleParent, i::Int) = A.data[i]
+Base.setindex!(A::DenseTriangleParent, x, i::Int) = (A.data[i] = x; A)
+Base.unsafe_convert(::Type{Ptr{T}}, A::DenseTriangleParent{T}) where {T} = pointer(A.data)
+Base.elsize(::Type{DenseTriangleParent{T}}) where {T} = Base.elsize(Matrix{T})
+LinearAlgebra.triu(A::DenseTriangleParent, k::Integer=0) = k == 0 ? UpperTriangular(A) : triu(A.data, k)
+LinearAlgebra.tril(A::DenseTriangleParent, k::Integer=0) = k == 0 ? LowerTriangular(A) : tril(A.data, k)
+
+@testset "Hermitian triangle views leave the dense parent unchanged" begin
+    data = [1+2im 3im; 6im 4+5im]
+    for (op, side) in ((triu, :U), (tril, :L))
+        A = DenseTriangleParent(copy(data))
+        B = op(Hermitian(A, side))
+        @test parent(B) === A
+        @test A.data == data
+    end
+end
+
+struct TriangleEntry
+    value::Complex{Int}
+end
+Base.adjoint(x::TriangleEntry) = adjoint(x.value)
+Base.zero(::Type{TriangleEntry}) = TriangleEntry(0im)
+
+@testset "Copying an adjoint can restore the original scalar type" begin
+    data = fill(TriangleEntry(1 + 0im), 1, 1)
+    for (op, side) in ((triu, :L), (tril, :U))
+        B = op(Hermitian(adjoint(data), side))
+        @test B isa Matrix{TriangleEntry}
+        @test B == data
+    end
+end
+
+@testset "imaginary parts stored on the diagonal of a Hermitian (crutcher/verne#4249)" begin
+    @testset for uplo in (:U, :L), T in (ComplexF64, Complex{Int}, Number)
+        H = Hermitian(T[1+1im 2; 2 3-2im], uplo)
+        F, R = [1.0 2; 2 3], UpperTriangular([1.0 1; 0 2])
+        @test copyto!(zeros(2, 2), H) == Matrix{Float64}(H) == F
+        @test copyto!(zeros(Int, 2, 2), H) == F
+        @test copyto!(view(zeros(3, 3), 2:3, 1:2), H) == F
+        @test mul!(zeros(2, 2), R, H) == R * F
+        @test mul!(zeros(2, 2), H, R) == F * R
+        @test ldiv!(zeros(2, 2), R, H) == R \ F
+        @test_throws InexactError copyto!(zeros(2, 2), Hermitian(T[1 2im; -2im 3], uplo))
+    end
+    H = Hermitian([1+0.5im 2+1im; 2-1im 3], :L)
+    @test copyto!(zeros(Complex{Int}, 2, 2), H) == [1 2+1im; 2-1im 3]
 end
 
 end # module TestSymmetric

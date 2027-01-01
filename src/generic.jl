@@ -399,6 +399,17 @@ ldiv!(Y::AbstractArray, s::Number, X::AbstractArray) = Y .= s .\ X
 ldiv!(Y::AbstractArray, A::AbstractMatrix, B::AbstractArray) = ldiv!(A, copyto!(Y, B))
 
 
+# A machine float in the floating-point type of a result, which holds it exactly. Anything else as it is.
+_widen_float(::Type, x) = x
+_widen_float(::Type{T}, x::S) where {T<:Union{Base.IEEEFloat,BigFloat},S<:Base.IEEEFloat} = convert(promote_type(T, S), x)
+_widen_float(::Type{T}, x::Complex{S}) where {T<:Union{Base.IEEEFloat,BigFloat},S<:Base.IEEEFloat} =
+    convert(Complex{promote_type(T, S)}, x)
+_widen_float(::Type{Complex{T}}, x::Union{S,Complex{S}}) where {T<:Union{Base.IEEEFloat,BigFloat},S<:Base.IEEEFloat} =
+    _widen_float(T, x)
+
+# Elements of one type, perhaps with `missing` beside it: all products have the type of the result.
+_one_type(::Type{T}) where {T} = isconcretetype(T) || isconcretetype(nonmissingtype(T))
+
 """
     cross(x, y)
     ×(x,y)
@@ -432,6 +443,12 @@ function cross(a::AbstractVector, b::AbstractVector)
     end
     a1, a2, a3 = a
     b1, b2, b3 = b
+    if !(_one_type(eltype(a)) && _one_type(eltype(b)))
+        # The result has the widest type, so a narrow product mustn't overflow or round before.
+        T = promote_type(typeof(a1), typeof(a2), typeof(a3), typeof(b1), typeof(b2), typeof(b3))
+        a1, a2, a3 = _widen_float(T, a1), _widen_float(T, a2), _widen_float(T, a3)
+        b1, b2, b3 = _widen_float(T, b1), _widen_float(T, b2), _widen_float(T, b3)
+    end
     [a2*b3-a3*b2, a3*b1-a1*b3, a1*b2-a2*b1]
 end
 
@@ -467,7 +484,8 @@ julia> triu(a,-3)
 triu(M::AbstractMatrix, k::Integer = 0) = _triu(M, Val(haszero(eltype(M))), k)
 function _triu(M::AbstractMatrix, ::Val{true}, k::Integer)
     d = similar(M)
-    A = triu!(d,k)
+    A = triu!(d,k) # a banded matrix checks k
+    k = _clamp_band(M, k)
     if iszero(k)
         copytrito!(A, M, 'U')
     else
@@ -519,7 +537,8 @@ julia> tril(a,-3)
 tril(M::AbstractMatrix,k::Integer=0) = _tril(M, Val(haszero(eltype(M))), k)
 function _tril(M::AbstractMatrix, ::Val{true}, k::Integer)
     d = similar(M)
-    A = tril!(d,k)
+    A = tril!(d,k) # a banded matrix checks k
+    k = _clamp_band(M, k)
     if iszero(k)
         copytrito!(A, M, 'L')
     else
@@ -565,12 +584,23 @@ generic_normMinusInf(x) = float(mapreduce(norm, min, x))
 
 generic_normInf(x) = float(mapreduce(norm, max, x))
 
-generic_norm1(x) = mapreduce(float ∘ norm, +, x)
+_norm1_type(x) = _common_norm_type(x, typeof(float(norm(first(x)))))
+_norm1_type(x::Tuple) = Base.promote_typeof(map(float ∘ norm, x)...) # known to the compiler
+function generic_norm1(x)
+    E = Base.@default_eltype(x)
+    isconcretetype(nonmissingtype(E)) && return mapreduce(float ∘ norm, +, x)
+    # The sum is in the type of the result from the start: one that begins
+    # in a narrower type can overflow or round before the wider numbers come.
+    T = _norm1_type(x)
+    y = mapreduce(v -> _widen_float(T, float(norm(v))), +, x)
+    R = Base.promote_op(float ∘ norm, E)
+    return R <: Union{Missing, Base.IEEEFloat, BigFloat} ? y::R : y
+end
 function generic_norm1(x::AbstractArray{<:Number})
     T = float(_valeltype(x))
     res = zero(real(T))
     @simd for xᵢ ∈ x
-        res += abs(T(xᵢ))
+        res += abs(convert(T, xᵢ))
     end
     return res
 end
@@ -579,26 +609,31 @@ end
 norm_sqr(x) = norm(x)^2
 norm_sqr(x::Number) = abs2(x)
 norm_sqr(x::Union{T,Complex{T},Rational{T}}) where {T<:Integer} = abs2(float(x))
+# The square in the type of the sum: in a narrower one it can overflow, vanish or round.
+_norm_sqr(::Type, x) = norm_sqr(x)
+_norm_sqr(::Type{S}, x::Union{Base.IEEEFloat,Complex{<:Base.IEEEFloat}}) where {S} = abs2(_widen_float(S, x))
 
 function generic_norm2(x)
     maxabs = normInf(x)
     (ismissing(maxabs) || iszero(maxabs) || isinf(maxabs)) && return maxabs
     (v, s) = iterate(x)::Tuple
     T = typeof(maxabs)
-    if isfinite(length(x)*maxabs*maxabs) && !iszero(maxabs*maxabs) # Scaling not necessary
-        sum::promote_type(Float64, T) = norm_sqr(v)
+    S = promote_type(Float64, T)
+    m = _widen_float(S, maxabs)
+    if isfinite(length(x)*m*m) && !iszero(m*m) # Scaling not necessary
+        sum::S = _norm_sqr(S, v)
         for v in Iterators.rest(x, s)
-            sum += norm_sqr(v)
+            sum += _norm_sqr(S, v)
         end
         ismissing(sum) && return missing
         return convert(T, sqrt(sum))
     else
-        sum = abs2(norm(v)/maxabs)
+        sum = abs2(norm(v)/m)
         for v in Iterators.rest(x, s)
-            sum += (norm(v)/maxabs)^2
+            sum += (norm(v)/m)^2
         end
         ismissing(sum) && return missing
-        return convert(T, maxabs*sqrt(sum))
+        return convert(T, m*sqrt(sum))
     end
 end
 
@@ -607,7 +642,7 @@ function generic_norm2(x::AbstractArray{<:Number})
     Tout = float(real(T))
     !(Tout <: AbstractFloat) && return invoke(generic_norm2, Tuple{Any}, x)
     Tsum = promote_type(Float64, T)
-    norm² = sum(abs2 ∘ Tsum, x)
+    norm² = sum(xᵢ -> abs2(convert(Tsum, xᵢ)), x)
     if isfinite(norm²) && (norm² ≥ floatmin(norm²))
         return convert(Tout, sqrt(norm²))  # fast path: no overflow/underflow or subnormals
     else
@@ -618,9 +653,76 @@ function generic_norm2(x::AbstractArray{<:Number})
     end
 end
 
+# x^p, to the last bit as in Julia 1.14.0-rc2. Since crutcher/verne#917, `^` rounds its last step
+# once, with `fma`. Each power is better for it, but after the sum and the root about half of the
+# norms that change are further from the true value. So `norm` keeps the step with `muladd`. It
+# makes a difference only where power by squaring multiplies at the end: not for 3, 2^k and -2^k.
+_norm_pow(x, p) = x^p
+_norm_pow(x::Base.IEEEFloat, p::Float64) =
+    _is_rounded_once(p) ? _norm_pow_body(Float64(x), unsafe_trunc(Int, p)) : x^p
+function _is_rounded_once(p::Union{Base.IEEEFloat, Base.BitInteger})
+    # the limits of Base.Math.use_power_by_squaring
+    isinteger(p) && -2^12 <= p <= 3 * 2^13 || return false
+    n = unsafe_trunc(Int, p)
+    return !(n == 0 || n == 3 || ispow2(abs(n)))
+end
+# Base.Math.pow_body of Julia 1.14.0-rc2
+Base.@assume_effects :terminates_locally @noinline function _norm_pow_body(x::Float64, n::Int)
+    y = 1.0
+    xnlo = 0.0
+    ynlo = 0.0
+    if n < 0
+        rx = inv(x)
+        isfinite(x) && (xnlo = -fma(x, rx, -1.) * rx)
+        x = rx
+        n = -n
+    end
+    while n > 1
+        if n&1 > 0
+            err = muladd(y, xnlo, x*ynlo)
+            y, ynlo = Base.Math.two_mul(x,y)
+            ynlo += err
+        end
+        err = x*2*xnlo
+        x, xnlo = Base.Math.two_mul(x, x)
+        xnlo += err
+        n >>>= 1
+    end
+    err = muladd(y, xnlo, x*ynlo)
+    # x*y when err is zero, to keep the sign of a zero result
+    return ifelse(isfinite(x) & isfinite(err) & !iszero(err), muladd(x, y, err), x*y)
+end
+
 # Compute L_p norm ‖x‖ₚ = sum(abs(x).^p)^(1/p)
 # (Not technically a "norm" for p < 1.)
 function generic_normp(x, p)
+    # for a p of another type, _norm_pow looks at its value as a Float64
+    same = p isa Union{Base.IEEEFloat, Base.BitInteger} && !_is_rounded_once(p)
+    return same ? _generic_normp(x, p, ^) : _generic_normp(x, p, _norm_pow)
+end
+# for -1 <= p <= 1, in the type T that holds the norms of all elements
+function _generic_normp(x, p, pow::F, ::Type{T}) where {F,T}
+    spp = convert(promote_type(Float64, T), p)
+    sum = zero(promote_type(Float64, T))
+    for v in x
+        ismissing(v) && return missing
+        sum += pow(norm(v), spp)
+    end
+    return convert(T, _norm_pow(sum, inv(spp)))
+end
+# the type T of the norm of the first element promoted with those of the others
+function _common_norm_type(x, ::Type{T}) where {T}
+    S, last = T, Union{}
+    for v in x
+        ismissing(v) && break
+        typeof(v) === last && continue
+        last = typeof(v)
+        N = Base.promote_op(float ∘ norm, last)
+        S = promote_type(S, isconcretetype(N) ? N : typeof(float(norm(v))))
+    end
+    return isconcretetype(S) ? S : T
+end
+function _generic_normp(x, p, pow::F) where {F}
     (v, s) = iterate(x)::Tuple
     if p > 1 || p < -1 # might need to rescale to avoid overflow
         maxabs = p > 1 ? normInf(x) : normMinusInf(x)
@@ -628,23 +730,33 @@ function generic_normp(x, p)
         T = typeof(maxabs)
     else
         T = typeof(float(norm(v)))
+        E = Base.@default_eltype(x)
+        if !isconcretetype(nonmissingtype(E))
+            # the first element doesn't decide for the others
+            S = _common_norm_type(x, T)
+            if S !== T
+                R = Base.promote_op(float ∘ norm, E)
+                y = _generic_normp(x, p, pow, S)
+                return R <: Union{Missing, Base.IEEEFloat, BigFloat} ? y::R : y
+            end
+        end
     end
     spp::promote_type(Float64, T) = p
-    if -1 <= p <= 1 || (isfinite(length(x)*maxabs^spp) && !iszero(maxabs^spp)) # scaling not necessary
-        sum::promote_type(Float64, T) = norm(v)^spp
+    if -1 <= p <= 1 || (isfinite(length(x)*pow(maxabs, spp)) && !iszero(pow(maxabs, spp))) # scaling not necessary
+        sum::promote_type(Float64, T) = pow(norm(v), spp)
         for v in Iterators.rest(x, s)
             ismissing(v) && return missing
-            sum += norm(v)^spp
+            sum += pow(norm(v), spp)
         end
-        return convert(T, sum^inv(spp))
+        return convert(T, _norm_pow(sum, inv(spp)))
     else # rescaling
-        sum = (norm(v)/maxabs)^spp
+        sum = pow(norm(v)/maxabs, spp)
         ismissing(sum) && return missing
         for v in Iterators.rest(x, s)
             ismissing(v) && return missing
-            sum += (norm(v)/maxabs)^spp
+            sum += pow(norm(v)/maxabs, spp)
         end
-        return convert(T, maxabs*sum^inv(spp))
+        return convert(T, maxabs*_norm_pow(sum, inv(spp)))
     end
 end
 
@@ -718,10 +830,11 @@ true
 ```
 """
 Base.@constprop :aggressive function norm(itr, p::Real)
+    _is_rereadable(itr) || return _norm_onepass(itr, p)
     isempty(itr) && return float(norm(zero(eltype(itr))))
     norm_recursive_check(itr)
     if p == 2
-        return norm2(itr)
+        return norm2(_norm_twice(itr))
     elseif p == 1
         return norm1(itr)
     elseif p == Inf
@@ -731,20 +844,125 @@ Base.@constprop :aggressive function norm(itr, p::Real)
     elseif p == -Inf
         return normMinusInf(itr)
     else
-        normp(itr, p)
+        return normp(_norm_twice(itr), p)
     end
 end
 # Split into a separate method to reduce latency in norm(x) calls (#56330)
 function norm(itr)
+    _is_rereadable(itr) || return _norm_onepass(itr, 2)
+    return _norm_rereadable(itr)
+end
+function _norm_rereadable(itr)
     isempty(itr) && return float(norm(zero(eltype(itr))))
     norm_recursive_check(itr)
-    norm2(itr)
+    norm2(_norm_twice(itr))
 end
-function norm_recursive_check(itr)
-    v, s = iterate(itr)
+function norm_recursive_check(itr, (v, s)=iterate(itr)::Tuple)
     !isnothing(s) && !ismissing(v) && v == itr && throw(ArgumentError(
         "cannot evaluate norm recursively if the type of the initial element is identical to that of the container"))
     return nothing
+end
+
+# Iterating these again gives the same elements. Any other iterator may be consumed by it
+# (a `Channel`, an `Iterators.Stateful`, a generator that reads a file).
+_is_rereadable(::Union{AbstractArray, Number, AbstractChar, AbstractString, Tuple, NamedTuple,
+    Pair, Ref, AbstractSet, AbstractDict, Base.ValueIterator, Base.AbstractBroadcasted}) = true
+_is_rereadable(itr) = false
+
+# These are known to be consumed
+_is_consumed(::Union{AbstractChannel, Iterators.Stateful, Base.EachLine}) = true
+_is_consumed(itr::Base.Generator) = _is_consumed(itr.iter)
+_is_consumed(itr::Union{Iterators.Filter, Iterators.Rest, Iterators.Accumulate}) = _is_consumed(itr.itr)
+_is_consumed(itr::Union{Iterators.Take, Iterators.Drop, Iterators.TakeWhile, Iterators.DropWhile}) =
+    _is_consumed(itr.xs)
+_is_consumed(itr::Base.SkipMissing) = _is_consumed(itr.x)
+_is_consumed(itr::Iterators.Flatten{<:Tuple}) = any(_is_consumed, itr.it)
+_is_consumed(itr) = false
+
+# The norm of any other iterator, which is read once. It is calculated by the same functions in
+# the same order as for one that can be read again, so that the result is the same to the last bit.
+function _norm_onepass(itr, p::Real)
+    if _is_consumed(itr) && Base.@default_eltype(itr) <: Union{Number, Missing}
+        return norm(collect(itr), p)
+    end
+    y = iterate(itr)
+    y === nothing && return float(norm(zero(eltype(itr))))
+    norm_recursive_check(itr, y)
+    started = StartedIterator(itr, y)
+    if p == 1
+        if _is_consumed(itr)
+            elements = _norm_elements(itr, y)
+            isconcretetype(nonmissingtype(eltype(elements))) || return norm1(elements)
+            return mapreduce(_norm_term, +, elements) # as for an array
+        end
+        itr isa Base.SkipMissing && _is_rereadable(itr.x) && return norm1(itr) # pairwise
+        # the types of the elements are looked at first, so they are kept
+        isconcretetype(nonmissingtype(Base.@default_eltype(itr))) ||
+            return norm1(Base.Generator(identity, _norm_elements(itr, y)))
+        return norm1(started)
+    elseif p == Inf
+        return normInf(started)
+    elseif p == 0
+        return typeof(float(norm(y[1])))(count(!iszero, started))
+    elseif p == -Inf
+        return normMinusInf(started)
+    elseif -1 <= p <= 1 && nonmissingtype(Base.@default_eltype(itr)) <: Number &&
+            isconcretetype(nonmissingtype(Base.@default_eltype(itr)))
+        return normp(started, p)
+    end
+    elements = Base.Generator(identity, _norm_elements(itr, y))
+    return p == 2 ? norm2(elements) : normp(elements, p)
+end
+
+# The sum of the norms of an array's elements isn't vectorized if each of them is a call. That
+# changes the last bit, so it mustn't be for the norms that are kept either.
+@noinline _norm_term(x) = float(norm(x))
+
+# an iterator whose first step has been made
+struct StartedIterator{I,Y}
+    itr::I
+    first::Y
+end
+Base.iterate(s::StartedIterator) = s.first
+Base.iterate(s::StartedIterator, state) = iterate(s.itr, state)
+Base.IteratorSize(::Type{<:StartedIterator}) = Base.SizeUnknown()
+Base.IteratorEltype(::Type{<:StartedIterator}) = Base.EltypeUnknown()
+
+# norm2 and normp take the norm of some or all elements twice, for the scale and the type. An
+# element that isn't a number may contain an iterator that is consumed by the first of them.
+function _norm_twice(itr)
+    R = Union{Number, Missing, AbstractArray{<:Union{Number, Missing}}}
+    if Base.@default_eltype(itr) <: R || itr isa Tuple{Vararg{R}} || all(x -> x isa R, itr)
+        return itr
+    end
+    return Base.Generator(identity, _norm_elements(itr, iterate(itr)::Tuple))
+end
+
+function _norm_elements(itr, (v, s))
+    T = Base.promote_op(_norm_element, Base.@default_eltype(itr))
+    n = clamp(_norm_length(itr), 1, 2^16)
+    elements = Vector{T}(undef, n)
+    elements[1] = _norm_element(v)
+    i = 1
+    while (y = iterate(itr, s)) !== nothing
+        v, s = y
+        if (i += 1) <= n
+            @inbounds elements[i] = _norm_element(v)
+        else
+            push!(elements, _norm_element(v))
+        end
+    end
+    return i < n ? resize!(elements, i) : elements
+end
+# a guess, and only where length is sure to work and to be cheap
+_norm_length(itr::Union{Array, Tuple, AbstractRange, Dict, Set}) = Int(length(itr))::Int
+_norm_length(itr::Base.Generator) = _norm_length(itr.iter)
+_norm_length(itr) = 1
+# only the norm of an array is kept, as the iterator may write the next one into the same memory
+_norm_element(x::Union{Number, Missing}) = x
+function _norm_element(x)
+    n = norm(x)
+    return n isa Union{Number, Missing} ? n : x
 end
 
 """
@@ -1196,13 +1414,52 @@ inv(A::Transpose) = transpose(inv(parent(A)))
 
 _pinvadjoint(v::AbstractVector{T}) where {T<:Real} = transpose(v)
 _pinvadjoint(v::AbstractVector) = adjoint(v)
+
+# v'/den for one element of v, as it is stored in the parent of the result. The conjugate of
+# an unsigned number wraps, so divide first. A zero keeps the sign that it has without this.
+_pinvelement(z::Number, den) = conj(conj(z) / den)
+function _pinvelement(z::Complex{<:Unsigned}, den)
+    w = z / den
+    return iszero(imag(z)) ? conj(w) : w
+end
+_may_be_unsigned_complex(::Type{T}) where {T} =
+    T <: Union{Missing,Number} && typeintersect(T, Complex{<:Unsigned}) !== Union{}
+
+# Use a floating-point norm only if the integer sum can wrap.
+function _pinvden(v, ::Type{T}) where {T}
+    if T <: _BitIntOrComplex && isconcretetype(T) && _from_julia(typeof(v)) && !_abs2_fits(v, T)
+        return sum(abs2 ∘ float(T), v)
+    end
+    return sum(abs2, v)
+end
+_maxpart(x) = abs(x)
+_maxpart(z::Complex) = max(abs(real(z)), abs(imag(z)))
+# v'/‖v‖² with ‖v‖² = c²s, where c is a power of two near the largest element
+function _pinvscaled!(res, v, den)
+    m = isempty(v) ? zero(den) : maximum(_maxpart, v)
+    iszero(m) && return fill!(res, zero(eltype(res)))
+    isfinite(m) || return res .= _pinvadjoint(v) ./ den
+    c = 2.0^exponent(m)
+    s = sum(x -> abs2(x / c), v)
+    res .= _pinvadjoint(v) ./ c ./ s ./ c
+    # zero where the inverse isn't finite, as for a number
+    return all(isfinite, res) ? res : fill!(res, zero(eltype(res)))
+end
 function pinv(v::AbstractVector{T}, tol::Real = real(zero(T))) where {T}
     res = _pinvadjoint(similar(v, typeof(zero(T) / (abs2(one(T)) + abs2(one(T))))))
-    den = sum(abs2, v)
+    den = _pinvden(v, T)
     # as tol is the threshold relative to the maximum singular value, for a vector with
     # single singular value σ=√den, σ ≦ tol*σ is equivalent to den=0 ∨ tol≥1
-    if iszero(den) || tol >= one(tol)
+    if tol < one(tol) && den isa Base.IEEEFloat && !(length(v)*floatmin(den) <= den < Inf)
+        # the squares may have left the range of den, while the result needn't
+        return _pinvscaled!(res, v, den)
+    elseif iszero(den) || tol >= one(tol)
         fill!(res, zero(eltype(res)))
+    elseif _may_be_unsigned_complex(T) && _from_julia(typeof(v))
+        parent(res) .= _pinvelement.(v, den)
+    elseif T <: _BitIntOrComplex && T <: Complex && _from_julia(typeof(v)) && !_abs2_fits(v, T)
+        # Conjugate only after division. Negating an integer component can wrap.
+        parent(res) .= v ./ den
     else
         res .= _pinvadjoint(v) ./ den
     end
@@ -1273,11 +1530,254 @@ function (\)(A::AbstractMatrix, B::AbstractVecOrMat)
     return qr(convert(AbstractArray{TA}, A), ColumnNorm()) \ B
 end
 
+const _BitIntOrComplex = Union{BitInteger, Complex{<:BitInteger}}
+const _MachineNumber = Union{_BitIntOrComplex, Base.IEEEFloat, Complex{<:Base.IEEEFloat}}
+# For integer data the entire dot product can be smaller than the rounding
+# error of one term. Accumulate before converting either sum to floating point.
+function _integer_quotient(a::AbstractVector{A}, b::AbstractVector{B}, ::Type{W}) where {A,B,W}
+    n = length(a)
+    n == length(b) || throw(DimensionMismatch("vectors must have equal lengths"))
+    X = A <: Real ? W : Complex{W}
+    Y = B <: Real ? W : Complex{W}
+    num = zero(promote_type(X, Y))
+    den = zero(W)
+    mask = zero(UInt64)
+    @inbounds for i in 0:n-1
+        x = X(a[firstindex(a) + i])
+        y = Y(b[firstindex(b) + i])
+        num += conj(x) * y
+        den += abs2(x)
+        if W === Int128
+            mask |= (Base.uabs(real(x)) | Base.uabs(imag(x)) |
+                     Base.uabs(real(y)) | Base.uabs(imag(y))) % UInt64
+        end
+    end
+    if W === Int128 && n > 0
+        # Each component sums at most 2n products. If the largest input
+        # could overflow the signed accumulator, repeat with unbounded sums.
+        bits = 64 - leading_zeros(mask)
+        if 2bits + (64 - leading_zeros(UInt64(n - 1))) + 1 > 127
+            return _integer_quotient(a, b, BigInt)
+        end
+    end
+    R = float(promote_type(A, B))
+    return R(num) / real(R)(iszero(den) ? one(W) : den)
+end
+
+function _integer_quotient(a::AbstractVector{A}, b::AbstractVector{B}) where {A,B}
+    W = max(sizeof(real(A)), sizeof(real(B))) <= 8 ? Int128 : BigInt
+    return _integer_quotient(a, b, W)
+end
+
+
+# Whether an array type and its parameters all come from Julia. The searches and wider sums
+# below read single elements, count in the type of the length and make similar arrays, and
+# an array from elsewhere may allow none of this. It gets the plain calculation.
+Base.@assume_effects :foldable function _from_julia(T::DataType)
+    M = Base.moduleroot(parentmodule(T))
+    (M === Core || M === Base || M === @__MODULE__() || nameof(M) in (:SparseArrays, :SharedArrays)) || return false
+    return all(P -> !(P isa DataType) || _from_julia(P), T.parameters)
+end
+
+# The number of bits of the largest component of v
+_maxbits(v) = isempty(v) ? 0 : _bits(maximum(_componentsize, v))
+# not for a StepRangeLen, whose elements can wrap between its ends
+_maxbits(v::OrdinalRange{<:Real}) = isempty(v) ? 0 : _bits(max(Base.uabs(first(v)), Base.uabs(last(v))))
+_componentsize(x::Real) = Base.uabs(x)
+_componentsize(x::Complex) = Base.uabs(real(x)) | Base.uabs(imag(x))
+_bits(n::Unsigned) = 8sizeof(n) - leading_zeros(n)
+# The number of bits that an integer type has for the size of a number
+_sizebits(::Type{T}) where {T} = 8sizeof(real(T)) - (real(T) <: Signed)
+_countbits(n::Integer) = Base.top_set_bit(n) # the length of a range isn't always an Int
+
+_nonmissingeltype(v) = isconcretetype(nonmissingtype(eltype(v))) ? nonmissingtype(eltype(v)) : _valeltype(v)
+_has_missing(v) = eltype(v) >: Missing && any(ismissing, v)
+
+# Whether all elements are of the type T, which is their promoted type
+_has_only(v, ::Type{T}) where {T} = eltype(v) === T || all(x -> x isa T, v)
+
+# Whether neither the squares nor their sum in sum(abs2, v) can wrap, for elements of the type T
+function _abs2_fits(v, ::Type{T}, bits::Int=_maxbits(v)) where {T}
+    _has_only(v, T) || return false
+    S = typeof(Base.add_sum(zero(real(T)), zero(real(T)))) # wider than T for small integers
+    square = 2bits + (T <: Complex)
+    square <= _sizebits(T) && square + _countbits(length(v)) <= _sizebits(S) && return true
+    # the bits decide only if they are few
+    2bits - 1 > _sizebits(T) && return false
+    W = sizeof(real(T)) <= 8 ? Int128 : BigInt
+    return maximum(abs2 ∘ _widen_to(W), v) <= typemax(real(T)) && sum(abs2 ∘ _widen_to(W), v) <= typemax(S)
+end
+_widen_to(::Type{W}) where {W} = x -> x isa Real ? W(x) : Complex{W}(x)
+
+# Whether no integer in transpose(a) * b / sum(abs2, a) can wrap
+function _vecsolve_fits(a, b, ::Type{TA}, ::Type{TB}) where {TA,TB}
+    bits = _maxbits(a)
+    _abs2_fits(a, TA, bits) || return false
+    TB <: _BitIntOrComplex || return true
+    T = promote_type(TA, TB)
+    _has_only(b, TB) || return false
+    # a negative number in an unsigned type
+    real(T) <: Signed || real(TA) <: Unsigned && real(TB) <: Unsigned ||
+        T <: Real && !any(signbit, a) && !any(signbit, b) || return false
+    product = bits + _maxbits(b) + (T <: Complex)
+    return product + _countbits(length(a)) <= _sizebits(T)
+end
+
+# Whether the conjugate of an element wraps, as that of an unsigned number does
+_conj_wraps(v, ::Type{T}) where {T} = T <: Complex{<:Unsigned} && any(x -> !iszero(imag(x)), v)
+# BigInt only if it's needed: with it a product with a Float16 is rounded otherwise.
+_widen_signed(v) = _maxbits(v) <= 127 ? convert(AbstractArray{Complex{Int128}}, v) :
+    convert(AbstractArray{Complex{BigInt}}, v)
+# a \ b and x / v as they are if nothing wraps or overflows
+function _vecsolve_plain(a, b)
+    den = sum(abs2, a)
+    return _pinvadjoint(a) * b / (den == 0 ? one(den) : den)
+end
+function _div_plain(x, v)
+    den = sum(abs2, v)
+    return (x / (den == 0 ? one(den) : den)) * _pinvadjoint(v)
+end
+# The result x of a wider calculation. A zero in it gets the sign that the plain one gives.
+function _keep_zeros(plain::F, x, args...) where {F}
+    any(z -> iszero(real(z)) || z isa Complex && iszero(imag(z)), x) || return x
+    y = plain(args...)
+    return x isa Number ? oftype(x, _unwrapped(y, x)) : x .= _unwrapped.(y, x)
+end
+# The parts of the wrapped result y that are right stay as they are, with the signs of zeros.
+_unwrapped(y::Real, x::Real) = _unwrapped_part(y, x)
+_unwrapped(y::Number, x::Number) =
+    oftype(y, Complex(_unwrapped_part(real(y), real(x)), _unwrapped_part(imag(y), imag(x))))
+_unwrapped_part(y::Real, x::Real) = x == y ? y : oftype(y, x)
+_unwrapped(y::AbstractArray, x::AbstractArray) = y .= _unwrapped.(y, x)
+
+_map_result(f, x::Number) = f(x)
+_map_result(f, x::AbstractArray) = map(f, x)
+# f sees the elements of x, not those of its parent, for the sign of a zero imaginary part
+_map_result(f, x::AdjOrTrans) = (w = wrapperop(x); w(map(w ∘ f ∘ w, parent(x))))
+
+function _vecsolve_wide(wrap::F, a::AbstractVector{TA}, b::AbstractArray{TB}, ::Type{W}) where {F,TA,TB,W<:Integer}
+    R = float(promote_type(TA, TB))
+    num = wrap(_widen_all(W, a)) * _widen_all(W, b)
+    den = isempty(a) ? zero(W) : sum(abs2 ∘ _widen_to(W), a)
+    d = real(R)(iszero(den) ? one(den) : den)
+    b isa AbstractVector && return (R(num) / d)::R
+    return _map_result(x -> R(x) / d, num)
+end
+_widen_all(::Type{W}, x::AbstractArray{<:Real}) where {W} = convert(AbstractArray{W}, x)
+_widen_all(::Type{W}, x::AbstractArray{<:Complex}) where {W} = convert(AbstractArray{Complex{W}}, x)
+
+_one_based_vector(v, ::Type{T}=eltype(v)) where {T} = copyto!(Vector{T}(undef, Int(length(v))), v)
+
+# transpose(a) * b / sum(abs2, a) where an integer can wrap
+@noinline function _vecsolve_wide(a, b, ::Type{TA}, ::Type{TB}) where {TA,TB}
+    b isa AbstractVector || require_one_based_indexing(b)
+    # a scaled range has other rounding errors
+    a1 = a isa AbstractRange || Base.has_offset_axes(a) ? _one_based_vector(a, TA) : convert(AbstractArray{TA}, a)
+    b1 = Base.has_offset_axes(b) ? _one_based_vector(b, TB) : convert(AbstractArray{TB}, b)
+    x = _vecsolve_wide(a isa AbstractVector{<:Real} ? transpose : adjoint, a1, b1)
+    (x isa Number || Base.has_offset_axes(a, b) || a isa StridedVector{TA} && b isa StridedVecOrMat{TB}) && return x
+    # the array that the calculation in \ gives, sparse or with missing allowed, whether or not an integer wrapped in it
+    den = sum(abs2, a)
+    y = (_pinvadjoint(a) * b) / (den == 0 ? one(den) : den)
+    x == y && return y
+    return x isa typeof(y) ? x : copyto!(y, x)
+end
+function _vecsolve_wide(wrap::F, a::AbstractVector{TA}, b::AbstractArray{TB}) where {F,TA,TB}
+    R = float(promote_type(TA, TB))
+    if TB <: _BitIntOrComplex
+        if a isa StridedVector{TA} && b isa StridedVecOrMat{TB}
+            b isa AbstractVector && return _integer_quotient(a, b)
+            return wrap(map(col -> wrap(_integer_quotient(a, col)), eachcol(b)))
+        end
+        # the same operations as for integers that can't wrap, for any array type
+        fits = 2max(_maxbits(a), _maxbits(b)) + _countbits(length(a)) + 1 <= 127
+        return fits ? _vecsolve_wide(wrap, a, b, Int128) : _vecsolve_wide(wrap, a, b, BigInt)
+    end
+    T = float(TA)
+    den = isempty(a) ? zero(real(T)) : sum(abs2 ∘ T, a)
+    goodden = iszero(den) ? one(den) : den
+    num = wrap(a) * b
+    all(isfinite, num) && return _map_result(x -> R(x / goodden), num)
+    # Normalize before multiplying, and narrow only the final result.
+    # Even a single integer may overflow when converted to Float32.
+    return _map_result(R, wrap(T.(a) ./ goodden) * b)
+end
+
 function (\)(a::AbstractVector, b::AbstractArray)
+    if !(_from_julia(typeof(a)) && _from_julia(typeof(b)))
+        den = sum(abs2, a)
+        goodden = den == 0 ? one(den) : den
+        return _pinvadjoint(a) * b / goodden
+    end
+    TA = _nonmissingeltype(a)
+    TB = TA <: _BitIntOrComplex ? _nonmissingeltype(b) : eltype(b)
+    machine = TA <: _BitIntOrComplex && TB <: _MachineNumber && isconcretetype(TA) && isconcretetype(TB) &&
+        length(a) == size(b, 1) && !_has_missing(a) && !_has_missing(b)
+    if machine && _conj_wraps(a, TA)
+        # a product with a matrix conjugates b
+        c = TB <: Complex{<:Unsigned} ? _widen_signed(b) : b
+        return _unwrapped(_vecsolve_plain(a, b), _widen_signed(a) \ c)
+    end
+    if machine && !_vecsolve_fits(a, b, TA, TB)
+        return _keep_zeros(_vecsolve_plain, _vecsolve_wide(a, b, TA, TB), a, b)
+    end
     den = sum(abs2, a)
     goodden = den == 0 ? one(den) : den
-    return _pinvadjoint(a) * b / goodden
+    num = _pinvadjoint(a) * b
+    if machine && TB <: Union{Base.IEEEFloat, Complex{<:Base.IEEEFloat}} &&
+            !(isfinite(real(TB)(goodden)) && all(isfinite, num))
+        return _keep_zeros(_vecsolve_plain, _vecsolve_wide(a, b, TA, TB), a, b)
+    end
+    if den isa Base.IEEEFloat && TA <: _MachineNumber && TB <: _MachineNumber &&
+            !(_safe_range(den) && all(_safe_range, num)) && !isempty(a) && all(isfinite, a) && any(!iszero, a)
+        return _vecsolve_exact(a, b, den, num)
+    end
+    return num / goodden
 end
+
+# Neither overflowed nor so small that a term of the sum can have lost digits
+_safe_range(x::Base.IEEEFloat) = _safe_exponent(typeof(x)) <= _exponent2(x) && isfinite(x)
+_safe_range(x::Complex) = _safe_range(real(x)) && _safe_range(imag(x))
+_safe_exponent(::Type{T}) where {T} = exponent(floatmin(T)) + 2precision(T)
+
+_exponent2(x::Real) = iszero(x) || !isfinite(x) ? typemin(Int) >> 2 : exponent(x)
+_exponent2(x::Complex) = max(_exponent2(real(x)), _exponent2(imag(x)))
+
+# `num / den` where a sum may have overflowed or lost digits to underflow. Those quotients are
+# calculated exactly and rounded once: weights that are scaled first no longer cancel.
+@noinline function _vecsolve_exact(a, b, den, num)
+    x = num / (iszero(den) ? oneunit(den) : den)
+    b isa AbstractVector && return _exact_quotient(a, b, den, num, x)
+    for (j, k) in zip(axes(b, 2), eachindex(x, num))
+        x[k] = _exact_quotient(a, view(b, :, j), den, num[k], x[k])
+    end
+    return x
+end
+function _exact_quotient(a, b, den, num, x::R) where {R}
+    # the largest and the smallest term of the sum
+    largest = maximum(((s, t),) -> _exponent2(s) + _exponent2(float(t)), zip(a, b))
+    if _safe_range(den) && all(isfinite, num) &&
+            (largest >= _safe_exponent(real(R)) || largest < typemin(Int) >> 3)
+        return x
+    end
+    bits = 2(_exponent_span(a) + _exponent_span(b)) + 4precision(Float64) + 64 + _countbits(length(a))
+    return setprecision(BigFloat, bits) do
+        n = sum(((s, t),) -> conj(big(s)) * big(t), zip(a, b))
+        _round_quotient(R, n / sum(abs2 ∘ big, a), x)
+    end
+end
+function _exponent_span(v)
+    lo, hi = typemax(Int), typemin(Int)
+    for x in v, y in (real(x), imag(x))
+        e = _exponent2(float(y))
+        e < typemin(Int) >> 3 && continue
+        lo, hi = min(lo, e), max(hi, e)
+    end
+    return max(hi - lo, 0)
+end
+_round_quotient(::Type{R}, q, x) where {R<:Real} = iszero(q) && iszero(x) ? x : R(q)
+_round_quotient(::Type{R}, q, x) where {R<:Complex} =
+    R(_round_quotient(real(R), real(q), real(x)), _round_quotient(real(R), imag(q), imag(x)))
 """
     A / B
 
@@ -1308,9 +1808,25 @@ function (/)(A::AbstractVecOrMat, B::AbstractVecOrMat)
 end
 # \(A::StridedMatrix,x::Number) = inv(A)*x Should be added at some point when the old elementwise version has been deprecated long enough
 # /(x::Number,A::StridedMatrix) = x*inv(A)
+# x * pinv(v) if the sum of the squares wraps, or is too large for the type of x
+@noinline function _div_wide(x::Number, v::AbstractVector{T}) where {T}
+    # Narrow after scaling. A Float16 result can be finite even when
+    # the denominator is too large for Float16.
+    R = float(promote_type(typeof(x), T))
+    c = x / sum(abs2 ∘ float(T), v)
+    v isa AbstractRange && (v = _one_based_vector(v)) # each element is rounded by itself
+    return T <: Real ? transpose(R.(c .* v)) : adjoint(R.(conj(c) .* v))
+end
 function (/)(x::Number, v::AbstractVector)
+    T = eltype(v)
+    machine = x isa _MachineNumber && T <: _BitIntOrComplex && isconcretetype(T) && _from_julia(typeof(v))
+    machine && !_abs2_fits(v, T) && return _keep_zeros(_div_plain, _div_wide(x, v), x, v)
     den = sum(abs2, v)
     goodden = den == 0 ? one(den) : den
+    machine && !isfinite(float(real(typeof(x)))(goodden)) && return _keep_zeros(_div_plain, _div_wide(x, v), x, v)
+    if machine && _conj_wraps(v, T)
+        return _unwrapped((x / goodden) * _pinvadjoint(v), (x / goodden) * adjoint(_widen_signed(v)))
+    end
     return (x / goodden) * _pinvadjoint(v)
 end
 
@@ -1467,7 +1983,7 @@ julia> istriu(c, -1)
 true
 ```
 """
-istriu(A::AbstractMatrix, k::Integer = 0) = _isbanded_impl(A, k, size(A,2)-1)
+istriu(A::AbstractMatrix, k::Integer = 0) = _isbanded_impl(A, _clamp_band(A, k), Int(size(A,2))-1)
 istriu(x::Number) = true
 
 """
@@ -1501,7 +2017,7 @@ julia> istril(c, 1)
 true
 ```
 """
-istril(A::AbstractMatrix, k::Integer = 0) = _isbanded_impl(A, -size(A,1)+1, k)
+istril(A::AbstractMatrix, k::Integer = 0) = _isbanded_impl(A, 1-Int(size(A,1)), _clamp_band(A, k))
 istril(x::Number) = true
 
 """
@@ -1541,7 +2057,7 @@ _isbanded(A::AbstractMatrix, kl::Integer, ku::Integer) = istriu(A, kl) && istril
 # The istriu and istril loops are merged
 # the additional indirection allows us to reuse the isbanded loop within istriu/istril
 # without encountering cycles
-_isbanded(A::StridedMatrix, kl::Integer, ku::Integer) = _isbanded_impl(A, kl, ku)
+_isbanded(A::StridedMatrix, kl::Integer, ku::Integer) = _isbanded_impl(A, _clamp_band(A, kl), _clamp_band(A, ku))
 function _isbanded_impl(A, kl, ku)
     Base.require_one_based_indexing(A)
 
@@ -1581,36 +2097,39 @@ function _isbanded_impl(A, kl, ku)
     These are used to determine which rows to check for zeros in each column.
     =#
 
-    last_col_nonzeroblocks = size(A,1) + ku # fully zero rectangular block beyond this column
+    # Work in signed indices even for views with unsigned axes.
+    m, n = Int.(size(A))
+    cols = Base.OneTo(n)
+    last_col_nonzeroblocks = m + ku # fully zero rectangular block beyond this column
     last_col_emptytoprows = ku + 1 # empty top rows before this column
-    last_col_nonemptybottomrows = size(A,1) + kl - 1 # empty bottom rows after this column
+    last_col_nonemptybottomrows = m + kl - 1 # empty bottom rows after this column
 
-    colrange_onlybottomrows = firstindex(A,2):min(last_col_nonemptybottomrows, last_col_emptytoprows)
+    colrange_onlybottomrows = 1:min(last_col_nonemptybottomrows, last_col_emptytoprows)
     col_topbotrows_start = max(last_col_emptytoprows, last(colrange_onlybottomrows))+1
     col_topbotrows_end = min(last_col_nonemptybottomrows, last_col_nonzeroblocks)
     colrange_topbottomrows = col_topbotrows_start:col_topbotrows_end
     colrange_onlytoprows_nonzero = last(colrange_topbottomrows)+1:last_col_nonzeroblocks
-    colrange_zero_block = last_col_nonzeroblocks+1:lastindex(A,2)
+    colrange_zero_block = last_col_nonzeroblocks+1:n
 
-    for col in intersect(axes(A,2), colrange_onlybottomrows) # only loop over the bottom rows
-        botrowinds = max(firstindex(A,1), col-kl+1):lastindex(A,1)
+    for col in intersect(cols, colrange_onlybottomrows) # only loop over the bottom rows
+        botrowinds = max(1, col-kl+1):m
         bottomrows = @view A[botrowinds, col]
         _iszero(bottomrows) || return false
     end
-    for col in intersect(axes(A,2), colrange_topbottomrows)
-        toprowinds = firstindex(A,1):min(col-ku-1, lastindex(A,1))
+    for col in intersect(cols, colrange_topbottomrows)
+        toprowinds = 1:min(col-ku-1, m)
         toprows = @view A[toprowinds, col]
         _iszero(toprows) || return false
-        botrowinds = max(firstindex(A,1), col-kl+1):lastindex(A,1)
+        botrowinds = max(1, col-kl+1):m
         bottomrows = @view A[botrowinds, col]
         _iszero(bottomrows) || return false
     end
-    for col in intersect(axes(A,2), colrange_onlytoprows_nonzero)
-        toprowinds = firstindex(A,1):min(col-ku-1, lastindex(A,1))
+    for col in intersect(cols, colrange_onlytoprows_nonzero)
+        toprowinds = 1:min(col-ku-1, m)
         toprows = @view A[toprowinds, col]
         _iszero(toprows) || return false
     end
-    for col in intersect(axes(A,2), colrange_zero_block)
+    for col in intersect(cols, colrange_zero_block)
         _iszero(@view A[:, col]) || return false
     end
     return true
@@ -2149,7 +2668,7 @@ function norm_x_minus_y(x::ArrayOrFastContiguousArrayView, y::ArrayOrFastContigu
     if isempty(x) && isempty(y)
         norm(zero(eltype(x)) - zero(eltype(y)))
     else
-        norm(Iterators.map(splat(-), zip(x,y)))
+        _norm_rereadable(Iterators.map(splat(-), zip(x,y))) # x and y are arrays
     end
 end
 

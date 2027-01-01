@@ -563,7 +563,7 @@ function axpy!(alpha::Number, x::AbstractArray{T}, y::AbstractArray{T}) where T<
     if length(x) != length(y)
         throw(DimensionMismatch(lazy"x has length $(length(x)), but y has length $(length(y))"))
     end
-    GC.@preserve x y axpy!(length(x), T(alpha), vec_pointer_stride(x)...,
+    GC.@preserve x y axpy!(length(x), convert(T, alpha), vec_pointer_stride(x)...,
         vec_pointer_stride(y, ArgumentError("dest vector with 0 stride is not allowed"))...)
     y
 end
@@ -581,7 +581,7 @@ function axpy!(alpha::Number, x::Array{T}, rx::AbstractRange{Ti},
     end
     GC.@preserve x y axpy!(
         length(rx),
-        T(alpha),
+        convert(T, alpha),
         pointer(x, minimum(rx)),
         step(rx),
         pointer(y, minimum(ry)),
@@ -636,7 +636,7 @@ function axpby!(alpha::Number, x::AbstractArray{T}, beta::Number, y::AbstractArr
     if length(x) != length(y)
         throw(DimensionMismatch(lazy"x has length $(length(x)), but y has length $(length(y))"))
     end
-    GC.@preserve x y axpby!(length(x), T(alpha), vec_pointer_stride(x)..., T(beta),
+    GC.@preserve x y axpby!(length(x), convert(T, alpha), vec_pointer_stride(x)..., convert(T, beta),
         vec_pointer_stride(y, ArgumentError("dest vector with 0 stride is not allowed"))...)
     y
 end

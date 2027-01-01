@@ -136,7 +136,8 @@ end
 
 function (\)(F::Factorization, B::AbstractVecOrMat)
     require_one_based_indexing(B)
-    ldiv!(F, copyto!(matop_dest(\, F, B), B))
+    C = matop_dest(\, F, B)
+    ldiv!(F, copyto!(C, B))
 end
 (\)(F::TransposeFactorization, B::AbstractVecOrMat) = conj!(adjoint(F.parent) \ conj.(B))
 # With a real lhs and complex rhs with the same precision, we can reinterpret
@@ -179,7 +180,8 @@ end
 
 function (/)(B::AbstractMatrix, F::Factorization)
     require_one_based_indexing(B)
-    rdiv!(copyto!(matop_dest(/, B, F), B), F)
+    C = matop_dest(/, B, F)
+    rdiv!(copyto!(C, B), F)
 end
 # reinterpretation trick for complex lhs and real factorization
 function (/)(B::Union{Matrix{Complex{T}},AdjOrTrans{Complex{T},Vector{Complex{T}}}}, F::Factorization{T}) where {T<:BlasReal}

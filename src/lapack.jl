@@ -3831,7 +3831,7 @@ for (trcon, trevc, trrfs, elty) in
             end
             @chkvalidparam 2 howmny ('A', 'B', 'S')
             n, mm = checksquare(T), size(VL, 2)
-            ldt, ldvl, ldvr = stride(T, 2), stride(VL, 2), stride(VR, 2)
+            ldt, ldvl, ldvr = max(1, stride(T, 2)), max(1, stride(VL, 2)), max(1, stride(VR, 2))
 
             # Check
             chkstride1(T, select, VL, VR)
@@ -3970,7 +3970,7 @@ for (trcon, trevc, trrfs, elty, relty) in
             require_one_based_indexing(select, T, VL, VR)
             # Extract
             n, mm = checksquare(T), size(VL, 2)
-            ldt, ldvl, ldvr = stride(T, 2), stride(VL, 2), stride(VR, 2)
+            ldt, ldvl, ldvr = max(1, stride(T, 2)), max(1, stride(VL, 2)), max(1, stride(VR, 2))
 
             # Check
             chkstride1(T, select, VL, VR)
@@ -5974,9 +5974,9 @@ end
     bdsqr!(uplo, d, e_, Vt, U, C) -> (d, Vt, U, C)
 
 Computes the singular value decomposition of a bidiagonal matrix with
-`d` on the diagonal and `e_` on the off-diagonal. If `uplo = U`, `e_` is
-the superdiagonal. If `uplo = L`, `e_` is the subdiagonal. Can optionally also
-compute the product `Q' * C`.
+`d` on the diagonal and `e_` on the off-diagonal using QR iteration.
+If `uplo = U`, `e_` is the superdiagonal. If `uplo = L`, `e_` is the subdiagonal.
+Can optionally also compute the product `Q' * C`.
 
 Returns the singular values in `d`, and the matrix `C` overwritten with `Q' * C`.
 """
@@ -6045,7 +6045,7 @@ end
     bdsdc!(uplo, compq, d, e_) -> (d, e, u, vt, q, iq)
 
 Computes the singular value decomposition of a bidiagonal matrix with `d` on the
-diagonal and `e_` on the off-diagonal using a divide and conqueq method.
+diagonal and `e_` on the off-diagonal using a divide and conquer method.
 If `uplo = U`, `e_` is the superdiagonal. If `uplo = L`, `e_` is the subdiagonal.
 If `compq = N`, only the singular values are found. If `compq = I`, the singular
 values and vectors are found. If `compq = P`, the singular values

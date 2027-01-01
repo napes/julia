@@ -233,6 +233,19 @@ end
     testeigvecs(H, @view vals[2:2])
 end
 
+struct UnknownAlgorithm <: LinearAlgebra.Algorithm end
+@testset "the algorithm is checked for an empty matrix too" begin
+    for n in (0, 1), W in (Symmetric, Hermitian), T in (Float64, ComplexF32)
+        T <: Complex && W === Symmetric && continue
+        A = W(ones(T, n, n))
+        @test_throws ArgumentError("Unsupported value for `alg` keyword.") eigen(A; alg=UnknownAlgorithm())
+        @test_throws ArgumentError("Unsupported value for `alg` keyword.") eigen!(copy(A); alg=UnknownAlgorithm())
+        for alg in (LinearAlgebra.DivideAndConquer(), LinearAlgebra.QRIteration(), LinearAlgebra.RobustRepresentations())
+            @test eigen(A; alg).values == ones(real(T), n)
+        end
+    end
+end
+
 @testset "eigen of a 1x1 Hermitian tridiagonal matrix with non-real stored diagonal" begin
     T = Hermitian(Tridiagonal(ComplexF64[], ComplexF64[2+3im], ComplexF64[]))
     E = eigen(T)

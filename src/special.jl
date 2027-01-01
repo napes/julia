@@ -2,13 +2,74 @@
 
 # Methods operating on different special matrix types
 
+# Derive the dimensions of zero blocks from the diagonal blocks.
+function Matrix(A::BandedMatrix)
+    T = eltype(A)
+    S = T <: AbstractMatrix ? T : promote_type(T, typeof(zero(T)))
+    return Matrix{S}(A)
+end
+Array(A::BandedMatrix) = Matrix(A)
+
+_zero_band!(v::AbstractVector{T}) where {T} = fill!(v, zero(T))
+_zero_band!(v::AbstractVector{<:AbstractMatrix}) = map!(zero, v, v)
+
+# An unassigned block has no shape. Moving the bands doesn't need one.
+_all_assigned(v::AbstractVector) = all(i -> isassigned(v, i), eachindex(v))
+_diagonal_band(A::Diagonal) = A.diag
+_diagonal_band(A::Union{Bidiagonal,SymTridiagonal}) = A.dv
+_diagonal_band(A::Tridiagonal) = A.d
+_other_bands_assigned(A::Diagonal) = true
+_other_bands_assigned(A::Union{Bidiagonal,SymTridiagonal}) = _all_assigned(A.ev)
+_other_bands_assigned(A::Tridiagonal) = _all_assigned(A.dl) && _all_assigned(A.du)
+
+function _map_assigned!(f, v::AbstractVector)
+    for i in eachindex(v)
+        isassigned(v, i) && (v[i] = f(v[i]))
+    end
+    return v
+end
+
+# Whether the zero blocks (i, j) and (j, i) have equal shapes for all i and j.
+# Unassigned blocks fit. The blocks beside the diagonal aren't looked at.
+_zero_blocks_fit(A::BandedMatrix) = _equal_axes(_diagonal_band(A))
+function _zero_blocks_fit(A::Union{Tridiagonal,SymTridiagonal})
+    n = size(A, 1)
+    n <= 2 && return true
+    d = _diagonal_band(A)
+    n == 3 && return !_all_assigned(d) || axes(d[1]) == axes(d[3])
+    return _equal_axes(d)
+end
+_equal_axes(d::AbstractVector) = !_all_assigned(d) || allequal(axes, d)
+
+function permutedims(A::BandedMatrix)
+    # Reading the blocks of another storage may fail, or compute them.
+    if eltype(A) <: AbstractMatrix && _diagonal_band(A) isa DenseVector &&
+            !_zero_blocks_fit(A) && _other_bands_assigned(A)
+        # Moving a rectangular zero block without transposing it can change
+        # its shape relative to the diagonal. Store those blocks explicitly.
+        return @invoke permutedims(A::AbstractArray, (2, 1))
+    end
+    return _permutedims(A)
+end
+function permutedims(A::BandedMatrix, perm)
+    Base.checkdims_perm(axes(A), axes(A), perm)
+    NTuple{2}(perm) == (2, 1) ? permutedims(A) : A
+end
+
 # Interconversion between special matrix types
 
 # conversions from Diagonal to other special matrix types
-Bidiagonal(A::Diagonal) = Bidiagonal(A.diag, fill!(similar(A.diag, length(A.diag)-1), 0), :U)
-SymTridiagonal(A::Diagonal) = SymTridiagonal(A.diag, fill!(similar(A.diag, length(A.diag)-1), 0))
-Tridiagonal(A::Diagonal) = Tridiagonal(fill!(similar(A.diag, length(A.diag)-1), 0), A.diag,
-                                       fill!(similar(A.diag, length(A.diag)-1), 0))
+Bidiagonal(A::Diagonal) = Bidiagonal(_diag_and_zeros(A.diag)..., :U)
+SymTridiagonal(A::Diagonal) = SymTridiagonal(_diag_and_zeros(A.diag)...)
+function Tridiagonal(A::Diagonal)
+    d, z = _diag_and_zeros(A.diag)
+    Tridiagonal(z, d, copy(z))
+end
+# The bands of a matrix have one type. `similar` of a range or a view has another one.
+function _diag_and_zeros(d::AbstractVector)
+    z = fill!(similar(d, max(length(d)-1, 0)), 0)
+    return (d isa typeof(z) ? d : convert(typeof(z), d)), z
+end
 
 # conversions from Bidiagonal to other special matrix types
 Diagonal(A::Bidiagonal) = Diagonal(A.dv)
@@ -17,8 +78,10 @@ SymTridiagonal(A::Bidiagonal) =
         throw(ArgumentError("matrix cannot be represented as SymTridiagonal"))
 function Tridiagonal(A::Bidiagonal)
     # ensure that the types are identical, even if zero returns a different type
-    z = oftype(A.ev, zero(A.ev))
-    Tridiagonal(A.uplo == 'U' ? z : A.ev, A.dv, A.uplo == 'U' ? A.ev : z)
+    z = zero(A.ev)
+    V = z isa typeof(A.ev) ? typeof(A.ev) : typeof(similar(A.ev))
+    dv, ev, z = convert(V, A.dv), convert(V, A.ev), convert(V, z)
+    Tridiagonal(A.uplo == 'U' ? z : ev, dv, A.uplo == 'U' ? ev : z)
 end
 
 _diagview(S::SymTridiagonal{<:Number}) = S.dv
@@ -613,4 +676,313 @@ function opnorm(A::Union{Bidiagonal,Tridiagonal,SymTridiagonal}, p::Real=2)
     else
         throw(ArgumentError("invalid p-norm p=$p. Valid: 1, 2, Inf"))
     end
+end
+
+# Functions of Base that allocate their result with similar(A), which has the structure of A,
+# although the entries of the result may not fit into it. These methods return a matrix with
+# the structure of A if they do, and a dense one otherwise.
+
+const StructuredResultMatrix = Union{BandedMatrix, UpperOrLowerTriangular, UpperHessenberg, HermOrSym}
+
+# whether A[i,j] = x is possible, for a valid index
+_can_store(A::AbstractMatrix, x, i, j) = true
+_can_store(A::Diagonal, x, i, j) = i == j || _is_storable_zero(x)
+_can_store(A::Bidiagonal, x, i, j) = i == j || j - i == _offdiagind(A.uplo) || _is_storable_zero(x)
+_can_store(A::Tridiagonal, x, i, j) = abs(i - j) <= 1 || _is_storable_zero(x)
+_can_store(A::SymTridiagonal, x, i, j) = i == j && issymmetric(x)
+_can_store(A::Symmetric, x, i, j) = i == j && issymmetric(x) && _can_store(A.data, x, i, j)
+_can_store(A::Hermitian, x, i, j) = i == j && ishermitian(x) && _can_store(A.data, x, i, j)
+_can_store(A::UpperHessenberg, x, i, j) = i <= j + 1 ? _can_store(A.data, x, i, j) : _is_storable_zero(x)
+_can_store(A::UpperOrLowerTriangular, x, i, j) =
+    _shouldforwardindex(A, i, j) ? _can_store(A.data, x, i, j) :
+    i == j ? eltype(A) !== Any && (x == oneunit(eltype(A))) === true : _is_storable_zero(x)
+
+_is_storable_zero(x::Number) = iszero(x)
+_is_storable_zero(x) = applicable(zero, x) && iszero(x) === true
+
+# whether similar(A, T) is possible
+_can_have_eltype(A::StructuredResultMatrix, ::Type) = true
+_can_have_eltype(A::Union{HermOrSym,SymTridiagonal}, ::Type{T}) where {T} = T <: Union{Number, AbstractMatrix}
+_can_have_eltype(A::UnitUpperOrUnitLowerTriangular, ::Type{T}) where {T} = T <: Union{Number, AbstractMatrix, Missing}
+
+_similar_dense(A::StructuredResultMatrix, ::Type{T}=eltype(A)) where {T} = similar(A, T, axes(A))
+
+# M with the structure of A, or M itself if it doesn't have it
+function _restructure(A::StructuredResultMatrix, M::AbstractMatrix)
+    _can_have_eltype(A, eltype(M)) || return M
+    B = similar(A, eltype(M))
+    for j in axes(M, 2), i in axes(M, 1)
+        x = M[i,j]
+        _can_store(B, x, i, j) || return M
+        B[i,j] = x
+    end
+    return B
+end
+
+# Base writes accumulations in column order, but shifts and sorts write in
+# other orders. Start the latter with a complete copy so that switching to
+# dense storage never has to read an unwritten entry.
+mutable struct StructuredOutput{T,S<:AbstractMatrix{T},mode} <: AbstractMatrix{T}
+    data::S
+    dense::Union{Nothing,Matrix{T}}
+    shared::Bool
+    signs::Union{Nothing,Vector{Tuple{Int,Int,T}}}
+    StructuredOutput(A::S, ::Val{mode}) where {T,S<:AbstractMatrix{T},mode} =
+        new{T,S,mode}(A, nothing, mode === :shared, nothing)
+end
+
+size(B::StructuredOutput) = size(B.data)
+function _result(B::StructuredOutput)
+    M = B.dense # read once, so that inference knows that it isn't nothing
+    return isnothing(M) ? B.data : M
+end
+@propagate_inbounds getindex(B::StructuredOutput, i::Int, j::Int) = _result(B)[i,j]
+
+@noinline function _densify!(B::StructuredOutput{T,S,mode}, i, j) where {T,S,mode}
+    A = B.data
+    M = Matrix{T}(undef, size(A))
+    n = mode === :prefix ? LinearIndices(A)[i,j] - 1 : length(A)
+    @inbounds for k in 1:n
+        M[k] = A[k]
+    end
+    if !isnothing(B.signs)
+        for (row, col, x) in B.signs
+            M[row,col] = x
+        end
+    end
+    B.dense = M
+    return M
+end
+
+@propagate_inbounds function setindex!(B::StructuredOutput{T,S,mode}, x, i::Int, j::Int) where {T,S,mode}
+    M = B.dense
+    if isnothing(M)
+        A = B.data
+        mode === :shared && B.shared && A[i,j] === x && return B
+        if _can_store(A, x, i, j) && !(mode === :shared && _diagonal_band(A) isa AbstractRange)
+            if mode === :shared && B.shared
+                A = B.data = Base.unaliascopy(A)
+                B.shared = false
+            end
+            A[i,j] = x
+            # Shifts and slice permutations visit each entry once. A
+            # structural zero loses its sign, but a later write may need
+            # a dense matrix in which that sign would be visible.
+            if mode === :complete && x isa Union{AbstractFloat,Complex} && iszero(x) && !isequal(A[i,j], x)
+                isnothing(B.signs) && (B.signs = Tuple{Int,Int,T}[])
+                push!(B.signs, (i,j,x))
+            end
+            (mode !== :shared || isequal(A[i,j], x)) && return B
+        end
+        M = _densify!(B, i, j)
+    end
+    M[i,j] = x
+    return B
+end
+
+# A symmetric destination rejects every off-diagonal write. For blocks
+# it can also wrap an already wrapped diagonal entry a second time.
+_dense_output(A, T) = false
+_dense_output(A::UpperHessenberg{Missing}, T) = size(A,1) > 2
+_dense_output(A::Union{HermOrSym,SymTridiagonal}, T) =
+    size(A,1) > 1 || (!isempty(A) && A isa HermOrSym && T <: AbstractMatrix)
+
+Base.circshift(A::StructuredResultMatrix, shiftamt::Real) = circshift(A, (Integer(shiftamt),))
+Base.circshift(A::StructuredResultMatrix, shiftamt) = circshift(A, map(Integer, (shiftamt...,)))
+function Base.circshift(A::StructuredResultMatrix, shiftamt::Base.DimsInteger)
+    if A isa HermOrSym && !isempty(A) && eltype(A) <: AbstractMatrix
+        return circshift!(_similar_dense(A), A, shiftamt)
+    end
+    if length(shiftamt) <= 2 && all(((s, n),) -> iszero(n) || iszero(mod(s, n)), zip(shiftamt, size(A)))
+        return copyto!(similar(A), A) # nothing moves
+    end
+    if A isa Diagonal{<:Number} && length(shiftamt) == 2 &&
+            mod(shiftamt[1], size(A,1)) == mod(shiftamt[2], size(A,2))
+        B = similar(A)
+        circshift!(B.diag, A.diag, (shiftamt[1],))
+        return B
+    end
+    _dense_output(A, eltype(A)) && return circshift!(_similar_dense(A), A, shiftamt)
+    B = StructuredOutput(copyto!(similar(A), A), Val(:complete))
+    circshift!(B, A, shiftamt)
+    return _result(B)
+end
+
+Base.rot180(A::StructuredResultMatrix) = reverse(A)
+# The bands of the result can be written to, also where those of A are ranges
+Base.rot180(A::Union{Bidiagonal,Tridiagonal,SymTridiagonal}) = reverse(copyto!(similar(A), A))
+Base.rot180(A::HermOrSym{<:Number,<:BandedMatrix}) =
+    wrappertype(A)(rot180(parent(A)), sym_uplo(A.uplo == 'U' ? 'L' : 'U'))
+function Base.rot180(D::Diagonal)
+    B = copyto!(similar(D), D)
+    reverse!(B.diag)
+    return B
+end
+# the opposite triangle, unless the result also fits into the triangle of A
+Base.rot180(A::Union{UpperOrLowerTriangular, UpperHessenberg}) = _restructure(A, reverse(A))
+
+_reverse_dims(A::StructuredResultMatrix, ::Tuple{}) = copyto!(similar(A), A)
+_reverse_dims(A::StructuredResultMatrix, dims::Tuple{Vararg{Integer}}) =
+    dims == (1, 2) || dims == (2, 1) ? rot180(A) : _restructure(A, reverse!(Matrix(A); dims))
+
+function Base.sortslices(A::StructuredResultMatrix; dims::Union{Integer, Tuple{Vararg{Integer}}}, kws...)
+    if _dense_output(A, eltype(A))
+        M = _similar_dense(A)
+        Base._sortslices!(M, A, Val{dims}(); kws...)
+        return M
+    end
+    B = StructuredOutput(copyto!(similar(A), A), Val(:complete))
+    Base._sortslices!(B, A, Val{dims}(); kws...)
+    return _result(B)
+end
+
+# Sorting rows permutes the bands, which can share storage with A. Sort
+# on a private copy from the first change, using the same order as Base.sort.
+function Base.sort(A::BandedMatrix; dims::Integer, kws...)
+    dims == 2 || return @invoke sort(A::AbstractArray; dims, kws...)
+    P = permutedims(A)
+    if P isa BandedMatrix && _diagonal_band(P) isa Union{Vector,BitVector,SubArray,AbstractRange}
+        B = StructuredOutput(P, Val(:shared))
+    else
+        B = StructuredOutput(copyto!(similar(P), P), Val(:complete))
+    end
+    _sortrows!(B; kws...)
+    return permutedims(_result(B))
+end
+
+function _sortrows!(B::StructuredOutput{T}; alg::Base.Sort.Algorithm=Base.Sort.defalg(B),
+                    lt=isless, by=identity, rev::Union{Bool,Nothing}=nothing,
+                    order::Base.Order.Ordering=Base.Order.Forward,
+                    scratch::Union{Vector{T},Nothing}=nothing) where T
+    Base.Sort.sort_chunks!(vec(B), size(B, 1), Base.Sort.maybe_apply_initial_optimizations(alg),
+                           Base.Order.ord(lt, by, rev, order), scratch)
+end
+
+# For these empty bands, inferring the first diagonal element would
+# require a symmetric type that does not exist.
+_needs_dense_empty(A) = false
+_needs_dense_empty(A::SymTridiagonal{T}) where T =
+    Missing <: T && !applicable(symmetric_type, T) && isempty(A)
+
+# F, so that the promoted type is known at compile time
+function Base.accumulate(op::F, A::StructuredResultMatrix; dims::Union{Nothing,Integer}=nothing, kws...) where {F}
+    # Empty symmetric wrappers can reject the promoted type even though
+    # there is no element to store. No callback is run on an empty input.
+    _needs_dense_empty(A) && return accumulate(op, _similar_dense(A); dims, kws...)
+    if isempty(A) && A isa HermOrSym
+        try
+            return @invoke accumulate(op, A::Any; dims, kws...)
+        catch err
+            err isa Union{MethodError,TypeError} || rethrow()
+            return accumulate(op, Matrix(A); dims, kws...)
+        end
+    end
+    # An implicit Hessenberg zero may need a value to get its block shape.
+    if A isa UpperHessenberg && size(A,1) > 2 && !isempty(A) &&
+            (eltype(A) === Any || !applicable(zero, eltype(A)))
+        return accumulate(op, Matrix(A); dims, kws...)
+    end
+    if dims === nothing || isempty(A) || !(isempty(kws) || keys(kws) === (:init,))
+        return @invoke accumulate(op, A::Any; dims, kws...)
+    end
+    # Every off-diagonal prefix product contains a zero. An infinite
+    # factor can still give NaN, which needs a dense destination.
+    if op === (*) && isempty(kws) && A isa Diagonal{<:Union{Base.BitInteger,Base.IEEEFloat},<:Vector} &&
+            all(isfinite, A.diag)
+        return @invoke accumulate(op, A::Any; dims)
+    end
+    T = isempty(kws) ? Base._accumulate_promote_op(op, A) : Base._accumulate_promote_op(op, A; kws...)
+    if _dense_output(A, T) || !_can_have_eltype(A, T)
+        return accumulate!(op, _similar_dense(A, T), A; dims, kws...)
+    end
+    # Reading an implicit zero block can require a diagonal block that
+    # has not yet been written. Check the structure after the last block.
+    if T <: AbstractMatrix && size(A,1) > 1
+        return _restructure(A, accumulate!(op, _similar_dense(A, T), A; dims, kws...))
+    end
+    B = StructuredOutput(similar(A, T), Val(:prefix))
+    accumulate!(op, B, A; dims, kws...)
+    return _result(B)
+end
+function Base.cumsum(A::StructuredResultMatrix; dims::Integer)
+    if isempty(A)
+        _needs_dense_empty(A) && return cumsum(_similar_dense(A); dims)
+        try
+            return @invoke cumsum(A::AbstractArray; dims)
+        catch err
+            A isa HermOrSym && err isa Union{MethodError,TypeError} || rethrow()
+            return cumsum(Matrix(A); dims)
+        end
+    end
+    return accumulate(Base.add_sum, A; dims)
+end
+
+# replace
+Base._similar_or_copy(A::HermOrSym, ::Type{T}) where {T} =
+    _can_have_eltype(A, T) ? similar(A, T) : _similar_dense(A, T)
+Base._similar_or_copy(A::SymTridiagonal, ::Type{T}) where {T} =
+    _can_have_eltype(A, T) || isempty(A) ? similar(A, T) : _similar_dense(A, T)
+# Specialize the callable at the outer call so that a wrapper with packed
+# or sparse storage need not be boxed on return from _replace!.
+function Base.replace(new::F, A::StructuredResultMatrix; count::Integer=typemax(Int)) where {F<:Base.Callable}
+    Base._replace!(new, Base._similar_or_copy(A), A, Base.check_count(count))
+end
+function Base._replace!(new::Base.Callable, res::StructuredResultMatrix, A::StructuredResultMatrix, count::Int)
+    res === A && return @invoke Base._replace!(new, res::AbstractArray, A::AbstractArray, count) # replace!
+    isempty(A) && return res
+    T = eltype(res)
+    # Abstract and nullable numbers also have implicit zeros. Keep the
+    # dense path for blocks, where the shape of each zero can differ.
+    T <: Union{Number,Missing} && T !== Missing ||
+        return _restructure(res, Base._replace!(new, _similar_dense(res), A, count))
+    # As in Base, an unlimited replacement needs no change counter.
+    # Comparing an unchanged float to a widened result can box both.
+    return _replace_copy!(new, res, A, count >= length(A) ? nothing : count)
+end
+
+function _replace_copy!(new::F, res, A, count) where F
+    T = eltype(res)
+    c = 0
+    for j in axes(A, 2), i in axes(A, 1)
+        x = @inbounds A[i,j]
+        y = isnothing(count) || c < count ? new(x) : x
+        # With a dense parent, test the implicit entry just once. In
+        # particular, oneunit(T) can itself allocate on a unit diagonal.
+        if res isa Union{UpperOrLowerTriangular,UpperHessenberg} && parent(res) isa Matrix
+            stored = res isa UpperHessenberg ? i <= j + 1 : _shouldforwardindex(res, i, j)
+            if stored
+                @inbounds parent(res)[i,j] = y
+            elseif !(i == j ? (y == oneunit(T)) === true : _is_storable_zero(y))
+                return _replace_dense!(new, res, A, count, c, y, i, j)
+            end
+        else
+            _try_replace!(res, y, i, j) || return _replace_dense!(new, res, A, count, c, y, i, j)
+        end
+        isnothing(count) || (c += x !== y)
+    end
+    return res
+end
+
+# Dispatch once on an abstract element for both the test and the write.
+function _try_replace!(res, y, i, j)
+    _can_store(res, y, i, j) || return false
+    @inbounds res[i,j] = y
+    return true
+end
+
+# go on in a dense matrix from the entry (i0, j0), whose new value y0 doesn't fit into res
+function _replace_dense!(new, res, A, count, c, y0, i0, j0)
+    count = something(count, typemax(Int))
+    B = _similar_dense(res)
+    for j in axes(A, 2), i in axes(A, 1)
+        if j < j0 || j == j0 && i < i0
+            B[i,j] = res[i,j]
+        else
+            x = A[i,j]
+            y = i == i0 && j == j0 ? y0 : c < count ? new(x) : x
+            B[i,j] = y
+            c += x !== y
+        end
+    end
+    return B
 end

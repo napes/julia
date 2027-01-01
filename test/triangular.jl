@@ -370,6 +370,77 @@ end
     @test_throws ArgumentError cond(A, 3)
 end
 
+@testset "fractional powers of a unit triangular matrix" begin
+    U = UnitUpperTriangular([1.0 2.0 3.0; 0 1.0 4.0; 0 0 1.0]); L = UnitLowerTriangular([1.0 0; 2.0 1.0])
+    S = SymTridiagonal([1.0+2im, 3.0-1im], [0.0im])
+    for A in (U, L, U', transpose(L), UpperTriangular(U), complex(U), S, Symmetric(Matrix(S))), p in (1/3, -0.7, 2.3, 0.5, 1//3)
+        @test A^p ≈ Matrix(A)^p
+    end
+    @test (U^(1/3))^3 ≈ U
+end
+
+@testset "fractional powers of a singular triangular matrix" begin
+    for T in (Float32, Float64, ComplexF64)
+        A = T[0 1; 0 1]
+        B = T[1 0 1; 0 0 0; 0 0 0]
+        for p in (1/3, 0.7, 0.05, 2.3)
+            @test A^p ≈ A
+            @test UpperTriangular(A)^p ≈ A
+            @test LowerTriangular(copy(A'))^p ≈ A'
+            @test B^p ≈ B
+        end
+        C = T[0 1 1; 0 1 1; 0 0 2]
+        @test (C^(1/3))^3 ≈ C
+        @test (C^0.7)^(1/0.7) ≈ C
+    end
+    @test ([0.0 1; 0 -1]^(1/3))^3 ≈ [0 1; 0 -1]
+    @test_throws SingularException [0.0 1; 0 0]^(1/3)
+    # a nonsingular matrix keeps its result; the last digit depends on the processor
+    @test LowerTriangular([3.2 0; 4.2 2.7])^3.141592653589793 ≈
+        [38.634514659244765 0; 134.22565945620383 22.655269485887153] rtol=2eps()
+    # but not if an eigenvalue is tiny and the digits cancel
+    @test [1e-13 1 0; 0 1e-18 1; 0 0 1e-19]^0.3 ≈
+        [0.00012589254117941677 1.219126886007678e9 -2.20523795675872e25; 0 3.981071705534974e-6 2.206454878406771e12; 0 0 1.9952623149688804e-6]
+end
+
+@testset "cube root of matrices with the eigenvalue 0 more than once" begin
+    for T in (Float32, Float64), A in (T[1 0 1; 0 0 0; 0 0 0], T[1 0 0; 1 0 0; 1 0 0], T[0 1 1; 0 1 1; 0 0 0],
+            T[0 1 2 5; 0 0 1 3; 0 -1 0 1; 0 0 0 0], T[1 2 0 0; 0 3 0 0; 1 0 0 0; 0 1 0 0], T[0 0; 0 0])
+        @test cbrt(A)^3 ≈ A
+        @test eltype(cbrt(A)) === T
+        istriu(A) || continue
+        @test cbrt(UpperTriangular(A))^3 ≈ A
+        @test cbrt(LowerTriangular(copy(A')))^3 ≈ A'
+    end
+    @test_throws SingularException cbrt([0.0 1; 0 0])
+    @test_throws SingularException cbrt([0.0 1 0; 0 0 1; 0 0 0])
+end
+
+@testset "functions of a unit triangular or symmetric matrix that is diagonal" begin
+    U = UnitUpperTriangular([1.0 0; 0 1]); L = UnitLowerTriangular([1 0; 0 1])
+    S = Symmetric([1.0+2im 0; 0 3-1im])
+    for A in (U, L, UpperTriangular(U), LowerTriangular(L), S, Symmetric(S.data, :L))
+        for f in (sin, cos, tan, sinh, cosh, tanh, asin, acos, atan, asinh, acosh, sech, sqrt, exp)
+            @test f(A) ≈ f(Matrix(A))
+        end
+        @test all(sincos(A) .≈ (sin(A), cos(A)))
+        @test A^0.5 ≈ sqrt(Matrix(A))
+    end
+    @test U^0.5 == U
+    @test U^0.5 isa UnitUpperTriangular
+end
+
+@testset "cond of triangular matrices isn't an estimate" for T in (Float32, Float64, ComplexF32, ComplexF64), p in (1, Inf)
+    @test cond(LowerTriangular(T[1 0; 1 1]), p) ≈ 4
+    @test cond(UnitUpperTriangular(T[5 -2 1; 5 5 -2; 5 5 5]), p) ≈ 24
+    @test cond(UpperTriangular(T[1 1; 0 0]), p) == Inf
+    # the inverse overflows
+    let h = T(floatmax(real(T))^(3//4)), U = T[1 h h h; 0 1 h -h; 0 0 1 h; 0 0 0 1]
+        @test cond(UnitUpperTriangular(U), p) == Inf
+        @test cond(UnitLowerTriangular(copy(transpose(U))), p) == Inf
+    end
+end
+
 @testset "Error condition for powm" begin
     A = UpperTriangular(rand(ComplexF64, 10, 10))
     @test_throws ArgumentError LinearAlgebra.powm!(A, 2.2)
@@ -1360,6 +1431,37 @@ end
             k in -1:1, f in (istril, istriu)
         @test f(T(E), k) == f(E, k)
     end
+end
+
+@testset "eigmax, eigmin, and permute and scale in eigvals and eigen" begin
+    A = [1.0 2 3; 0 -2 4; 0 0 5]
+    for T in (UpperTriangular(A), LowerTriangular(copy(A')), UnitUpperTriangular(A), UnitLowerTriangular(copy(A')))
+        @test eigmax(T) ≈ eigmax(Matrix(T))
+        @test eigmin(T) ≈ eigmin(Matrix(T))
+        @test eigvals(T; permute=false, scale=false) == eigvals(T)
+        @test eigen(T; permute=false, scale=false).values == eigen(T).values
+    end
+end
+
+@testset "fill! of a triangular matrix with a nonzero value" begin
+    @testset for TT in (UpperTriangular, LowerTriangular)
+        half = TT === UpperTriangular ? "lower" : "upper"
+        @test_throws "cannot set indices in the $half triangular part" fill!(TT(zeros(2, 2)), 1)
+    end
+end
+
+@testset "sqrt of a triangular ComplexF16 matrix rounds the exact root" begin
+    a, b = ComplexF16(1, 0.9208984375), ComplexF16(2, 0.5)
+    U = UpperTriangular(ComplexF16[a 1; 0 b])
+    @test sqrt(U) isa UpperTriangular{ComplexF16}
+    @test sqrt(U)[1, 2] === ComplexF16(0.3767, -0.0899)
+    @test sqrt(U) == ComplexF16.(sqrt(UpperTriangular(ComplexF64[a 1; 0 b])))
+    L = copy(transpose(U))
+    @test sqrt(L) isa LowerTriangular{ComplexF16}
+    @test sqrt(L) == transpose(sqrt(U))
+    N = UpperTriangular(ComplexF16[0 1; 0 0])
+    @test_throws DomainError sqrt(N)
+    @test iszero(sqrt(N; check=false))
 end
 
 end # module TestTriangular

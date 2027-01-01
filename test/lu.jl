@@ -563,6 +563,14 @@ end
     @test_throws DimensionMismatch ldiv!(lu(T), ones(1))
     @test ldiv!(lu(T), ones(0,2)) == ones(0,2)
     @test_throws DimensionMismatch ldiv!(lu(T), ones(1,0))
+    # nothing may be written outside of the empty right side
+    A = ones(3, 2)
+    for F in (lu(T), lu(T)', transpose(lu(T)))
+        @test isempty(ldiv!(F, view(A, 2:1, :)))
+        @test isempty(rdiv!(view(A, :, 2:1), F))
+        @test_throws DimensionMismatch ldiv!(F, ones(1))
+    end
+    @test A == ones(3, 2)
 end
 
 end # module TestLU

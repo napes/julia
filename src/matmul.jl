@@ -5,6 +5,8 @@
 # unused internal constant, here for legacy reasons
 const tilebufsize = 10800  # Approximately 32k/3
 
+const RealOrComplex = Union{Real,Complex}
+
 # Matrix-matrix multiplication
 
 AdjOrTransStridedMat{T} = Union{Adjoint{<:Any, <:StridedMatrix{T}}, Transpose{<:Any, <:StridedMatrix{T}}}
@@ -96,7 +98,11 @@ mul!(y::StridedVector{Complex{T}}, tA, A::StridedVecOrMat{Complex{T}}, x::Stride
 
 # Vector-Matrix multiplication
 (*)(x::AdjointAbsVec,   A::AbstractMatrix) = (A'*x')'
-(*)(x::TransposeAbsVec, A::AbstractMatrix) = transpose(transpose(A)*transpose(x))
+(*)(x::TransposeAbsVec, A::AbstractMatrix) = _transvecmat(x, A)
+_transvecmat(x, A) = transpose(transpose(A)*transpose(x))
+# numbers are their own transposes, so a product may be turned around only if they commute
+_transvecmat(x::TransposeAbsVec{<:Number}, A::AbstractMatrix{<:Number}) = transpose(vec(reshape(parent(x), 1, :) * A))
+_transvecmat(x::TransposeAbsVec{<:RealOrComplex}, A::AbstractMatrix{<:RealOrComplex}) = transpose(transpose(A)*transpose(x))
 
 # Matrix-matrix multiplication
 """
@@ -1126,6 +1132,17 @@ end
 # legacy method, retained for backward compatibility
 _generic_matvecmul!(C::AbstractVector, tA, A::AbstractVecOrMat, B::AbstractVector, _add::MulAddMul = MulAddMul()) =
     _generic_matvecmul!(C, tA, A, B, _add.alpha, _add.beta)
+
+# muladd promotes its three arguments by checked conversion. Ordinary
+# integer * and + instead wrap mixed signed and unsigned operands.
+@inline _matvec_muladd(x, y, z) = muladd(x, y, z)
+@inline function _matvec_muladd(x::_BitIntOrComplex, y::_BitIntOrComplex, z::_BitIntOrComplex)
+    # Include a wider destination in the product type. Adding zero promotes
+    # with wrapping arithmetic, including for complex integer components.
+    T = promote_type(typeof(x), typeof(y), typeof(z))
+    return (x + zero(T)) * y + z
+end
+
 function __generic_matvecmul!(f::F, C::AbstractVector, A::AbstractVecOrMat, B::AbstractVector,
                             alpha::Number, beta::Number) where {F}
     Astride = size(A, 1)
@@ -1141,7 +1158,7 @@ function __generic_matvecmul!(f::F, C::AbstractVector, A::AbstractVecOrMat, B::A
                 z = zero(firstterm + firstterm)
                 s = convert(promote_type(eltype(C), typeof(z)), z)
                 for i in nonzeroinds(B)
-                    s = muladd(f(A[aoffs+i]), B[i], s)
+                    s = _matvec_muladd(f(A[aoffs+i]), B[i], s)
                 end
                 @stable_muladdmul _modify!(MulAddMul(alpha,beta), s, C, k)
             end
@@ -1167,7 +1184,7 @@ function __generic_matvecmul!(::typeof(identity), C::AbstractVector, A::Abstract
                 aoffs = (k-1)*Astride
                 b = @stable_muladdmul MulAddMul(alpha,false)(B[k])
                 for i = eachindex(C)
-                    C[i] = muladd(A[aoffs + i], b, C[i])
+                    C[i] = _matvec_muladd(A[aoffs + i], b, C[i])
                 end
             end
         end
@@ -1237,6 +1254,11 @@ _generic_matmatmul!(C::AbstractVecOrMat, A::AbstractVecOrMat, B::AbstractVecOrMa
 end
 __generic_matmatmul!(C, A::Adjoint, B::Adjoint, alpha, beta, ::Val{true}) = _generic_matmatmul_adjtrans!(C, A, B, alpha, beta)
 __generic_matmatmul!(C, A::Transpose, B::Transpose, alpha, beta, ::Val{true}) = _generic_matmatmul_adjtrans!(C, A, B, alpha, beta)
+# numbers are their own transposes, so the product may be turned around only if they commute
+__generic_matmatmul!(C, A::Transpose{<:Number}, B::Transpose{<:Number}, alpha, beta, ::Val{true}) =
+    _generic_matmatmul_generic!(C, A, B, alpha, beta)
+__generic_matmatmul!(C, A::Transpose{<:RealOrComplex}, B::Transpose{<:RealOrComplex}, alpha, beta, ::Val{true}) =
+    _generic_matmatmul_adjtrans!(C, A, B, alpha, beta)
 __generic_matmatmul!(C, A::Union{Adjoint, Transpose}, B, alpha, beta, ::Val{true}) = _generic_matmatmul_generic!(C, A, B, alpha, beta)
 __generic_matmatmul!(C, A, B, alpha, beta, ::Val{true}) = _generic_matmatmul_nonadjtrans!(C, A, B, alpha, beta)
 __generic_matmatmul!(C, A, B, alpha, beta, ::Val{false}) = _generic_matmatmul_generic!(C, A, B, alpha, beta)
@@ -1506,8 +1528,6 @@ function matmul3x3!(C::AbstractMatrix, tA, tB, A::AbstractMatrix, B::AbstractMat
     @stable_muladdmul _modify3x3!(Aelements, Belements, C, MulAddMul(α, β))
     C
 end
-
-const RealOrComplex = Union{Real,Complex}
 
 # Three-argument *
 """

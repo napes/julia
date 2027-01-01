@@ -114,9 +114,7 @@ Diagonal{T}(D::Diagonal) where {T} = Diagonal{T}(D.diag)
 
 AbstractMatrix{T}(D::Diagonal) where {T} = Diagonal{T}(D)
 AbstractMatrix{T}(D::Diagonal{T}) where {T} = copy(D)
-Matrix(D::Diagonal{T}) where {T} = Matrix{promote_type(T, typeof(zero(T)))}(D)
 Matrix(D::Diagonal{Any}) = Matrix{Any}(D)
-Array(D::Diagonal{T}) where {T} = Matrix(D)
 function Matrix{T}(D::Diagonal) where {T}
     B = Matrix{T}(undef, size(D))
     if haszero(T) # optimized path for types with zero(T) defined
@@ -279,22 +277,22 @@ Base.@constprop :aggressive istriu(D::Diagonal, k::Integer=0) = k <= 0 || iszero
 Base.@constprop :aggressive istril(D::Diagonal, k::Integer=0) = k >= 0 || iszero(D.diag) ? true : false
 function triu!(D::Diagonal{T}, k::Integer=0) where T
     n = size(D,1)
-    if !(-n + 1 <= k <= n + 1)
+    if !(min(-n + 1, 0) <= k <= n + 1) # the default band also for n == 0
         throw(ArgumentError(string("the requested diagonal, $k, must be at least ",
-            "$(-n + 1) and at most $(n + 1) in an $n-by-$n matrix")))
+            "$(min(-n + 1, 0)) and at most $(n + 1) in an $n-by-$n matrix")))
     elseif k > 0
-        fill!(D.diag, zero(T))
+        _zero_band!(D.diag)
     end
     return D
 end
 
 function tril!(D::Diagonal{T}, k::Integer=0) where T
     n = size(D,1)
-    if !(-n - 1 <= k <= n - 1)
+    if !(-n - 1 <= k <= max(n - 1, 0)) # the default band also for n == 0
         throw(ArgumentError(LazyString(lazy"the requested diagonal, $k, must be at least ",
-            lazy"$(-n - 1) and at most $(n - 1) in an $n-by-$n matrix")))
+            lazy"$(-n - 1) and at most $(max(n - 1, 0)) in an $n-by-$n matrix")))
     elseif k < 0
-        fill!(D.diag, zero(T))
+        _zero_band!(D.diag)
     end
     return D
 end
@@ -845,8 +843,12 @@ function kron!(C::Diagonal, A::Diagonal, B::Diagonal)
     return C
 end
 
-#efficient way of doing kron(a, [b; 0])[1:end-1]
-function _diagonal_kron!(c, a, b)
+# Off-diagonal of a Kronecker product with main diagonal d.
+function _diagonal_kron_offdiag(d, a, b)
+    c = similar(d, max(length(d) - 1, 0))
+    isempty(c) && return c
+    # For a 1×1 right factor the entire band consists of separators.
+    isempty(b) && return fill!(c, zero(first(d)))
     z = zero(first(a) * first(b))
     counter = 0
     @inbounds for i in firstindex(a):lastindex(a) - 1
@@ -868,13 +870,13 @@ end
 
 function kron(A::Diagonal, B::SymTridiagonal)
     kdv = kron(A.diag, B.dv)
-    kev = _diagonal_kron!(similar(kdv, length(kdv) - 1), A.diag, B.ev)
+    kev = _diagonal_kron_offdiag(kdv, A.diag, B.ev)
     return SymTridiagonal(kdv, kev)
 end
 function kron(A::Diagonal, B::Tridiagonal)
     kd = kron(A.diag, B.d)
-    kdl = _diagonal_kron!(similar(kd, length(kd) - 1), A.diag, B.dl)
-    kdu = _diagonal_kron!(similar(kd, length(kd) - 1), A.diag, B.du)
+    kdl = _diagonal_kron_offdiag(kd, A.diag, B.dl)
+    kdu = _diagonal_kron_offdiag(kd, A.diag, B.du)
     return Tridiagonal(kdl, kd, kdu)
 end
 
@@ -972,8 +974,7 @@ end
 conj(D::Diagonal) = Diagonal(conj(D.diag))
 transpose(D::Diagonal) = Diagonal(_vectranspose(D.diag))
 adjoint(D::Diagonal) = Diagonal(_vecadjoint(D.diag))
-permutedims(D::Diagonal) = D
-permutedims(D::Diagonal, perm) = (Base.checkdims_perm(axes(D), axes(D), perm); D)
+_permutedims(D::Diagonal) = D
 
 function diag(D::Diagonal, k::Integer=0)
     # every branch call similar(..., ::Int) to make sure the
@@ -994,8 +995,47 @@ det(D::Diagonal{T}) where {T<:Number} = prod(convert(AbstractVector{_dettype(T)}
 tr(D::Diagonal) = isempty(D.diag) ? zero(promote_leaf_eltypes(D.diag)) : sum(tr, D.diag)
 # for block-diagonal matrices, the empty case returns the determinant of an empty block
 det(D::Diagonal) = isempty(D.diag) ? det(zeros(promote_leaf_eltypes(D.diag), 0, 0)) : prod(det, D.diag)
-function logdet(D::Diagonal{<:Complex}) # make sure branch cut is correct
+# Reducing a rounded sum of angles can cross the branch cut. Form the
+# direction of the product in double precision, scaling by powers of two
+# so that even the extremes of a half or single fit at every step.
+function _diagonal_phase(d, fallback::T) where {T<:Union{Float16,Float32}}
+    p = one(ComplexF64)
+    mixed = 0
+    for (i, x) in enumerate(d)
+        isfinite(x) && !iszero(x) || return rem2pi(fallback, RoundNearest)
+        z = ComplexF64(x)
+        mixed += !iszero(real(z)) && !iszero(imag(z))
+        p = i == 1 ? z : p * z
+        p *= ldexp(1.0, -exponent(max(abs(real(p)), abs(imag(p)))))
+    end
+    θ = angle(p)
+    y = T(θ)
+    iszero(mixed) && return y
+
+    # Cancellation can hide the side of the cut. Even away from the cut,
+    # rounding to double can land on a midpoint of the narrower type.
+    err = 8 * length(d) * eps(Float64)
+    neighbor = θ < y ? prevfloat(y) : nextfloat(y)
+    midpoint = (Float64(y) + neighbor) / 2
+    # With only one oblique factor the error near zero is relative.
+    tol = mixed == 1 ? err * min(1, abs(θ)) : err
+    if (mixed > 1 && abs(imag(p)) <= err) || abs(θ - midpoint) <= tol
+        q = prod(x -> Complex{Rational{BigInt}}(x), d)
+        # At the first Float32 midpoints atan(t) can differ from t
+        # by a relative correction of order 2^-300.
+        return setprecision(BigFloat, 512) do
+            T(angle(q), RoundNearest)
+        end
+    end
+    return y
+end
+
+function logdet(D::Diagonal{T}) where {T<:Complex} # make sure branch cut is correct
+    isempty(D.diag) && return log(one(T))
     z = sum(log, D.diag)
+    if T === ComplexF16 || T === ComplexF32
+        return complex(real(z), _diagonal_phase(D.diag, imag(z)))
+    end
     complex(real(z), rem2pi(imag(z), RoundNearest))
 end
 
@@ -1044,9 +1084,10 @@ end
 function pinv(D::Diagonal{T}, tol::Real) where T
     Di = similar(D.diag, typeof(inv(oneunit(T))))
     if !isempty(D.diag)
-        maxabsD = maximum(abs, D.diag)
+        absD = _absfor(tol)
+        maxabsD = _maxabs(absD, D.diag)
         for i = 1:length(D.diag)
-            if abs(D.diag[i]) > tol*maxabsD
+            if absD(D.diag[i]) > tol*maxabsD
                 invD = inv(D.diag[i])
                 if isfinite(invD)
                     Di[i] = invD
@@ -1171,6 +1212,7 @@ end
 /(u::TransposeAbsVec, D::Diagonal) = transpose(transpose(D) \ transpose(u))
 
 # norm
+_norm_twice(D::Diagonal) = D # only the norms of D.diag are taken
 function generic_normMinusInf(D::Diagonal)
     norm_diag = norm(D.diag, -Inf)
     return size(D,1) > 1 ? min(norm_diag, zero(norm_diag)) : norm_diag
@@ -1297,6 +1339,10 @@ function Base._sum(A::Diagonal, dims::Integer)
 end
 
 function logabsdet(A::Diagonal)
+    if isempty(A.diag)
+        o = one(eltype(A))
+        return (log(abs(o)), sign(o))
+    end
      mapreduce(x -> (log(abs(x)), sign(x)), ((d1, s1), (d2, s2)) -> (d1 + d2, s1 * s2),
                A.diag)
 end

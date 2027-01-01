@@ -115,16 +115,21 @@ julia> S
 ```
 """
 function ldlt!(S::SymTridiagonal{T,V}) where {T,V}
+    i = _ldlt!(S)
+    iszero(i) || throw(ZeroPivotException(i))
+    return LDLt{T,SymTridiagonal{T,V}}(S)
+end
+function _ldlt!(S::SymTridiagonal) # returns the index of a zero pivot, or 0
     n = size(S,1)
     d = S.dv
     e = S.ev
     @inbounds for i in 1:n-1
-        iszero(d[i]) && throw(ZeroPivotException(i))
+        iszero(d[i]) && return i
         new_ei = e[i] / d[i]
         d[i+1] -= new_ei * e[i]
         e[i] = new_ei
     end
-    return LDLt{T,SymTridiagonal{T,V}}(S)
+    return 0
 end
 
 """
@@ -161,16 +166,32 @@ julia> S \\ b
  1.3488372093023255
 ```
 """
-function ldlt(M::SymTridiagonal{T}; shift::Number=false) where T
+ldlt(M::SymTridiagonal; shift::Number=false) = ldlt!(_shifted_copy(M, shift))
+function _shifted_copy(M::SymTridiagonal{T}, shift) where T
     S = typeof((zero(T)+shift)/one(T))
     Mₛ = SymTridiagonal{S}(copymutable_oftype(M.dv, S), copymutable_oftype(M.ev, S))
     if !iszero(shift)
         Mₛ.dv .+= shift
     end
-    return ldlt!(Mₛ)
+    return Mₛ
 end
 
-factorize(S::SymTridiagonal) = ldlt(S)
+# The factorization for solving. `ldlt` doesn't pivot: after a small pivot the rest of the matrix
+# is lost to rounding, and a zero pivot stops it. In these cases take `lu`, which does pivot.
+_ldlt_or_lu(M::SymTridiagonal; shift::Number=false) = ldlt(M; shift)
+function _ldlt_or_lu(M::SymTridiagonal{<:Number}; shift::Number=false)
+    S = _shifted_copy(M, shift)
+    if iszero(_ldlt!(S))
+        eltype(S) <: Union{AbstractFloat,Complex{<:AbstractFloat}} || return LDLt(S)
+        a, e, l = M.dv, M.ev, S.ev
+        # never so for a positive definite matrix
+        grows = any(i -> abs(l[i]*e[i]) > 10max(abs(a[i]+shift), abs(e[i]), abs(a[i+1]+shift)), eachindex(l))
+        grows || return LDLt(S)
+    end
+    return lu(M + shift*I)
+end
+
+factorize(S::SymTridiagonal) = _ldlt_or_lu(S)
 
 function ldiv!(S::LDLt{<:Any,<:SymTridiagonal}, B::AbstractVecOrMat)
     require_one_based_indexing(B)
@@ -208,6 +229,10 @@ rdiv!(B::AbstractVecOrMat, S::LDLt{<:Any,<:SymTridiagonal}) =
     transpose(ldiv!(S, transpose(B)))
 
 function logabsdet(F::LDLt{<:Any,<:SymTridiagonal})
+    if iszero(size(F, 1))
+        o = one(eltype(F.data))
+        return log(abs(o)), sign(o)
+    end
     it = (F.data[i,i] for i in 1:size(F, 1))
     return sum(log∘abs, it), prod(sign, it)
 end

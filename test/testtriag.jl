@@ -337,12 +337,11 @@ function test_triangular(elty1_types)
                 end
             end
 
-            # Condition number tests - can be VERY approximate
+            # Condition number tests
             if eltype(A1) <: BlasFloat
-                for p in (1.0, Inf)
-                    @test cond(A1, p) ≈ cond(A1, p) atol = (cond(A1, p) + cond(A1, p))
+                for p in (1.0, 2, Inf)
+                    @test cond(A1, p) == cond(M1, p)
                 end
-                @test cond(A1, 2) == cond(M1, 2)
             end
 
             if !(eltype(A1) in (BigFloat, Complex{BigFloat})) # Not implemented yet

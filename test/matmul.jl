@@ -14,6 +14,7 @@ isdefined(Main, :LinearAlgebraTestHelpers) || Base.include(Main, TESTHELPERS)
 
 using Main.LinearAlgebraTestHelpers.SizedArrays
 using Main.LinearAlgebraTestHelpers.OffsetArrays
+using Main.LinearAlgebraTestHelpers.Quaternions
 using Main.LinearAlgebraTestHelpers: COMPREHENSIVE
 
 ## Test Julia fallbacks to BLAS routines
@@ -1500,6 +1501,35 @@ end
             C2 = OffsetArray(zeros(T, n, n), 3, 1)
             @test mul!(C2, adjoint(A), OffsetArray(M2, -2, 1)) ≈ OffsetArray(M1' * M2, axes(C2))
         end
+    end
+end
+
+@static if COMPREHENSIVE
+@testset "mixed signed and unsigned matrix-vector products" begin
+    for (T, S) in ((UInt, Int), (Int32, UInt32), (UInt16, Int8), (Complex{UInt}, Int))
+        A = T <: Signed ? T[-1 2; 3 -4] : T[1 2; 3 4]
+        b = S <: Signed ? S[-1, 1] : S[1, 1]
+        for M in (A, transpose(A), adjoint(A), Symmetric(A), view(A, :, :))
+            expected = [M[i,1]*b[1] + M[i,2]*b[2] for i in axes(M,1)]
+            @test M * b == expected
+            @test mul!(similar(expected), M, b) == expected
+        end
+    end
+    @test mul!(zeros(Int, 1), fill(Int8(100), 1, 1), Int8[100]) == [10_000]
+end
+end
+
+@testset "transposed products of numbers that don't commute" begin
+    q(m, n) = [Quaternion(Float32.(rand(-3:3, 4))...) for _ in 1:m, _ in 1:n]
+    r(m, n) = Float32.(rand(-3:3, m, n))
+    for (f, g) in ((q, q), (q, r), (r, q)), m in 1:4, k in 1:4, n in 1:4
+        A, B = f(k, m), g(n, k)
+        P = [sum(A[l,i] * B[j,l] for l in 1:k) for i in 1:m, j in 1:n]
+        @test transpose(A) * transpose(B) == P
+        @test mul!(copy(P), transpose(A), transpose(B), 2, 3) == 5P
+        @test transpose(A[:,1]) * transpose(B) == P[1:1,:]
+        @test transpose(A[:,1]) * copy(transpose(B)) == P[1:1,:]
+        @test transpose(A[:,1]) * transpose(B) isa Transpose{<:Any, <:Vector}
     end
 end
 

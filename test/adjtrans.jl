@@ -882,4 +882,17 @@ end
     end
 end
 
+@testset "Reductions over empty adjoints and transposes" begin
+    for T in (Int8, ComplexF64, Bool), A in (T[], zeros(T, 3, 0), zeros(T, 0, 2), zeros(T, 0, 0))
+        for W in (adjoint(A), transpose(A))
+            @test sum(W) === sum(collect(W))
+            @test prod(W) === prod(collect(W))
+            @test sum(abs, W) === sum(abs, collect(W))
+            @test sum(abs2, W) === sum(abs2, collect(W))
+            @test sum(W; init=7) == 7
+        end
+    end
+    @test_throws ArgumentError maximum(adjoint(zeros(0, 1)))
+end
+
 end # module TestAdjointTranspose

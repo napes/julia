@@ -1692,4 +1692,53 @@ end
     @test det(BD) == det(Matrix(BD))
 end
 
+@testset "Diagonal kron with empty bands" begin
+    for a in (Int[], [1], [2, 3]), d in (Int[], [2], [3, 4])
+        A = Diagonal(a)
+        e = length(d) == 2 ? [5] : Int[]
+        for B in (Bidiagonal(d, e, :U), Bidiagonal(d, e, :L),
+                  Tridiagonal(e, d, -e), SymTridiagonal(d, e))
+            @test kron(A, B) isa typeof(B)
+            @test kron(A, B) == kron(Matrix(A), Matrix(B))
+        end
+    end
+end
+
+@testset "Diagonal determinant phase before rounding" begin
+    for T in (Float16, Float32)
+        C = Complex{T}
+        for t in (nextfloat(zero(T)), T(2^-12)), s in (-1, 1)
+            D = Diagonal(C[-1, -1, -1, complex(one(T), s*t)])
+            @test imag(logdet(D)) === T(atan(-s*Float64(t), -1.0))
+        end
+        for t in (zero(T), -zero(T))
+            z = complex(-one(T), t)
+            @test imag(logdet(Diagonal([z]))) === angle(z)
+        end
+        for x in (floatmax(T), nextfloat(zero(T)))
+            d = fill(complex(x), 32)
+            d[end] = complex(-x, -x)
+            @test imag(logdet(Diagonal(d))) === T(-3π/4)
+        end
+    end
+    # Both exact angles lie just beyond a Float32 midpoint. Converting
+    # the angles to Float64 first rounds them to the midpoint.
+    for s in (-1, 1)
+        d = ComplexF32[complex(-1f0, s*3.178651f-8), complex(1f0, -s*7.246468f-17)]
+        @test imag(logdet(Diagonal(d))) === s*Float32(π)
+        setprecision(BigFloat, 16) do
+            @test imag(logdet(Diagonal(d))) === s*Float32(π)
+        end
+        # atan(3u/2) lies just below 3u/2 in magnitude.
+        u = nextfloat(0f0)
+        @test imag(logdet(Diagonal([complex(2f0, 3s*u)]))) === s*u
+    end
+    # The imaginary part of this product is -2t^3.
+    t = 2f0^-30
+    for s in (-1, 1)
+        z = complex(1f0, s*t)
+        @test imag(logdet(Diagonal([z, z, complex(-1f0, 2s*t)]))) === -s*Float32(π)
+    end
+end
+
 end # module TestDiagonal

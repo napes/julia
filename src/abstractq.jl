@@ -41,7 +41,8 @@ convert(::Type{AbstractQ{T}}, adjQ::AdjointQ{T}) where {T} = adjQ
 convert(::Type{AbstractQ{T}}, adjQ::AdjointQ) where {T} = convert(AbstractQ{T}, adjQ.Q)'
 
 # ... to matrix
-Matrix{T}(Q::AbstractQ) where {T} = convert(Matrix{T}, Q*I) # generic fallback, yields square matrix
+# The bounds on the result let inference of map(Matrix{T}, x) see the type when it can't see the method
+Matrix{T}(Q::AbstractQ) where {T} = convert(Matrix{T}, Q*I)::Matrix{T} # generic fallback, yields square matrix
 Matrix(Q::AbstractQ{T}) where {T} = Matrix{T}(Q)
 Array{T}(Q::AbstractQ) where {T} = Matrix{T}(Q)
 Array(Q::AbstractQ) = Matrix(Q)
@@ -197,7 +198,7 @@ qsize_check(Q::AbstractQ, P::AbstractQ) =
 (*)(Q::AbstractQ, b::Number) = Q*(b*I)
 function (*)(Q::AbstractQ, J::UniformScaling)
     T = promote_type(eltype(Q), eltype(J))
-    lmul!(convert(AbstractQ{T}, Q), Matrix{T}(J, size(Q)))
+    lmul!(convert(AbstractQ{T}, Q), Matrix{T}(UniformScaling(J.λ), size(Q)))
 end
 function (*)(Q::AbstractQ, B::AbstractVector)
     T = promote_type(eltype(Q), eltype(B))
@@ -213,7 +214,7 @@ end
 (*)(a::Number, Q::AbstractQ) = (a*I)*Q
 function (*)(J::UniformScaling, Q::AbstractQ)
     T = promote_type(eltype(J), eltype(Q))
-    rmul!(Matrix{T}(J, size(Q)), convert(AbstractQ{T}, Q))
+    rmul!(Matrix{T}(UniformScaling(J.λ), size(Q)), convert(AbstractQ{T}, Q))
 end
 function (*)(A::AbstractVector, Q::AbstractQ)
     T = promote_type(eltype(A), eltype(Q))
@@ -331,7 +332,7 @@ QRCompactWYQ{S}(Q::QRCompactWYQ) where {S} = QRCompactWYQ{S}(Q.factors, Q.T)
 
 # override generic square fallback
 Matrix{T}(Q::Union{QRCompactWYQ{S},QRPackedQ{S}}) where {T,S} =
-    convert(Matrix{T}, lmul!(Q, Matrix{S}(I, size(Q, 1), min(size(Q.factors)...))))
+    convert(Matrix{T}, lmul!(Q, Matrix{S}(I, size(Q, 1), min(size(Q.factors)...))))::Matrix{T}
 Matrix(Q::Union{QRCompactWYQ{S},QRPackedQ{S}}) where {S} = Matrix{S}(Q)
 
 convert(::Type{AbstractQ{T}}, Q::QRPackedQ) where {T} = QRPackedQ{T}(Q)
@@ -551,8 +552,8 @@ size(Q::HessenbergQ) = size(Q, 1), size(Q, 2)
 const BlasHessenbergQ{T,sym} = HessenbergQ{T,<:StridedMatrix{T},<:StridedVector{T},sym} where {T<:BlasFloat,sym}
 
 ## reconstruct the original matrix
-Matrix{T}(Q::BlasHessenbergQ{<:BlasFloat,false}) where {T} = convert(Matrix{T}, LAPACK.orghr!(1, size(Q.factors, 1), copy(Q.factors), Q.τ))
-Matrix{T}(Q::BlasHessenbergQ{<:BlasFloat,true}) where {T} = convert(Matrix{T}, LAPACK.orgtr!(Q.uplo, copy(Q.factors), Q.τ))
+Matrix{T}(Q::BlasHessenbergQ{<:BlasFloat,false}) where {T} = convert(Matrix{T}, LAPACK.orghr!(1, size(Q.factors, 1), copy(Q.factors), Q.τ))::Matrix{T}
+Matrix{T}(Q::BlasHessenbergQ{<:BlasFloat,true}) where {T} = convert(Matrix{T}, LAPACK.orgtr!(Q.uplo, copy(Q.factors), Q.τ))::Matrix{T}
 
 lmul!(Q::BlasHessenbergQ{T,false}, X::StridedVecOrMat{T}) where {T<:BlasFloat} =
     LAPACK.ormhr!('L', 'N', 1, size(Q.factors, 1), Q.factors, Q.τ, X)
@@ -663,7 +664,7 @@ LQPackedQ{T}(Q::LQPackedQ) where {T} = LQPackedQ(convert(AbstractMatrix{T}, Q.fa
     convert(AbstractQ{T}, Q),
     false)
 Matrix{T}(Q::LQPackedQ{S}) where {T,S} =
-    convert(Matrix{T}, rmul!(Matrix{S}(I, min(size(Q.factors)...), size(Q, 2)), Q))
+    convert(Matrix{T}, rmul!(Matrix{S}(I, min(size(Q.factors)...), size(Q, 2)), Q))::Matrix{T}
 convert(::Type{AbstractQ{T}}, Q::LQPackedQ) where {T} = LQPackedQ{T}(Q)
 
 # size(Q::LQPackedQ) yields the shape of Q's square form

@@ -4,7 +4,7 @@ module TestSpecial
 
 isdefined(Main, :pruned_old_LA) || @eval Main include("prune_old_LA.jl")
 
-using Test, LinearAlgebra, Random
+using Test, LinearAlgebra, Random, SparseArrays
 using LinearAlgebra: rmul!, BandIndex
 
 const TESTDIR = joinpath(dirname(pathof(LinearAlgebra)), "..", "test")
@@ -808,6 +808,36 @@ Base.setindex!(A::Int32Indexed{<:Any,N}, x, I::Vararg{Int32,N}) where {N} = (A.d
     @test vi[Int32(3)] == 9
 end
 
+@testset "band indices of different widths" begin
+    j = typemax(Int8)
+    i = Int(j) + 1
+    d, e = zeros(Int, i), fill(7, i-1)
+    # Adding one to the narrower index would wrap before the comparison.
+    for make in ((d,e) -> Bidiagonal(d,e,:L), (d,e) -> Bidiagonal(d,e,:U),
+                 (d,e) -> Tridiagonal(e,d,e), SymTridiagonal)
+        A = make(d,e)
+        B = make(Vector{BigInt}(undef, i), Vector{BigInt}(undef, i-1))
+        for (r,c) in ((i,j), (j,i))
+            @test A[r,c] == A[Int(r),Int(c)]
+            @test Base.isstored(A,r,c) == Base.isstored(A,Int(r),Int(c))
+            @test isassigned(B,r,c) == isassigned(B,Int(r),Int(c))
+        end
+    end
+    B = Bidiagonal(d,e,:L)
+    B[i,j] = 11
+    @test e[end] == 11
+end
+
+@testset "bounds of implicit triangular entries" begin
+    for wrap in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular)
+        A = wrap(ones(2,2))
+        for (i,j) in ((3,1), (1,3), (Int8(0),1), (1,Int8(0)), (3,3))
+            @test !isassigned(A,i,j)
+            @test_throws BoundsError Base.isstored(A,i,j)
+        end
+    end
+end
+
 @testset "Partly filled Hermitian and Diagonal algebra" begin
     D = Diagonal([1,2])
     for S in (Symmetric, Hermitian), uplo in (:U, :L)
@@ -899,6 +929,417 @@ end
     ST = SymTridiagonal(dv, ev)
     LinearAlgebra.fillstored!(ST, 2)
     @test ST == diagm(-1=>fill(2, length(ev)), 0=>fill(2, length(dv)), 1=>fill(2, length(ev)))
+end
+
+@testset "Banded matrices of blocks" begin
+    b = [1 2; 3 4]
+    for (d, u) in (([b, 2b, 3b], [4b, 5b]),
+                   ([b, [5;;], 3b, 4b], [[6; 7;;], [8 9], 5b]))
+        l = copy.(transpose.(u))
+        for A in (Diagonal(d), Bidiagonal(d, u, :U), Bidiagonal(d, l, :L),
+                  Tridiagonal(l, d, u), SymTridiagonal(d, u))
+            dense = [A[i, j] for i in axes(A, 1), j in axes(A, 2)]
+            @test Array(A) == dense
+            @test Matrix(A) == dense
+            @test reverse(A) == reverse(dense)
+            @test reverse(A; dims=1) == reverse(dense; dims=1)
+            @test permutedims(A) == permutedims(dense)
+            @test permutedims(A, (2, 1)) == permutedims(dense)
+            @test permutedims(A, (1, 2)) === A
+            for k in -2:2
+                @test triu(A, k) == triu(dense, k)
+                @test tril(A, k) == tril(dense, k)
+                @test triu!(copy(A), k) == triu(dense, k)
+                @test tril!(copy(A), k) == tril(dense, k)
+            end
+            @test A == dense
+        end
+        S = SymTridiagonal(d, u)
+        original = deepcopy(S)
+        R = reverse(S)
+        @test R isa SymTridiagonal
+        @test R[1, 2] == S[end, end-1]
+        @test reverse!(copy(S)) == reverse([S[i, j] for i in axes(S, 1), j in axes(S, 2)])
+        @test reverse!(R) === R
+        @test R == S
+        @test R.ev !== S.ev && R.dv !== S.dv
+        @test S == original
+    end
+end
+
+@testset "Unassigned blocks stay in their bands" begin
+    b = [1 2; 3 4]
+    none(n) = Vector{Matrix{Int}}(undef, n)
+    some(n) = (v = none(n); v[1] = b; v)
+    assigned(v) = [isassigned(v, i) for i in eachindex(v)]
+    for blocks in (none, some)
+        d, u, l = blocks(3), blocks(2), blocks(2)
+        D = Diagonal(d)
+        @test permutedims(D) === permutedims(D, (2, 1)) === D
+        B = permutedims(Bidiagonal(d, u, :U))
+        @test B.uplo == 'L' && B.dv === d && B.ev === u
+        T = permutedims(Tridiagonal(l, d, u))
+        @test T.dl === u && T.d === d && T.du === l
+        S = SymTridiagonal(d, u)
+        P = permutedims(S)
+        @test P isa SymTridiagonal
+        @test assigned(P.dv) == assigned(d) && assigned(P.ev) == assigned(u)
+        @test triu(S, -1) isa Tridiagonal
+        @test tril(S, 1) isa Tridiagonal
+        blocks === some && @test P[1, 2] == S[2, 1] && triu(S, -1)[2, 1] == S[2, 1]
+    end
+end
+
+@testset "permutedims looks at the diagonal blocks first" begin
+    # These bands throw when a missing block is read.
+    b = [1;;]
+    for n in (2, 3, 6)
+        d = sparsevec(1:n, fill(b, n))
+        u = sparsevec(1:n-1, fill(b, n - 1))
+        l = spzeros(Matrix{Int}, n - 1)
+        P = permutedims(Tridiagonal(l, d, u))
+        @test P.dl === u && P.d === d && P.du === l
+    end
+    # An unassigned block in the middle has no shape to transpose.
+    d = Vector{Matrix{Int}}(undef, 3)
+    d[1], d[3] = [1;;], [1 2; 3 4]
+    e = [[1;;], [1;;]]
+    P = permutedims(Tridiagonal(e, d, copy(e)))
+    @test P.dl == e && P.d === d
+end
+
+@testset "permutedims keeps three bands without unequal zero blocks" begin
+    block(i, j) = fill(10i + j, i, j)
+    for sizes in ([1, 2], [1, 2, 1], [2, 2, 2, 2])
+        n = length(sizes)
+        d = [block(sizes[i], sizes[i]) for i in 1:n]
+        u = [block(sizes[i], sizes[i+1]) for i in 1:n-1]
+        l = [block(sizes[i+1], sizes[i]) for i in 1:n-1]
+        for A in (Tridiagonal(l, d, u), SymTridiagonal(d, u))
+            P = permutedims(A)
+            @test typeof(P) == typeof(A)
+            @test P == permutedims([A[i, j] for i in 1:n, j in 1:n])
+        end
+    end
+end
+
+@testset "default band of an empty matrix in triu and tril (Verne #3781)" begin
+    for T in (Int, Float64), A in (Diagonal(T[]), Tridiagonal(T[], T[], T[]), SymTridiagonal(T[], T[]))
+        @test triu(A)::Union{Diagonal{T},Tridiagonal{T}} == zeros(T, 0, 0)
+        @test tril(A)::Union{Diagonal{T},Tridiagonal{T}} == zeros(T, 0, 0)
+        # a band that is asked for is still checked
+        @test_throws ArgumentError triu(A, -1)
+        @test_throws ArgumentError triu(A, 2)
+        @test_throws ArgumentError tril(A, 1)
+        @test_throws ArgumentError tril(A, -2)
+    end
+    @test_throws ArgumentError triu(Diagonal([5]), -1)
+    @test_throws ArgumentError tril(Diagonal([5]), 1)
+end
+
+@testset "empty matrices (Verne #3778)" begin
+    for T in (Float64, ComplexF64, Float32, Int)
+        D, M, v = Diagonal(T[]), zeros(T, 0, 0), T[]
+        S = SymTridiagonal(v, v)
+        for f in (Bidiagonal, Tridiagonal, SymTridiagonal)
+            @test f(D) isa f{T}
+            @test size(f(D)) == (0, 0)
+        end
+        @test lu(D).p == Int[]
+        @test size(lu(D)) == (0, 0)
+        for A in (D, S, Tridiagonal(v, v, v), Bidiagonal(v, v, :U), Symmetric(M), Hermitian(M),
+                  UpperTriangular(M), UnitLowerTriangular(M))
+            @test logdet(A) == 0
+            @test logabsdet(A) == (0, 1)
+            @test tr(A) == 0
+        end
+        @test typeof(logabsdet(D)) == typeof(logabsdet(Diagonal(ones(T, 1))))
+        @test typeof(logdet(D)) == typeof(logdet(Diagonal(ones(T, 1))))
+        for t in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular)
+            @test sqrt(t(M)) isa t
+            @test size(sqrt(t(M))) == (0, 0)
+            T <: AbstractFloat && @test typeof(sqrt(t(M))) == typeof(sqrt(t(ones(T, 1, 1))))
+        end
+        for t in (M -> SymTridiagonal(real(M)), M -> Symmetric(real(M)), Hermitian, UpperTriangular,
+                  LowerTriangular, UnitUpperTriangular, UnitLowerTriangular)
+            A, E = t(M), eigen(t(ones(T, 1, 1)))
+            @test eigvals(A)::typeof(E.values) == []
+            @test size(eigvecs(A)::typeof(E.vectors)) == (0, 0)
+            @test typeof(eigen(A)) == typeof(E)
+        end
+    end
+    S = SymTridiagonal(Float64[], Float64[])
+    @test isempty(eigvals(S, 0.0, 1.0))
+    @test isempty(eigen(S, 0.0, 1.0).values)
+end
+
+@testset "structured outputs and the first write outside the structure" begin
+    A = SymTridiagonal([[1;;]], Matrix{Int}[])
+    @test only(accumulate((n, b) -> n + (b isa Symmetric), A; init=0)) == 1
+    @test only(accumulate(*, Diagonal(["a"]); dims=2)) == "a"
+    # nothing outside the diagonal is needed, and String has no zero
+    for f in (cumprod, sort), dims in 1:2
+        R = f(Diagonal(["a"]); dims)
+        @test R isa (f === sort && dims == 1 ? Matrix{String} : Diagonal{String})
+        @test only(R) == "a"
+    end
+    E = Symmetric(Matrix{Matrix{Int}}(undef, 0, 0))
+    @test cumsum(E; dims=3) isa Symmetric{AbstractMatrix}
+    @test only(sort(Bidiagonal(Any[1], Any[], :U); dims=2)) == 1
+    @test sort(Diagonal([missing, missing]); dims=2) isa Diagonal{Missing}
+    @test sortslices(SymTridiagonal(Missing[], Missing[]); dims=2) isa SymTridiagonal{Missing}
+
+    E = SymTridiagonal(Missing[], Missing[])
+    @test isempty(cumsum(E; dims=1))
+    @test isempty(accumulate(+, E))
+    @test cumsum(SymTridiagonal(Any[], Any[]); dims=1) isa Matrix{Any}
+    H = UpperHessenberg(Any[1 2 3; 4 5 6; 7 8 9])
+    @test cumsum(H; dims=1) == cumsum(Matrix(H); dims=1)
+    H = UpperHessenberg(fill(missing, 3, 3))
+    @test isequal(circshift(H, 1), fill(missing, 3, 3))
+    A = Bidiagonal(collect(1.0:4.0), fill(-0.0, 3), :L)
+    @test isequal(circshift(A, 1), circshift(Matrix(A), 1))
+    @test circshift(A, (1,1)) isa Bidiagonal
+
+    # An implicit block in column one takes its shape from a later diagonal block.
+    D = Diagonal([[2;;], [3;;], [4;;]])
+    @test accumulate(*, D; dims=2) == accumulate(*, Matrix(D); dims=2)
+    S = Symmetric([[i+j 2; 3 4j] for i=1:2, j=1:2])
+    @test accumulate(*, S; dims=2) == accumulate(*, Matrix(S); dims=2)
+    @test circshift(S, 1) == circshift(Matrix(S), 1)
+
+    D = Diagonal([Inf, 2.0])
+    @test isequal(accumulate(*, D; dims=1), accumulate(*, Matrix(D); dims=1))
+    @test isequal(accumulate(*, D; dims=2), accumulate(*, Matrix(D); dims=2))
+
+    # Switching storage must not repeat a call, including the call that triggers it.
+    D = Diagonal([0, 2, 3])
+    for dim in 1:2
+        seen = Tuple{Int,Int}[]
+        plus(a,b) = (push!(seen, (a,b)); a+b)
+        M = accumulate(plus, Matrix(D); dims=dim, init=0)
+        expected = copy(seen)
+        empty!(seen)
+        @test accumulate(plus, D; dims=dim, init=0) == M
+        @test seen == expected
+    end
+    A = Bidiagonal([2, 3], [1], :U)
+    @test sort(A; dims=2) == [1 2; 0 3]
+    @test A == [2 1; 0 3]
+    V = Bidiagonal(view([2, 3], :), view([1], :), :U)
+    R = sort(V; dims=2)
+    @test typeof(R) === typeof(V)
+    @test R == [1 2; 0 3]
+    @test V == A
+    D = Diagonal(1:1)
+    @test typeof(sort(D; dims=2)) === typeof(D)
+    @test isequal(sort(Diagonal([-0.0, 1.0]); dims=2, rev=true), [0.0 -0.0; 1.0 0.0])
+
+    # One dense byte per element would exceed the bound.
+    function compact(f, D)
+        f(D)
+        return (@allocated f(D)) < length(D)
+    end
+    D = Diagonal(zeros(256))
+    M = Diagonal(Union{Missing,Int}[isodd(i) ? missing : i for i in 1:256])
+    @test compact(A -> replace(identity, A), M)
+    @test compact(A -> replace(A, 2 => 4), M)
+    F = Diagonal(Union{Missing,Float64}[isodd(i) ? missing : i for i in 1:256])
+    @test compact(A -> replace(A, 2 => 4), F)
+    @test isequal(replace(F, 0 => 1; count=2), replace(Matrix(F), 0 => 1; count=2))
+    for f in (A -> cumsum(A; dims=1), A -> accumulate(*, A; dims=1),
+              A -> circshift(A, (1,1)), A -> sortslices(A; dims=2), A -> sort(A; dims=2))
+        @test compact(f, D)
+    end
+end
+
+@testset "results that don't fit into the structure (Verne #3777)" begin
+    @testset "blocks and other element types" for uplo in (:U, :L), n in 1:3
+        B = [[i+j 2im; 3 4j] for i in 1:n, j in 1:n]
+        for S in (Symmetric(B, uplo), Hermitian(B, uplo))
+            @test rot180(S) == reverse(S) == reverse(S; dims=(1, 2)) == reverse(Matrix(S))
+        end
+    end
+    @test replace(UnitUpperTriangular([1 2; 3 4]), 0 => nothing) == [1 2; nothing 1]
+    # what fits stays structured
+    for T in (Real, Number, Union{Missing,Int})
+        D = Diagonal(T[1,2,3])
+        @test replace(D, 1 => 2) isa typeof(D)
+        @test replace(D, 0 => 1; count=1) == replace(Matrix(D), 0 => 1; count=1)
+        for A in (UpperTriangular(Matrix(D)), UnitLowerTriangular(Matrix(D)), UpperHessenberg(Matrix(D)))
+            @test replace(identity, A) isa typeof(A)
+            @test replace(A, 1 => 2) == replace(Matrix(A), 1 => 2)
+        end
+    end
+    @test replace(UnitUpperTriangular([1 2; 3 4]), 5 => missing) isa UnitUpperTriangular{Union{Missing,Int}}
+    @test reverse(Symmetric([1 2; 2 3]); dims=())::Symmetric == [1 2; 2 3]
+    @test rot180(UpperHessenberg([1 2; 3 4]))::UpperHessenberg == [4 3; 2 1]
+    @test rot180(UpperTriangular([1 2; 3 4]))::LowerTriangular == [4 0; 2 1]
+    for T in (UpperTriangular, LowerTriangular), f in (rot180, A -> rotl90(A, 2))
+        @test f(T([1 0; 0 2]))::T == [2 0; 0 1]
+    end
+    @test reverse(UpperTriangular([1 0; 0 2]); dims=(1, 2))::UpperTriangular == [2 0; 0 1]
+    @test rot180(Diagonal(1:2))::Diagonal{Int,Vector{Int}} == [2 0; 0 1]
+    @test replace(SymTridiagonal(Int[], Int[]), 1 => missing) isa SymTridiagonal{Union{Missing,Int}}
+    B = [4 -1 0; 2 0 3; 5 1 1]
+    mats(B) = (Diagonal(B), Bidiagonal(B, :U), Bidiagonal(B, :L), Tridiagonal(B),
+        SymTridiagonal(diag(B), diag(B, 1)), UpperTriangular(B), LowerTriangular(B),
+        UnitUpperTriangular(B), UnitLowerTriangular(B), UpperHessenberg(B),
+        Symmetric(B), Symmetric(B, :L), Hermitian(B), Hermitian(complex.(B, triu(B, 1))),
+        UpperTriangular(Diagonal(B)))
+    fs = (A -> circshift(A, 1), A -> circshift(A, (1, 1)), A -> circshift(A, (0, -1)),
+        A -> circshift(A, 0x01), A -> circshift(A, 0), A -> circshift(A, (3, -3)), A -> circshift(A, [1, 2]),
+        rot180, A -> rot180(A, 3), A -> rotl90(A, 2),
+        A -> replace(x -> x + 1, A), A -> replace(x -> 2x, A), A -> replace(A, 0 => 9),
+        A -> replace(A, 4 => 9), A -> replace(A, 0 => 9; count=1), A -> replace(x -> x + 1, A; count=2),
+        A -> replace(A, 0 => missing), A -> replace(A, 4 => 1.5), A -> replace(A, 0 => "a"),
+        A -> sortslices(A; dims=1, by=x -> abs.(x)), A -> sortslices(A; dims=2, by=x -> abs.(x), rev=true),
+        A -> sort(A; dims=2, by=abs), A -> sort(A; dims=2, by=abs, rev=true), A -> sort(A; dims=1, by=abs),
+        A -> reverse(A; dims=(1, 2)), A -> reverse(A; dims=(2, 1)), A -> reverse(A; dims=(1,)),
+        A -> reverse(A; dims=2), A -> reverse(A; dims=()),
+        A -> cumsum(A; dims=1), A -> cumsum(A; dims=2), A -> cumprod(A; dims=1),
+        A -> accumulate(+, A; dims=2, init=1), A -> accumulate(+, A))
+    for n in 0:3, A in mats(B[1:n, 1:n]), f in fs
+        M = f(Matrix(A))
+        R = f(A)
+        @test size(R) == size(M) && all(splat(isequal), zip(R, M))
+        @test eltype(R) == eltype(M)
+    end
+    # the structure stays where the result has it
+    for A in mats(B)
+        t = Base.typename(typeof(A)).wrapper
+        @test circshift(A, 0) isa t
+        @test circshift(A, (3, -3)) isa t
+        A isa Union{SymTridiagonal,Symmetric,Hermitian} && continue
+        @test replace(identity, A) isa t
+        @test replace(A, 4 => 9) isa t
+        A isa Union{UnitUpperTriangular,UnitLowerTriangular} || @test replace(x -> 2x, A) isa t
+    end
+    @test cumsum(UpperTriangular(B); dims=2) isa UpperTriangular
+    @test cumsum(LowerTriangular(B); dims=1) isa LowerTriangular
+    @test rot180(Diagonal(B)) isa Diagonal
+    @test rot180(UpperTriangular(B)) isa LowerTriangular
+    @test sort(Diagonal([0, 0]); dims=2) isa Diagonal
+    # one call for each element, in order
+    for A in (Diagonal([1, 2, 3]), Symmetric(B), UpperTriangular(B)), n in (1, 4, typemax(Int))
+        seen = Int[]
+        replace(x -> (push!(seen, x); x + 1), A; count=n)
+        seen2 = Int[]
+        replace(x -> (push!(seen2, x); x + 1), Matrix(A); count=n)
+        @test seen == seen2
+    end
+    # sorting doesn't write into the matrix
+    D = Diagonal([-1])
+    @test sort(D; dims=2, rev=true) == D
+    @test_throws ArgumentError replace!(x -> x + 1, Diagonal([1, 2]))
+    # blocks
+    D = Diagonal([[1 2; 3 4], [5 6; 7 8]])
+    @test circshift(D, 1) == circshift(Matrix(D), 1)
+    @test replace(x -> 2x, D) == 2 * D
+    @test replace(x -> 2x, D) isa Diagonal
+    @test replace(x -> x .+ 1, D) == map(x -> x .+ 1, Matrix(D))
+end
+
+@testset "conversions of matrices with ranges and views as bands" begin
+    v = [2.0, 3.0, 4.0]
+    for d in (1:3, 1.0:3.0, Base.OneTo(3), view(v, 1:3), view(v, 3:-1:1), view(v, 1:1), 1:0)
+        D = Diagonal(d)
+        for T in (Bidiagonal, SymTridiagonal, Tridiagonal)
+            @test T(D)::T == D
+            @test convert(T, D)::T == D
+        end
+        isempty(d) && continue
+        F = lu(D)
+        @test F.L * F.U ≈ D
+        @test eigvals(SymTridiagonal(D)) ≈ sort(d)
+    end
+    for (dv, ev) in ((1:3, 1:2), (view(v, 1:3), view(v, 1:2))), uplo in (:U, :L)
+        B = Bidiagonal(dv, ev, uplo)
+        @test Tridiagonal(B)::Tridiagonal == B
+        @test B + Tridiagonal(B) == 2 * Matrix(B)
+        F = lu(B)
+        @test F.P' * F.L * F.U ≈ B
+    end
+    # vectors are used as they are
+    D = Diagonal(v)
+    @test Tridiagonal(D).d === SymTridiagonal(D).dv === Bidiagonal(D).dv === v
+end
+
+@testset "inferred type of a structured result, and rot180 of a range" begin
+    f(D) = accumulate(*, D; dims=1)
+    @test !(Nothing <: Base.infer_return_type(f, Tuple{Diagonal{Float64, Vector{Float64}}}))
+    # the promoted type isn't asked for at run time
+    A = Bidiagonal([1.0], Float64[], :L)
+    f(A)
+    @test (@allocated f(A)) < 1000
+    B = rot180(Diagonal(1:3))
+    @test B isa Diagonal{Int, Vector{Int}}
+    B[1, 1] = 99
+    @test B[1, 1] == 99
+    T = Tridiagonal(1:2, 1:3, 4:5)
+    for A in (T, SymTridiagonal(1:3, 4:5), Bidiagonal(1:3, 4:5, :U), Bidiagonal(1:3, 4:5, :L),
+              Symmetric(T), Hermitian(T, :L), Symmetric(Diagonal(1:3)), Hermitian(Bidiagonal(1:3, 4:5, :L), :L))
+        for B in (rot180(A), rot180(A, 1), rot180(A, -3))
+            @test B == rot180(Matrix(A))
+            B[1, 1] = 99
+            @test B[1, 1] == 99
+        end
+    end
+    @test rot180(T) isa Tridiagonal{Int, Vector{Int}}
+end
+
+@testset "replace doesn't build a dense matrix for numbers of an abstract type" begin
+    for T in (Union{Missing, Float64}, Real, Number)
+        D = Diagonal(T[zeros(512)...])
+        g(D) = replace(D, 1.0 => 2.0)
+        @test g(D) == D
+        @test g(D) isa Diagonal
+        # a Real is boxed for each call of the function, as before
+        T >: Missing && @test (@allocated g(D)) < 512^2
+    end
+    @test isequal(replace(Diagonal(Union{Missing, Float64}[1, missing]), missing => 3.0), Diagonal([1.0, 3.0]))
+end
+
+@testset "type of a solve with a sparse vector, and with missing allowed" begin
+    M = Union{Missing, Int64}
+    # the second one's sum of squares doesn't fit in an Int64
+    for a in (M[2, 0, 4], M[2^40, 0, 4]), b in ([2 1; 0 1; 4 1], M[2 1; 0 1; 4 1], UInt64[2 1; 0 1; 4 1], Float16[2 1; 0 1; 4 1])
+        F = float(promote_type(Int64, nonmissingtype(eltype(b))))
+        x = a \ b
+        @test x isa Adjoint{F, Vector{F}}
+        @test sparse(a) \ b isa Adjoint{F, Vector{F}}
+        y = @inferred sparse(a) \ sparse(b)
+        @test y isa Adjoint{Union{Missing, F}, <:SparseVector}
+        @test y == x
+        z = @inferred sparse(collect(Int64, a)) \ sparse(convert(Matrix{Union{Missing, nonmissingtype(eltype(b))}}, b))
+        @test z isa Transpose{Union{Missing, F}, <:SparseVector}
+    end
+    # no integer overflows with 2^30, and one does with 2^40
+    for a in (sparse([2^30, 0]), sparse([2^40, 0])), B in (2^30 .* [1 0 1; 0 1 1], [1 0 1; 0 1 1])
+        x = Array(a) \ B
+        for b in (view(B, :, [1, 3]), adjoint(complex.(copy(B'))))
+            y = @inferred a \ b
+            @test y isa Transpose{<:Any, <:SparseVector}
+            @test y == (size(b, 2) == 2 ? x[:, [1, 3]] : x)
+        end
+        @test (@inferred a \ B) isa Transpose{Float64, Vector{Float64}}
+    end
+end
+
+@testset "issue #1866" begin
+    d = Int8[100, 110, 120]
+    e = Int8[40, 50]
+    for A in (Bidiagonal(d, e, :U), Bidiagonal(d, e, :L),
+              Tridiagonal(UInt8[1, 2], UInt8[255, 255, 255], UInt8[3, 4]),
+              SymTridiagonal(d, e))
+        M = Matrix(A)
+        for dim in 1:2
+            actual = sum(A; dims=dim)
+            expected = sum(M; dims=dim)
+            @test actual == expected
+            @test eltype(actual) == eltype(expected)
+        end
+    end
 end
 
 end # module TestSpecial

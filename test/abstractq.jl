@@ -186,4 +186,12 @@ end
     end
 end
 
+@testset "the type of Matrix{T}(x) is known if that of x isn't" begin
+    Qs = (LinearAlgebra.AbstractQ, LinearAlgebra.QRCompactWYQ, LinearAlgebra.QRPackedQ, LinearAlgebra.LQPackedQ,
+        LinearAlgebra.HessenbergQ, UpperHessenberg)
+    for T in (Int, Float64), Q in Qs
+        @test Base.infer_return_type(Matrix{T}, Tuple{Q}) == Matrix{T}
+    end
+end
+
 end # module

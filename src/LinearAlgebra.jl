@@ -759,6 +759,7 @@ function ldiv(F::Factorization, B::AbstractVecOrMat)
     # is larger than the right hand side so we use size(F, 2).
     TBB = typeof(zero(eltype(B)) / oneunit(eltype(F)))
     BB = _zeros(TBB, B, F)
+    B = B
 
     if n > size(B, 1)
         # Underdetermined

@@ -465,14 +465,21 @@ Broadcast.broadcast_preserving_zero_d(f, tvs::Union{Number,Adjoint{<:Any,<:Trans
 
 ### reductions
 # faster to sum the Array than to work through the wrapper (but only in commutative reduction ops as in Base/permuteddimsarray.jl)
-Base._mapreduce_dim(f, op::CommutativeOps, init::Base._InitialValue, A::Transpose, dims::Colon) =
+# Keep the original function and element type for empty reductions.
+# The composition with transpose or adjoint has no empty reduction rule.
+# Specialize on the mapper to keep nonempty sums unboxed.
+Base._mapreduce_dim(f::F, op::CommutativeOps, init::Base._InitialValue, A::Transpose, dims::Colon) where {F} =
+    isempty(parent(A)) ? Base.mapreduce_empty_iter(f, op, A, Base.IteratorEltype(A)) :
     Base._mapreduce_dim(f∘transpose, op, init, parent(A), dims)
-Base._mapreduce_dim(f, op::CommutativeOps, init::Base._InitialValue, A::Adjoint, dims::Colon) =
+Base._mapreduce_dim(f::F, op::CommutativeOps, init::Base._InitialValue, A::Adjoint, dims::Colon) where {F} =
+    isempty(parent(A)) ? Base.mapreduce_empty_iter(f, op, A, Base.IteratorEltype(A)) :
     Base._mapreduce_dim(f∘adjoint, op, init, parent(A), dims)
 # in prod, use fast path only in the commutative case to avoid surprises
-Base._mapreduce_dim(f::typeof(identity), op::Union{typeof(*),typeof(Base.mul_prod)}, init::Base._InitialValue, A::Transpose{<:Union{Real,Complex}}, dims::Colon) =
+@inline Base._mapreduce_dim(f::typeof(identity), op::Union{typeof(*),typeof(Base.mul_prod)}, init::Base._InitialValue, A::Transpose{<:Union{Real,Complex}}, dims::Colon) =
+    isempty(parent(A)) ? Base.mapreduce_empty_iter(f, op, A, Base.IteratorEltype(A)) :
     Base._mapreduce_dim(f∘transpose, op, init, parent(A), dims)
-Base._mapreduce_dim(f::typeof(identity), op::Union{typeof(*),typeof(Base.mul_prod)}, init::Base._InitialValue, A::Adjoint{<:Union{Real,Complex}}, dims::Colon) =
+@inline Base._mapreduce_dim(f::typeof(identity), op::Union{typeof(*),typeof(Base.mul_prod)}, init::Base._InitialValue, A::Adjoint{<:Union{Real,Complex}}, dims::Colon) =
+    isempty(parent(A)) ? Base.mapreduce_empty_iter(f, op, A, Base.IteratorEltype(A)) :
     Base._mapreduce_dim(f∘adjoint, op, init, parent(A), dims)
 # count allows for optimization only if the parent array has Bool eltype
 Base._count(::typeof(identity), A::Transpose{Bool}, ::Colon, init) = Base._count(identity, parent(A), :, init)
@@ -580,12 +587,17 @@ Compute `vec(adjoint(A))`, but avoid an allocating reshape if possible
 _vecadjoint(A::AbstractVector) = vec(adjoint(A))
 _vecadjoint(A::Base.ReshapedArray{<:Any,1,<:AdjointAbsVec}) = adjoint(parent(A))
 
-diagview(A::TransposeAbsMat, k::Integer = 0) = _vectranspose(diagview(parent(A), -k))
-diagview(A::AdjointAbsMat, k::Integer = 0) = _vecadjoint(diagview(parent(A), -k))
+# Keep the original unsigned index type if the two offsets both give
+# an empty diagonal. Otherwise negate in a type that can hold the result.
+_opposite_diag(A, k::Integer) = _opposite_band(k)
+_opposite_diag(A, k::Unsigned) =
+    iszero(k) || isempty(A) || (k >= size(A,2) && -k >= size(A,1)) ? -k : _opposite_band(k)
+diagview(A::TransposeAbsMat, k::Integer = 0) = _vectranspose(diagview(parent(A), _opposite_diag(A, k)))
+diagview(A::AdjointAbsMat, k::Integer = 0) = _vecadjoint(diagview(parent(A), _opposite_diag(A, k)))
 
 # triu and tril
-triu!(A::AdjOrTransAbsMat, k::Integer = 0) = wrapperop(A)(tril!(parent(A), -k))
-tril!(A::AdjOrTransAbsMat, k::Integer = 0) = wrapperop(A)(triu!(parent(A), -k))
+triu!(A::AdjOrTransAbsMat, k::Integer = 0) = wrapperop(A)(tril!(parent(A), _opposite_band(k)))
+tril!(A::AdjOrTransAbsMat, k::Integer = 0) = wrapperop(A)(triu!(parent(A), _opposite_band(k)))
 
 function fillstored!(A::AdjOrTransAbsMat, v)
     fillstored!(parent(A), wrapperop(A)(v))

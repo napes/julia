@@ -223,6 +223,18 @@ end
 end
 
 @test_throws DomainError logdet(bunchkaufman([-1 -1; -1 1]))
+
+@testset "logabsdet where the determinant of a block is too large or too small" begin
+    @testset for T in (Float32, Float64, ComplexF32, ComplexF64), W in (Symmetric, Hermitian), uplo in (:U, :L)
+        S = T[1 2 0; 2 1 0; 0 0 3]
+        for x in (sqrt(floatmax(real(T))), 4sqrt(floatmin(real(T))) / 64, floatmin(real(T)))
+            l, s = logabsdet(W(S * x, uplo))
+            @test l ≈ log(9) + 3log(x)
+            @test s == -1
+            @test logdet(W(-S * x, uplo)) ≈ log(9) + 3log(x)
+        end
+    end
+end
 @test logabsdet(bunchkaufman([8 4; 4 2]; check = false))[1] == -Inf
 
 @testset "0x0 matrix" begin

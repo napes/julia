@@ -117,6 +117,14 @@ haszero(::Type{T}) where {T<:Number} = isconcretetype(T)
 haszero(::Type{Union{Missing,T}}) where {T<:Number} = haszero(T)
 @propagate_inbounds _zero(M::AbstractArray{T}, inds...) where {T} = haszero(T) ? zero(T) : zero(M[inds...])
 
+# A view can have unsigned dimensions. Convert them before negating the row count.
+function _clamp_band(M::AbstractMatrix, k::Integer)
+    m, n = Int.(size(M))
+    return k <= -m ? -m : k >= n ? n : convert(Int, k)
+end
+
+@propagate_inbounds _zero_entry!(M, i, j) = (M[i,j] = _zero(M, i, j))
+
 """
     triu!(M, k::Integer)
 
@@ -144,10 +152,11 @@ julia> triu!(M, 1)
 """
 function triu!(M::AbstractMatrix, k::Integer)
     require_one_based_indexing(M)
-    m, n = size(M)
+    m, n = Int.(size(M))
+    k = _clamp_band(M, k)
     for j in 1:min(n, m + k)
         for i in max(1, j - k + 1):m
-            @inbounds M[i,j] = _zero(M, i,j)
+            @inbounds _zero_entry!(M, i, j)
         end
     end
     M
@@ -182,10 +191,11 @@ julia> tril!(M, 2)
 """
 function tril!(M::AbstractMatrix, k::Integer)
     require_one_based_indexing(M)
-    m, n = size(M)
+    m, n = Int.(size(M))
+    k = _clamp_band(M, k)
     for j in max(1, k + 1):n
         for i in 1:min(j - k - 1, m)
-            @inbounds M[i,j] = _zero(M, i,j)
+            @inbounds _zero_entry!(M, i, j)
         end
     end
     M
@@ -283,16 +293,49 @@ end
 
 diagind(A::AbstractMatrix, indexstyle::IndexStyle) = diagind(A, 0, indexstyle)
 
-function diagind(::IndexCartesian, m::Integer, n::Integer, k::Integer=0)
-    Cstart = CartesianIndex(1 + max(0,-k), 1 + max(0,k))
-    Cstep = CartesianIndex(1, 1)
-    length = max(0, k <= 0 ? min(m+k, n) : min(m, n-k))
-    StepRangeLen(Cstart, Cstep, length)
+# The number -k of the band k in the transposed matrix, as -0x01 == 0xff and
+# -typemin(Int8) == typemin(Int8)
+_opposite_band(k::Integer) = -_signed_band(k)
+_opposite_band(k::Union{Int,Int64,Int128}) = -max(k, -typemax(k))
+_signed_band(k::Integer) = k
+_signed_band(k::Union{Int8,Int16,Int32}) = Int(k)
+_signed_band(k::Unsigned) = Int(min(k, typemax(Int)))
+
+function _diaglen(m, n, k)
+    if k <= 0
+        rows = m + k
+        # With unsigned dimensions, subtracting too many rows can wrap.
+        len = max(0, min(rows, n))
+        return rows > m ? zero(len) : len
+    end
+    # Test the original offset because n-k can wrap for unsigned bands.
+    len = max(0, min(m, n-k))
+    return k > n ? zero(len) : len
 end
 
-diagind(::IndexLinear, m::Integer, n::Integer, k::Integer=0) =
-    k <= 0 ? range(1-k, step=m+1, length=min(m+k, n)) : range(k*m+1, step=m+1, length=min(m, n-k))
+function diagind(::IndexCartesian, m::Integer, n::Integer, k::Integer=0)
+    len = _diaglen(m, n, k)
+    # An empty diagonal may start outside the range of Int.
+    if iszero(len) && !(-typemax(Int) < k < typemax(Int))
+        k = 0
+    end
+    Cstart = CartesianIndex(1 + max(0,_opposite_band(k)), 1 + max(0,k))
+    Cstep = CartesianIndex(1, 1)
+    StepRangeLen(Cstart, Cstep, len)
+end
+
+function diagind(::IndexLinear, m::Integer, n::Integer, k::Integer=0)
+    len = _diaglen(m, n, k)
+    start = k <= 0 ? 1-k : k*m+1
+    # An unrepresentable first index can overflow the stop of an empty range.
+    if iszero(len) && start < 1
+        start = one(start)
+    end
+    return range(start, step=m+1, length=len)
+end
 diagind(m::Integer, n::Integer, k::Integer=0) = diagind(IndexLinear(), m, n, k)
+# Reshaped reinterpreted arrays use a specialized Cartesian index style.
+diagind(::Base.IndexSCartesian2, m::Integer, n::Integer, k::Integer=0) = diagind(IndexCartesian(), m, n, k)
 
 """
     diag(M, k::Integer=0)
@@ -347,7 +390,14 @@ julia> diagview(A, 1)
  6
 ```
 """
-diagview(A::AbstractMatrix, k::Integer=0) = @view A[diagind(A, k, IndexStyle(A))]
+function diagview(A::AbstractMatrix, k::Integer=0)
+    r = diagind(A, k, IndexStyle(A))
+    # The offset in a view has to fit in an Int even for an empty view.
+    if isempty(r) && first(r) isa Integer && first(r) > typemax(Int)
+        r = range(one(first(r)), step=step(r), length=length(r))
+    end
+    return @view A[r]
+end
 
 """
     diagm(kv::Pair{<:Integer,<:AbstractVector}...)
@@ -605,7 +655,7 @@ function schurpow(A::AbstractMatrix, p)
             # special case: A^0.5 === sqrt(A)
             retmat = retmat * sqrt(cA)
         else
-            retmat = retmat * powm!(UpperTriangular(copy(cA)), real(p - floor(p)))
+            retmat = retmat * powm!(UpperTriangular(copy_similar(cA, eltype(cA))), real(p - floor(p)))
         end
     else
         S, Q, d = Schur{Complex}(schur(A))
@@ -1130,8 +1180,11 @@ cbrt(A::TransposeAbsMat) = transpose(cbrt(parent(A)))
 
 function applydiagonal(f, A)
     dinv = f(Diagonal(A))
-    copyto!(similar(A, eltype(dinv)), dinv)
+    T = eltype(dinv)
+    copyto!(_refuses_diagonal(A, dinv) ? similar(A, T, size(A)) : similar(A, T), dinv)
 end
+# whether a matrix like A can't be set to D
+_refuses_diagonal(A, D) = false
 
 function inv(A::StridedMatrix{T}) where T
     checksquare(A)
@@ -1417,6 +1470,20 @@ function _subadd!!(X::StridedMatrix, Y::StridedMatrix)
 end
 _subadd!!(X, Y) = X - Y, X + Y
 
+# The square root of S2 = I - V^2 for asin, acos and asinh, which needs to commute with V.
+# If v and -v are eigenvalues of V with v^2 > 1, then S2 has the negative eigenvalue 1 - v^2 twice,
+# and rounding may put them on two sides of the branch cut. I - V and I + V keep them apart.
+function _commuting_sqrt(S2, V) # both UpperTriangular, which triangular.jl defines after this file
+    S = sqrt(S2)
+    d = diagview(S)
+    tol = sqrt(eps(real(float(eltype(S)))))
+    if any(j -> any(i -> abs(d[i] + d[j]) <= tol * abs(d[j]), 1:j-1), eachindex(d)) &&
+            !(norm(S * V - V * S) <= tol * norm(S) * norm(V))
+        return sqrt(I - V) * sqrt(I + V)
+    end
+    return S
+end
+
 """
     acos(A::AbstractMatrix)
 
@@ -1449,7 +1516,7 @@ function acos(A::AbstractMatrix)
     end
     SchurF = Schur{Complex}(schur(A))
     U = UpperTriangular(SchurF.T)
-    R = triu!(parent(-im * log(U + im * sqrt(I - U^2))))
+    R = triu!(parent(-im * log(U + im * _commuting_sqrt(I - U^2, U))))
     return SchurF.Z * R * SchurF.Z'
 end
 
@@ -1487,7 +1554,7 @@ function asin(A::AbstractMatrix)
     end
     SchurF = Schur{Complex}(schur(A))
     U = UpperTriangular(SchurF.T)
-    R = triu!(parent(-im * log(im * U + sqrt(I - U^2))))
+    R = triu!(parent(-im * log(im * U + _commuting_sqrt(I - U^2, U))))
     return SchurF.Z * R * SchurF.Z'
 end
 
@@ -1519,14 +1586,37 @@ function atan(A::AbstractMatrix)
         return copytri_maybe_inplace(P, 'U', true)
     end
     SchurF = Schur{Complex}(schur(A))
-    U = im * UpperTriangular(SchurF.T)
-    R = triu!(parent(log((I + U) / (I - U)) / 2im))
-    retmat = SchurF.Z * R * SchurF.Z'
-    if eltype(A) <: Real
-        return real(retmat)
-    else
-        return retmat
+    return _real_for_real(_atan_schur, A, SchurF) do X
+        # For a wrong X both can be so large that S ≈ A * C says nothing.
+        S, C = sincos(X)
+        all(isfinite, C) || return false
+        F = lu(C, check=false)
+        return issuccess(F) && S / F ≈ A
     end
+end
+function _atan_schur(SchurF, T)
+    U = im * UpperTriangular(T)
+    R = triu!(parent(log((I + U) / (I - U)) / 2im))
+    return SchurF.Z * R * SchurF.Z'
+end
+
+# atan and asinh of a real matrix. Eigenvalues ±b*im with b > 1 lie on the branch cut, and rounding puts
+# each one on either side. The result is real only if the values for them are conjugates, as they are if
+# both eigenvalues are on the right side of the imaginary axis.
+function _real_for_real(isright, f, A, SchurF)
+    X = f(SchurF, SchurF.T)
+    eltype(A) <: Real || return X
+    e = eps(real(eltype(X)))
+    cut(z) = abs(real(z)) <= sqrt(e) * abs(z) && abs(imag(z)) > 1 - sqrt(e)
+    if any(cut, SchurF.values) && !(all(isfinite, X) && isright(real(X)))
+        T = copy(SchurF.T)
+        for i in axes(T, 1)
+            z = T[i, i]
+            cut(z) && (T[i, i] = complex(max(abs(real(z)), e * abs(z)), imag(z)))
+        end
+        X = f(SchurF, T)
+    end
+    return real(X)
 end
 
 """
@@ -1569,14 +1659,12 @@ function asinh(A::AbstractMatrix)
         return copytri_maybe_inplace(P, 'U', true)
     end
     SchurF = Schur{Complex}(schur(A))
-    U = UpperTriangular(SchurF.T)
-    R = triu!(parent(log(U + sqrt(I + U^2))))
-    retmat = SchurF.Z * R * SchurF.Z'
-    if eltype(A) <: Real
-        return real(retmat)
-    else
-        return retmat
-    end
+    return _real_for_real(X -> sinh(X) ≈ A, _asinh_schur, A, SchurF)
+end
+function _asinh_schur(SchurF, T)
+    U = UpperTriangular(T)
+    R = triu!(parent(log(U + _commuting_sqrt(I + U^2, im * U))))
+    return SchurF.Z * R * SchurF.Z'
 end
 
 """
@@ -1656,7 +1744,7 @@ of multiple systems. For example: `A=factorize(A); x=A\\b; y=A\\C`.
 | Bidiagonal                 | Bidiagonal                                 |
 | UniformScaling             | UniformScaling                             |
 | Tridiagonal                | LU (see [`lu`](@ref))                      |
-| Symmetric real tridiagonal | LDLt (see [`ldlt`](@ref))                  |
+| Symmetric real tridiagonal | LDLt (see [`ldlt`](@ref)), or LU if it needs pivoting |
 | General square             | LU (see [`lu`](@ref))                      |
 | General non-square         | QR (see [`qr`](@ref))                      |
 
@@ -1854,10 +1942,11 @@ function pinv(A::AbstractMatrix{T}; atol::Number=zero(real(T)), rtol::Real = (ep
     end
     if isdiag(A)
         dA = diagview(A)
-        maxabsA = maximum(abs, dA)
+        absA = _absfor(rtol, atol)
+        maxabsA = _maxabs(absA, dA)
         tol = max(rtol * maxabsA, atol)
         B = fill!(similar(A, Tout, (n, m)), zero(Tout))
-        diagview(B) .= (x -> abs(x) > tol ? pinv(x) : zero(Tout)).(dA)
+        diagview(B) .= (x -> absA(x) > tol ? pinv(x) : zero(Tout)).(dA)
         return B
     end
     SVD         = svd(A)
@@ -1868,6 +1957,20 @@ function pinv(A::AbstractMatrix{T}; atol::Number=zero(real(T)), rtol::Real = (ep
     Sinv[index] .= pinv.(view(SVD.S, index))
     return SVD.Vt' * (Diagonal(Sinv) * SVD.U')
 end
+# `abs(typemin(Int8))` is negative. The maximum of integers is a `BigInt`, as its product with
+# a tolerance of Base's types must neither wrap around nor be rounded to `Inf`. A package's
+# type may not know `BigInt` or `Int128`, so it meets the integers in their own size.
+const _BaseTolerance = Union{Base.IEEEFloat, BigFloat, Bool, Base.BitInteger, BigInt,
+    Rational{<:Union{Bool, Base.BitInteger, BigInt}}, Irrational}
+_exactabs(x) = abs(x)
+_exactabs(x::Base.BitInteger) = abs(Int128(x))
+_exactabs(x::Union{Int128,UInt128}) = abs(big(x))
+_absfor(::_BaseTolerance...) = _exactabs
+_absfor(::Number...) = _ownabs
+_maxabs(f, v) = maximum(f, v)
+_maxabs(::typeof(_exactabs), v) = (m = maximum(_exactabs, v); m isa Int128 ? big(m) : m)
+_ownabs(x) = abs(x)
+_ownabs(x::Base.BitSigned) = (a = abs(x); a < 0 ? unsigned(a) : a)
 function pinv(x::Number)
     xi = inv(x)
     return ifelse(isfinite(xi), xi, zero(xi))
@@ -2014,15 +2117,25 @@ function sylvester(A::AbstractMatrix{T}, B::AbstractMatrix{T}, C::AbstractMatrix
     rmul!(QA * Y * QB', inv(scale))
 end
 
+# a power of two that brings the largest coefficient near 1: the products below would be too large or too
+# small for their type, though the solution isn't
+function _sylvester_scale(ms::AbstractFloat...)
+    m = max(map(abs, ms)...)
+    return iszero(m) || !isfinite(m) ? one(m) : ldexp(one(m), -max(exponent(m), exponent(floatmin(m))))
+end
+_sylvester_scale(ms...) = true
+
 Base.@propagate_inbounds function _sylvester_2x1!(A, B, C)
     b = B[1]
     a21, a12 = A[2, 1], A[1, 2]
     m11 = b + A[1, 1]
     m22 = b + A[2, 2]
-    d = m11 * m22 - a12 * a21
+    s = _sylvester_scale(m11, m22, a12, a21)
+    n11, n22, n12, n21 = s * m11, s * m22, s * a12, s * a21
+    d = m11 * n22 - a12 * n21
     c1, c2 = C
-    C[1] = (a12 * c2 - m22 * c1) / d
-    C[2] = (a21 * c1 - m11 * c2) / d
+    C[1] = (n12 * c2 - n22 * c1) / d
+    C[2] = (n21 * c1 - n11 * c2) / d
     return C
 end
 Base.@propagate_inbounds function _sylvester_1x2!(A, B, C)
@@ -2030,10 +2143,12 @@ Base.@propagate_inbounds function _sylvester_1x2!(A, B, C)
     b21, b12 = B[2, 1], B[1, 2]
     m11 = a + B[1, 1]
     m22 = a + B[2, 2]
-    d = m11 * m22 - b21 * b12
+    s = _sylvester_scale(m11, m22, b12, b21)
+    n11, n22, n12, n21 = s * m11, s * m22, s * b12, s * b21
+    d = m11 * n22 - b21 * n12
     c1, c2 = C
-    C[1] = (b21 * c2 - m22 * c1) / d
-    C[2] = (b12 * c1 - m11 * c2) / d
+    C[1] = (n21 * c2 - n22 * c1) / d
+    C[2] = (n12 * c1 - n11 * c2) / d
     return C
 end
 function _sylvester_2x2!(A, B, C)

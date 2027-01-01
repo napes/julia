@@ -128,7 +128,7 @@ _offdiagind(uplo) = uplo == 'U' ? 1 : -1
     @boundscheck checkbounds(Bool, A, i, j) || return false
     if i == j
         return @inbounds isassigned(A.dv, i)
-    elseif i == j - oftype(j, _offdiagind(A.uplo))
+    elseif j - i == _offdiagind(A.uplo)
         return @inbounds isassigned(A.ev, A.uplo == 'U' ? i : j)
     else
         return true
@@ -139,7 +139,7 @@ end
     @boundscheck checkbounds(A, i, j)
     if i == j
         return @inbounds Base.isstored(A.dv, i)
-    elseif i == j - oftype(j, _offdiagind(A.uplo))
+    elseif j - i == _offdiagind(A.uplo)
         return @inbounds Base.isstored(A.ev, A.uplo == 'U' ? i : j)
     else
         return false
@@ -150,7 +150,7 @@ end
     @boundscheck checkbounds(A, i, j)
     if i == j
         return @inbounds A.dv[i]
-    elseif i == j - oftype(j, _offdiagind(A.uplo))
+    elseif j - i == _offdiagind(A.uplo)
         return @inbounds A.ev[A.uplo == 'U' ? i : j]
     else
         return diagzero(A, i, j)
@@ -173,7 +173,7 @@ end
     @boundscheck checkbounds(A, i, j)
     if i == j
         @inbounds A.dv[i] = x
-    elseif i == j - oftype(j, _offdiagind(A.uplo))
+    elseif j - i == _offdiagind(A.uplo)
         @inbounds A.ev[A.uplo == 'U' ? i : j] = x
     elseif !iszero(x)
         throw(ArgumentError(LazyString(lazy"cannot set entry ($i, $j) off the ",
@@ -225,8 +225,6 @@ function Matrix{T}(A::Bidiagonal) where T
     end
     return B
 end
-Matrix(A::Bidiagonal{T}) where {T} = Matrix{promote_type(T, typeof(zero(T)))}(A)
-Array(A::Bidiagonal) = Matrix(A)
 promote_rule(::Type{Matrix{T}}, ::Type{<:Bidiagonal{S}}) where {T,S} =
     @isdefined(T) && @isdefined(S) ? Matrix{promote_type(T,S)} : Matrix
 promote_rule(::Type{<:Matrix}, ::Type{<:Bidiagonal}) = Matrix
@@ -265,7 +263,7 @@ tr(B::Bidiagonal) = sum(B.dv)
 
 function kron(A::Diagonal, B::Bidiagonal)
     kdv = kron(A.diag, B.dv)
-    kev = _diagonal_kron!(similar(kdv, length(kdv) - 1), A.diag, B.ev)
+    kev = _diagonal_kron_offdiag(kdv, A.diag, B.ev)
     Bidiagonal(kdv, kev, B.uplo)
 end
 
@@ -275,13 +273,26 @@ end
 
 #Singular values
 svdvals!(M::Bidiagonal{<:BlasReal}) = LAPACK.bdsdc!(M.uplo, 'N', M.dv, M.ev)[1]
-function svd!(M::Bidiagonal{<:BlasReal}; full::Bool = false)
-    d, e, U, Vt, Q, iQ = LAPACK.bdsdc!(M.uplo, 'I', M.dv, M.ev)
-    SVD(U, d, Vt)
+# M is square, so the full and the thin SVD coincide and `full` has no effect
+function svd!(M::Bidiagonal{<:BlasReal}; full::Bool = false, alg::Algorithm = default_svd_alg(M), atol::Real=0, rtol::Real=0)
+    isempty(M) && return SVD(similar(M.dv, 0, 0), M.dv, similar(M.dv, 0, 0))
+    d, U, Vt = _svd!(M, alg)
+    d[_count_svdvals(d, atol, rtol)+1:end] .= 0
+    return SVD(U, d, Vt)
 end
-function svd(M::Bidiagonal; kw...)
-    svd!(copy(M), kw...)
+_svd!(M::Bidiagonal{<:BlasReal}, alg::Algorithm) =
+    throw(ArgumentError("Unsupported value for `alg` keyword."))
+function _svd!(M::Bidiagonal{<:BlasReal}, ::DivideAndConquer)
+    d, _, U, Vt, _, _ = LAPACK.bdsdc!(M.uplo, 'I', M.dv, M.ev)
+    return d, U, Vt
 end
+function _svd!(M::Bidiagonal{T}, ::QRIteration) where {T<:BlasReal}
+    n = size(M, 1)
+    d, Vt, U, _ = LAPACK.bdsqr!(M.uplo, M.dv, M.ev, Matrix{T}(I, n, n), Matrix{T}(I, n, n), Matrix{T}(undef, n, 0))
+    return d, U, Vt
+end
+# other element types use the generic method, which computes the SVD of a dense copy
+svd(M::Bidiagonal{<:BlasReal}; kw...) = svd!(copy(M); kw...)
 
 ###################
 #     opnorm      #
@@ -321,11 +332,7 @@ isreal(M::Bidiagonal) = isreal(M.dv) && isreal(M.ev)
 
 adjoint(B::Bidiagonal) = Bidiagonal(_vecadjoint(B.dv), _vecadjoint(B.ev), B.uplo == 'U' ? :L : :U)
 transpose(B::Bidiagonal) = Bidiagonal(_vectranspose(B.dv), _vectranspose(B.ev), B.uplo == 'U' ? :L : :U)
-permutedims(B::Bidiagonal) = Bidiagonal(B.dv, B.ev, B.uplo == 'U' ? 'L' : 'U')
-function permutedims(B::Bidiagonal, perm)
-    Base.checkdims_perm(axes(B), axes(B), perm)
-    NTuple{2}(perm) == (2, 1) ? permutedims(B) : B
-end
+_permutedims(B::Bidiagonal) = Bidiagonal(B.dv, B.ev, B.uplo == 'U' ? 'L' : 'U')
 
 @noinline function throw_zeroband_error(A)
     uplo = A.uplo
@@ -396,17 +403,9 @@ function tril!(M::Bidiagonal{T}, k::Integer=0) where T
     if !(-n - 1 <= k <= n - 1)
         throw(ArgumentError(LazyString(lazy"the requested diagonal, $k, must be at least ",
             lazy"$(-n - 1) and at most $(n - 1) in an $n-by-$n matrix")))
-    elseif M.uplo == 'U' && k < 0
-        fill!(M.dv, zero(T))
-        fill!(M.ev, zero(T))
-    elseif k < -1
-        fill!(M.dv, zero(T))
-        fill!(M.ev, zero(T))
-    elseif M.uplo == 'U' && k == 0
-        fill!(M.ev, zero(T))
-    elseif M.uplo == 'L' && k == -1
-        fill!(M.dv, zero(T))
     end
+    k < 0 && _zero_band!(M.dv)
+    k < _offdiagind(M.uplo) && _zero_band!(M.ev)
     return M
 end
 
@@ -415,17 +414,9 @@ function triu!(M::Bidiagonal{T}, k::Integer=0) where T
     if !(-n + 1 <= k <= n + 1)
         throw(ArgumentError(LazyString(lazy"the requested diagonal, $k, must be at least",
             lazy"$(-n + 1) and at most $(n + 1) in an $n-by-$n matrix")))
-    elseif M.uplo == 'L' && k > 0
-        fill!(M.dv, zero(T))
-        fill!(M.ev, zero(T))
-    elseif k > 1
-        fill!(M.dv, zero(T))
-        fill!(M.ev, zero(T))
-    elseif M.uplo == 'L' && k == 0
-        fill!(M.ev, zero(T))
-    elseif M.uplo == 'U' && k == 1
-        fill!(M.dv, zero(T))
     end
+    k > 0 && _zero_band!(M.dv)
+    k > _offdiagind(M.uplo) && _zero_band!(M.ev)
     return M
 end
 
@@ -527,6 +518,7 @@ end
 function lmul!(A::Bidiagonal, B::AbstractVecOrMat)
     matmul_size_check(size(A), size(B))
     (; dv, ev) = A
+    isempty(dv) && return B
     if A.uplo == 'U'
         for k in axes(B,2)
             for i in axes(ev,1)
@@ -561,6 +553,7 @@ end
 function rmul!(B::AbstractMatrix, A::Bidiagonal)
     matmul_size_check(size(B), size(A))
     (; dv, ev) = A
+    isempty(dv) && return B
     if A.uplo == 'U'
         for k in reverse(axes(dv,1)[2:end])
             for i in axes(B,1)
@@ -1454,7 +1447,8 @@ for (T, uplo) in ((:UpperTriangular, :(:U)), (:LowerTriangular, :(:L)))
 end
 
 # Eigensystems
-eigvals(M::Bidiagonal; sortby=eigsortby) = sorteig!(copy(M.dv), sortby)
+# permute and scale, as for general matrices, have no effect on bidiagonal ones
+eigvals(M::Bidiagonal; permute::Bool=true, scale::Bool=true, sortby=eigsortby) = sorteig!(copy(M.dv), sortby)
 function eigvecs(M::Bidiagonal{T}; sortby=eigsortby) where T
     n = length(M.dv)
     Q = Matrix{float(T)}(undef, n,n)
@@ -1481,11 +1475,11 @@ function eigvecs(M::Bidiagonal{T}; sortby=eigsortby) where T
     end
     return isnothing(sortby) ? Q : sorteig!(copy(M.dv), Q, sortby)[2]
 end
-eigen(M::Bidiagonal; sortby=eigsortby) = Eigen(sorteig!(eigvals(M; sortby=nothing), eigvecs(M; sortby=nothing), sortby)...)
+eigen(M::Bidiagonal; permute::Bool=true, scale::Bool=true, sortby=eigsortby) = Eigen(sorteig!(eigvals(M; sortby=nothing), eigvecs(M; sortby=nothing), sortby)...)
 
 Base._sum(A::Bidiagonal, ::Colon) = sum(A.dv) + sum(A.ev)
 function Base._sum(A::Bidiagonal, dims::Integer)
-    res = Base.reducedim_initarray(A, dims, zero(eltype(A)))
+    res = Base.reducedim_init(identity, Base.add_sum, A, dims)
     n = length(A.dv)
     if n == 0
         # Just to be sure. This shouldn't happen since there is a check whether
@@ -1499,11 +1493,11 @@ function Base._sum(A::Bidiagonal, dims::Integer)
         if (dims == 1 && A.uplo == 'U') || (dims == 2 && A.uplo == 'L')
             res[1] = A.dv[1]
             for i = 2:length(A.dv)
-                res[i] = A.ev[i-1] + A.dv[i]
+                res[i] = sum((A.ev[i-1], A.dv[i]))
             end
         elseif (dims == 1 && A.uplo == 'L') || (dims == 2 && A.uplo == 'U')
             for i = 1:length(A.dv)-1
-                res[i] = A.ev[i] + A.dv[i]
+                res[i] = sum((A.ev[i], A.dv[i]))
             end
             res[end] = A.dv[end]
         elseif dims >= 3

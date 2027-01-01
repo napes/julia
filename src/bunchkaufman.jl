@@ -417,6 +417,14 @@ function ldiv!(B::BunchKaufman{T,<:StridedMatrix}, R::StridedVecOrMat{T}) where 
     end
 end
 
+# log(abs(x*y)) and sign(x*y), also where the product is too large or too small for its type
+function _logabs_sign(x, y)
+    z = x * y
+    a = abs(z)
+    a isa AbstractFloat && !(floatmin(a) <= a < Inf) && return log(abs(x)) + log(abs(y)), sign(x) * sign(y)
+    return log(a), sign(z)
+end
+
 function logabsdet(F::BunchKaufman)
     M = F.LD
     p = F.ipiv
@@ -439,15 +447,15 @@ function logabsdet(F::BunchKaufman)
             # with the off-diagonal element. This is safe because the off diagonal is
             # always large for 2x2 pivots.
             if F.uplo == 'U'
-                elm = M[i, i + 1]*(M[i,i]/M[i, i + 1]*M[i + 1, i + 1] -
+                l, sgn = _logabs_sign(M[i, i + 1], M[i,i]/M[i, i + 1]*M[i + 1, i + 1] -
                     (issymmetric(F) ? M[i, i + 1] : conj(M[i, i + 1])))
-                s *= sign(elm)
-                abs_det += log(abs(elm))
+                s *= sgn
+                abs_det += l
             else
-                elm = M[i + 1,i]*(M[i, i]/M[i + 1, i]*M[i + 1, i + 1] -
+                l, sgn = _logabs_sign(M[i + 1,i], M[i, i]/M[i + 1, i]*M[i + 1, i + 1] -
                     (issymmetric(F) ? M[i + 1, i] : conj(M[i + 1, i])))
-                s *= sign(elm)
-                abs_det += log(abs(elm))
+                s *= sgn
+                abs_det += l
             end
             i += 2
         end

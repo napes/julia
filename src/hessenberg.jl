@@ -78,7 +78,7 @@ imag(H::UpperHessenberg) = UpperHessenberg(triu!(imag(H.data),-1))
 
 Base.@constprop :aggressive function istriu(A::UpperHessenberg, k::Integer=0)
     k <= -1 && return true
-    return _istriu(A, k)
+    return _istriu(A, _clamp_band(A, k))
 end
 # additional indirection to dispatch to optimized method for banded parents (defined in special.jl)
 @inline function _istriu(A::UpperHessenberg, k)
@@ -93,23 +93,28 @@ end
 
 function Matrix{T}(H::UpperHessenberg) where T
     m,n = size(H)
-    return triu!(copyto!(Matrix{T}(undef, m, n), H.data), -1)
+    return triu!(copyto!(Matrix{T}(undef, m, n), H.data), -1)::Matrix{T}
 end
 
-Base.isassigned(H::UpperHessenberg, i::Signed, j::Signed) =
-    i - oneunit(i) <= j ? isassigned(H.data, i, j) : true
+@inline function Base.isassigned(H::UpperHessenberg, i::Signed, j::Signed)
+    @boundscheck checkbounds(Bool, H, i, j) || return false
+    return i - oneunit(i) > j || @inbounds isassigned(H.data, i, j)
+end
 
-Base.@propagate_inbounds getindex(H::UpperHessenberg{T}, i::Signed, j::Signed) where {T} =
-    i - oneunit(i) <= j ? convert(T, H.data[i,j]) : zero(T)
+Base.@propagate_inbounds function getindex(H::UpperHessenberg{T}, i::Signed, j::Signed) where {T}
+    @boundscheck checkbounds(H, i, j)
+    return i - oneunit(i) <= j ? convert(T, @inbounds H.data[i,j]) : zero(T)
+end
 
 Base._reverse(A::UpperHessenberg, dims) = reverse!(Matrix(A); dims)
 
 Base.@propagate_inbounds function setindex!(A::UpperHessenberg, x, i::Signed, j::Signed)
+    @boundscheck checkbounds(A, i, j)
     if i - oneunit(i) > j
         iszero(x) || throw(ArgumentError(LazyString("cannot set index in the lower triangular part ",
             lazy"($i, $j) of an UpperHessenberg matrix to a nonzero value ($x)")))
     else
-        A.data[i,j] = x
+        @inbounds A.data[i,j] = x
     end
     return A
 end
@@ -176,14 +181,25 @@ AdjUpperHessenberg{T,S<:UpperHessenberg{T}} = Adjoint{T, S}
 TransUpperHessenberg{T,S<:UpperHessenberg{T}} = Transpose{T, S}
 AdjOrTransUpperHessenberg{T,S<:UpperHessenberg{T}} = AdjOrTrans{T, S}
 
-(\)(H::Union{UpperHessenberg,AdjOrTransUpperHessenberg}, B::AbstractVecOrMat) =
-    ldiv!(H, copyto!(matop_dest(\, H, B), B))
+# The in-place solvers rotate rows, which takes square roots. Exact numbers go
+# by the LU factorization instead.
+_rotates(::Type{T}) where {T} = Base.promote_op(float, T) === T
+
+function (\)(H::Union{UpperHessenberg,AdjOrTransUpperHessenberg}, B::AbstractVecOrMat)
+    C = matop_dest(\, H, B)
+    _rotates(eltype(C)) || return lu(H) \ B
+    return ldiv!(H, copyto!(C, B))
+end
 
 (/)(B::AbstractMatrix, H::UpperHessenberg) = _rdiv(B, H)
 (/)(B::AbstractMatrix, H::AdjUpperHessenberg) = _rdiv(B, H)
 (/)(B::AbstractMatrix, H::TransUpperHessenberg) = _rdiv(B, H)
 
-_rdiv(B, H) = rdiv!(copyto!(matop_dest(/, B, H), B), H)
+function _rdiv(B, H)
+    C = matop_dest(/, B, H)
+    _rotates(eltype(C)) || return copy(transpose(lu(transpose(H)) \ transpose(B)))
+    return rdiv!(copyto!(C, B), H)
+end
 
 ldiv!(H::AdjOrTransUpperHessenberg, B::AbstractVecOrMat) =
     (rdiv!(wrapperop(H)(B), parent(H)); B)
@@ -232,6 +248,7 @@ function ldiv!(F::UpperHessenberg, B::AbstractVecOrMat; shift::Number=false)
     cs = Vector{Tuple{real(float(eltype(u))),float(eltype(u))}}(undef, length(u)) # store Givens rotations
     @inbounds for k = m:-1:2
         c, s, ρ = givensAlgorithm(u[k], H[k,k-1])
+        iszero(ρ) && throw(SingularException(k))
         cs[k] = (c, s)
         for i = 1:n
             X[k,i] /= ρ
@@ -246,6 +263,7 @@ function ldiv!(F::UpperHessenberg, B::AbstractVecOrMat; shift::Number=false)
         end
         u[k-1] = (H[k-1,k-1] + μ) * c - u[k-1]*s'
     end
+    iszero(u[1]) && throw(SingularException(1))
     for i = 1:n
         τ₁ = X[1,i] / u[1]
         @inbounds for j = 2:m
@@ -283,6 +301,7 @@ function rdiv!(B::AbstractMatrix, F::UpperHessenberg; shift::Number=false)
     cs = Vector{Tuple{real(float(eltype(u))),float(eltype(u))}}(undef, length(u)) # store Givens rotations
     @inbounds for k = 1:m-1
         c, s, ρ = givensAlgorithm(u[k], H[k+1,k])
+        iszero(ρ) && throw(SingularException(k))
         cs[k] = (c, s)
         for i = 1:n
             X[i,k] /= ρ
@@ -297,6 +316,7 @@ function rdiv!(B::AbstractMatrix, F::UpperHessenberg; shift::Number=false)
         end
         u[k+1] = (H[k+1,k+1] + μ) * c - u[k+1]*s'
     end
+    iszero(u[m]) && throw(SingularException(m))
     for i = 1:n
         τ₁ = X[i,m] / u[m]
         @inbounds for j = m-1:-1:1
@@ -359,11 +379,14 @@ function logabsdet(F::UpperHessenberg; shift::Number=false)
     m = size(H,1)
     μ = shift
     P = one(zero(eltype(H)) + μ)
+    m == 0 && return (zero(real(P)), P)
+    exact = P isa Union{Integer,Rational,Complex{<:Union{Integer,Rational}}}
+    exact && m > 1 && (P = float(P)) # the rotations need square roots
     logdeterminant = zero(real(P))
-    m == 0 && return (logdeterminant, P)
     g = Vector{typeof(P)}(undef, m) # below, g is the k-th col of Givens-rotated H+μI matrix
-    copyto!(g, 1, H, m*(m-1)+1, m) # g .= H[:,m]
-    g[m] += μ
+    copyto!(g, 1, H, m*(m-1)+1, m-1)
+    # Apply the shift before converting to the floating-point workspace.
+    g[m] = H[m,m] + μ
     @inbounds for k = m:-1:2
         c, s, ρ = givensAlgorithm(g[k], H[k,k-1])
         logdeterminant += log(abs(ρ))
@@ -374,7 +397,9 @@ function logabsdet(F::UpperHessenberg; shift::Number=false)
         end
     end
     logdeterminant += log(abs(g[1]))
-    P *= sign(g[1])
+    s1 = sign(g[1])
+    exact && (s1 += zero(s1)) # integers have no -0.0
+    P *= s1
     return (logdeterminant, P)
 end
 
@@ -387,6 +412,7 @@ function dot(x::AbstractVector, H::UpperHessenberg, y::AbstractVector)
     end
     x₁ = x[1]
     r = dot(x₁, H[1,1], y[1])
+    isone(m) && return r
     r += dot(x[2], H[2,1], y[1])
     @inbounds for j in 2:m-1
         yj = y[j]
@@ -405,30 +431,50 @@ function dot(x::AbstractVector, H::UpperHessenberg, y::AbstractVector)
     return r
 end
 
+# LAPACK's hseqr takes entries below about n*floatmin/eps for zero, even if the whole matrix is that small.
+# Bring such a matrix near 1 by a power of two and return the factor for its eigenvalues, or nothing.
+function _scale_tiny!(H::StridedMatrix{T}) where {T<:BlasFloat}
+    R = real(T)
+    m = norm(H, Inf)
+    0 < m < size(H, 1) * floatmin(R) / eps(R)^2 || return nothing
+    k = min(-exponent(m), exponent(floatmax(R)))
+    rmul!(H, ldexp(one(R), k))
+    return ldexp(one(R), -k)
+end
+
 # faster eigenvalues, since we can skip the intermediate step of Hessenberg factorization.
 # note: permute==true is ignored, since that could spoil the upper-Hessenberg structure
 function eigvals!(H::UpperHessenberg{T, <:StridedMatrix{T}}; permute::Bool=false, scale::Bool=true, sortby::Union{Function,Nothing}=eigsortby) where {T<:BlasComplex}
-    LAPACK.gebal!(scale ? 'S' : 'N', triu!(H.data, -1))
-    return sorteig!(LAPACK.hseqr!('E', 'N', 1, size(H,1), H.data, H.data)[3], sortby)
+    s = _scale_tiny!(triu!(H.data, -1))
+    LAPACK.gebal!(scale ? 'S' : 'N', H.data)
+    vals = LAPACK.hseqr!('E', 'N', 1, size(H,1), H.data, H.data)[3]
+    isnothing(s) || rmul!(vals, s)
+    return sorteig!(vals, sortby)
 end
 function eigvals!(H::UpperHessenberg{T, <:StridedMatrix{T}}; permute::Bool=false, scale::Bool=true, sortby::Union{Function,Nothing}=eigsortby) where {T<:BlasReal}
-    LAPACK.gebal!(scale ? 'S' : 'N', triu!(H.data, -1))
+    s = _scale_tiny!(triu!(H.data, -1))
+    LAPACK.gebal!(scale ? 'S' : 'N', H.data)
     _, _, vals = LAPACK.hseqr!('E', 'N', 1, size(H,1), H.data, H.data)
+    isnothing(s) || rmul!(vals, s)
     return sorteig!(isreal(vals) ? real(vals) : vals, sortby)
 end
 
 
 function eigen!(H::UpperHessenberg{T, <:StridedMatrix{T}}; permute::Bool=false, scale::Bool=true, sortby::Union{Function,Nothing}=eigsortby) where {T<:BlasComplex}
-    ilo, ihi, s = LAPACK.gebal!(scale ? 'S' : 'N', triu!(H.data, -1)) # balance by scaling
+    tiny = _scale_tiny!(triu!(H.data, -1))
+    ilo, ihi, s = LAPACK.gebal!(scale ? 'S' : 'N', H.data) # balance by scaling
     _, Z, vals = LAPACK.hseqr!(H.data)
+    isnothing(tiny) || rmul!(vals, tiny)
     LAPACK.trevc!('R', 'B', BlasInt[], H.data, Z, Z) # set Z to right eigenvecs
     LAPACK.gebak!(scale ? 'S' : 'N', 'R', ilo, ihi, s, Z) # undo balancing
     return Eigen(sorteig!(vals, eigvec_normalize!(Z), sortby)...)
 end
 
 function eigen!(H::UpperHessenberg{T, <:StridedMatrix{T}}; permute::Bool=false, scale::Bool=true, sortby::Union{Function,Nothing}=eigsortby) where {T<:BlasReal}
-    ilo, ihi, s = LAPACK.gebal!(scale ? 'S' : 'N', triu!(H.data, -1)) # balance by scaling
+    tiny = _scale_tiny!(triu!(H.data, -1))
+    ilo, ihi, s = LAPACK.gebal!(scale ? 'S' : 'N', H.data) # balance by scaling
     _, Z, vals = LAPACK.hseqr!(H.data)
+    isnothing(tiny) || rmul!(vals, tiny)
     LAPACK.trevc!('R', 'B', BlasInt[], H.data, Z, Z) # set Z to right eigenvecs (for complex, see below)
     LAPACK.gebak!(scale ? 'S' : 'N', 'R', ilo, ihi, s, Z) # undo balancing
     if isreal(vals)
@@ -454,7 +500,16 @@ end
 # preserve the wrapper for eigensolves with UpperHessenberg
 eigencopy_oftype(H::UpperHessenberg, S) = UpperHessenberg(eigencopy_oftype(H.data, S))
 
-schur!(H::UpperHessenberg{T}) where {T<:BlasFloat} = Schur(LinearAlgebra.LAPACK.hseqr!(H.data)...)
+# LAPACK has no SVD for Hessenberg matrices, so use the dense one
+svd!(H::UpperHessenberg; kwargs...) = svd!(triu!(H.data, -1); kwargs...)
+svdvals!(H::UpperHessenberg) = svdvals!(triu!(H.data, -1))
+
+function schur!(H::UpperHessenberg{T}) where {T<:BlasFloat}
+    s = _scale_tiny!(triu!(H.data, -1))
+    F = Schur(LAPACK.hseqr!(H.data)...)
+    isnothing(s) || (rmul!(F.T, s); rmul!(F.values, s))
+    return F
+end
 
 ######################################################################################
 # Hessenberg factorizations Q(H+μI)Q' of A+μI:
@@ -567,7 +622,7 @@ hessenberg(A::AbstractMatrix) =
 function show(io::IO, mime::MIME"text/plain", F::Hessenberg)
     summary(io, F)
     if !iszero(F.μ)
-        print("\nwith shift μI for μ = ", F.μ)
+        print(io, "\nwith shift μI for μ = ", F.μ)
     end
     println(io, "\nQ factor:")
     show(io, mime, F.Q)

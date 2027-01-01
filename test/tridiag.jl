@@ -406,7 +406,7 @@ end
             if elty <: Real
                 Ts = SymTridiagonal(d, dl)
                 Fs = Array(Ts)
-                Tldlt = factorize(Ts)
+                Tldlt = ldlt(Ts)
                 @testset "symmetric tridiagonal" begin
                     @test_throws DimensionMismatch Tldlt\rand(elty,n+1)
                     @test size(Tldlt) == size(Ts)
@@ -1379,6 +1379,55 @@ end
     @test S \ ones(0, 0) == ones(0, 0)
     @test S \ ones(0, 2) == ones(0, 2)
     @test inv(S) == S
+end
+
+@testset "Trace of empty SymTridiagonal" begin
+    for T in (Int, Int8, ComplexF64)
+        @test tr(SymTridiagonal(T[], T[])) === sum(T[])
+    end
+end
+
+@testset "permute and scale for eigenvalues of SymTridiagonal (Verne #3813)" begin
+    for S in (SymTridiagonal([3.0, 1, 2], [3.0, 1]), SymTridiagonal([3f0, 1, 2], [3f0, 1]),
+              SymTridiagonal([3, 1, 2], [3, 1]), SymTridiagonal([1.0], Float64[])),
+        kws in ((permute=false,), (scale=false,), (permute=true, scale=false))
+        @test eigvals(S; kws...) == eigvals(S)
+        @test eigvals(S; sortby=-, kws...) == reverse(eigvals(S))
+        @test eigen(S; kws...) == eigen(S)
+        @test eigvecs(S; kws...) == eigvecs(S)
+        @test eigmax(S; kws...) == eigmax(S)
+        @test eigmin(S; kws...) == eigmin(S)
+    end
+    # a complex one isn't Hermitian
+    S = SymTridiagonal([3.0 + im, 1, 2], [3.0, 1])
+    @test eigvals(S; permute=false) == eigvals(Matrix(S); permute=false)
+    @test eigen(S; scale=false) == eigen(Matrix(S); scale=false)
+    @test eigvals(S) == eigvals(Matrix(S))
+end
+
+@testset "dot with blocks on the diagonal of a SymTridiagonal" begin
+    blocks = [[1 2; 3 4], [5 6; 7 8], [im 1; 2 3]]
+    x, y = [[1, 2], [3, 4], [5, 6im]], [[7, 8], [9, 10], [11im, 12]]
+    for n in 1:3
+        S = SymTridiagonal(blocks[1:n], blocks[1:n-1])
+        @test dot(x[1:n], S, y[1:n]) == sum(dot(x[i], S[i,j] * y[j]) for i in 1:n, j in 1:n if abs(i - j) <= 1)
+    end
+end
+
+@testset "equality of Tridiagonal and SymTridiagonal of different sizes" begin
+    for m in 0:3, n in 0:3
+        A = Tridiagonal(ones(Int, max(m-1, 0)), ones(Int, m), ones(Int, max(m-1, 0)))
+        B = SymTridiagonal(ones(Int, n), ones(Int, max(n-1, 0)))
+        @test (A == B) == (B == A) == (m == n)
+    end
+end
+
+@testset "SymTridiagonal{T} of a Tridiagonal with blocks" begin
+    U, Z = [0 1; 0 0], [0 0; 0 0]
+    A = Tridiagonal([copy(transpose(U))], [Z, Z], [U])
+    S = SymTridiagonal{Matrix{Int}}(A)
+    @test S == SymTridiagonal(A)
+    @test all(S[i,j] == A[i,j] for i in 1:2, j in 1:2)
 end
 
 end # module TestTridiagonal

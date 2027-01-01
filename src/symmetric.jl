@@ -307,7 +307,8 @@ end
 end
 
 Base._reverse(A::Symmetric, dims::Integer) = reverse!(Matrix(A); dims)
-Base._reverse(A::Symmetric, ::Colon) = Symmetric(reverse(A.data), A.uplo == 'U' ? :L : :U)
+Base._reverse(A::Symmetric, dims::Tuple{Vararg{Integer}}) = _reverse_dims(A, dims)
+Base._reverse(A::Symmetric, ::Colon) = Symmetric(_reverse_data(A), A.uplo == 'U' ? :L : :U)
 
 @propagate_inbounds function setindex!(A::Symmetric, v, i::Signed, j::Signed)
     i == j || throw(ArgumentError("Cannot set a non-diagonal index in a symmetric matrix"))
@@ -317,7 +318,17 @@ Base._reverse(A::Symmetric, ::Colon) = Symmetric(reverse(A.data), A.uplo == 'U' 
 end
 
 Base._reverse(A::Hermitian, dims) = reverse!(Matrix(A); dims)
-Base._reverse(A::Hermitian, ::Colon) = Hermitian(reverse(A.data), A.uplo == 'U' ? :L : :U)
+Base._reverse(A::Hermitian, ::Colon) = Hermitian(_reverse_data(A), A.uplo == 'U' ? :L : :U)
+# a block on the diagonal is read from the triangle that uplo names, so it is written out
+function _reverse_data(A::HermOrSym)
+    R = reverse(A.data)
+    if !(eltype(A) <: Number)
+        for (i, j) in zip(axes(R, 1), reverse(axes(A, 1)))
+            R[i,i] = A[j,j]
+        end
+    end
+    return R
+end
 
 @propagate_inbounds function setindex!(A::Hermitian, v, i::Signed, j::Signed)
     if i != j
@@ -359,6 +370,7 @@ function applytri(f, A::HermOrSym, B::HermOrSym)
         f(uppertriangular(_conjugation(A)(A.data)), uppertriangular(B.data))
     end
 end
+_parent_tri(U::Union{UnitUpperTriangular, UnitLowerTriangular}) = Matrix(U)
 _parent_tri(U::UpperOrLowerTriangular) = parent(U)
 _parent_tri(U) = U
 parentof_applytri(f, args...) = applytri(_parent_tri∘f, args...)
@@ -417,10 +429,23 @@ end
     return dest
 end
 @propagate_inbounds function _copyto!(dest::StridedMatrix, A::HermOrSym)
-    copytrito!(dest, parent(A), A.uplo)
+    _copy_stored!(dest, A)
     conjugate = A isa Hermitian
     copytri!(dest, A.uplo, conjugate)
     _symmetrize_diagonal!(dest, A)
+    return dest
+end
+_copy_stored!(dest, A::HermOrSym) = copytrito!(dest, parent(A), A.uplo)
+# The diagonal is written by `_symmetrize_diagonal!`. Converted as it is stored, an imaginary
+# part that `A` ignores could throw.
+function _copy_stored!(dest, A::Hermitian)
+    eltype(dest) === eltype(A) && return copytrito!(dest, parent(A), A.uplo)
+    data = parent(A)
+    require_one_based_indexing(dest, data)
+    n = size(A, 1)
+    for j in 1:n, i in (A.uplo == 'U' ? (1:j-1) : (j+1:n))
+        @inbounds dest[i,j] = data[i,j]
+    end
     return dest
 end
 @inline function _symmetrize_diagonal!(B, A::Symmetric)
@@ -520,16 +545,51 @@ Base.conj(A::Hermitian) = Hermitian(parentof_applytri(conj, A), _sym_uplo(A.uplo
 Base.conj!(A::HermOrSym) = typeof(A)(parentof_applytri(conj!, A), A.uplo)
 
 # tril/triu
-function tril(A::Hermitian, k::Integer=0)
-    if A.uplo == 'U' && k <= 0
-        return tril!(copy(A.data'),k)
-    elseif A.uplo == 'U' && k > 0
-        return tril!(copy(A.data'),-1) + tril!(triu(A.data),k)
-    elseif A.uplo == 'L' && k <= 0
-        return tril(A.data,k)
-    else
-        return tril(A.data,-1) + tril!(triu!(copy(A.data')),k)
+# A custom DenseMatrix can return a triangle that shares its storage.
+# Only correct copies made by the built-in methods for these arrays.
+# Check the scalar type under adjoint too, since adjoint can change it.
+const _TriangleComplex = Complex{<:Union{BitInteger,Base.IEEEFloat,BigInt,BigFloat,Rational{<:BitInteger}}}
+const _TriangleIndex = Union{Int, UnitRange{Int}, StepRange{Int,Int}, Base.OneTo{Int}, Base.Slice{Base.OneTo{Int}}}
+const _TriangleMatrix = Union{
+    Matrix{<:_TriangleComplex},
+    SubArray{<:_TriangleComplex,2,<:Matrix,<:Tuple{Vararg{_TriangleIndex}}},
+}
+_dense_triangle_storage(A) = A isa Union{
+    _TriangleMatrix, AdjOrTrans{<:_TriangleComplex,<:_TriangleMatrix},
+    UpperOrLowerTriangular{<:_TriangleComplex,<:_TriangleMatrix},
+    Diagonal{<:_TriangleComplex,<:Vector}, Bidiagonal{<:_TriangleComplex,<:Vector},
+    Tridiagonal{<:_TriangleComplex,<:Vector}, SymTridiagonal{<:_TriangleComplex,<:Vector},
+}
+
+function _real_triangle_diagonal!(B, A)
+    A isa Hermitian{<:_TriangleComplex} || return B
+    _dense_triangle_storage(getfield(A, :data)) && _dense_triangle_storage(B) || return B
+    for i in axes(B, 1)
+        isassigned(B, i, i) || continue
+        x = B[i, i]
+        isreal(x) || (B[i, i] = hermitian(x))
     end
+    return B
+end
+
+@propagate_inbounds function _zero_entry!(A::HermOrSym, i, j)
+    # An off-diagonal write would also change the reflected entry.
+    i != j && isassigned(A, i, j) && iszero(A[i,j]) === true && return
+    A[i,j] = _zero(A, i, j)
+end
+
+function tril(A::Hermitian, k::Integer=0)
+    B = if A.uplo == 'U' && k <= 0
+        tril!(copy(A.data'),k)
+    elseif A.uplo == 'U' && k > 0
+        tril!(copy(A.data'),-1) + tril!(triu(A.data),k)
+    elseif A.uplo == 'L' && k <= 0
+        tril(A.data,k)
+    else
+        tril(A.data,-1) + tril!(triu!(copy(A.data')),k)
+    end
+    k isa BitInteger && k >= 0 && _real_triangle_diagonal!(B, A)
+    return B
 end
 
 function tril(A::Symmetric, k::Integer=0)
@@ -545,15 +605,17 @@ function tril(A::Symmetric, k::Integer=0)
 end
 
 function triu(A::Hermitian, k::Integer=0)
-    if A.uplo == 'U' && k >= 0
-        return triu(A.data,k)
+    B = if A.uplo == 'U' && k >= 0
+        triu(A.data,k)
     elseif A.uplo == 'U' && k < 0
-        return triu(A.data,1) + triu!(tril!(copy(A.data')),k)
+        triu(A.data,1) + triu!(tril!(copy(A.data')),k)
     elseif A.uplo == 'L' && k >= 0
-        return triu!(copy(A.data'),k)
+        triu!(copy(A.data'),k)
     else
-        return triu!(copy(A.data'),1) + triu!(tril(A.data),k)
+        triu!(copy(A.data'),1) + triu!(tril(A.data),k)
     end
+    k isa BitInteger && k <= 0 && _real_triangle_diagonal!(B, A)
+    return B
 end
 
 function triu(A::Symmetric, k::Integer=0)
@@ -857,8 +919,8 @@ end
 inv(A::Hermitian{<:Any,<:StridedMatrix}) = Hermitian(_inv(A), _sym_uplo(A.uplo))
 inv(A::Symmetric{<:Any,<:StridedMatrix}) = Symmetric(_inv(A), _sym_uplo(A.uplo))
 
-function svd(A::RealHermSymComplexHerm; full::Bool=false)
-    vals, vecs = eigen(A)
+function svd(A::RealHermSymComplexHerm; full::Bool=false, alg::Algorithm=default_eigen_alg(A), atol::Real=0, rtol::Real=0)
+    vals, vecs = eigen(A; alg)
     I = sortperm(vals; by=abs, rev=true)
     permute!(vals, I)
     Base.permutecols!!(vecs, I)         # left-singular vectors
@@ -870,11 +932,24 @@ function svd(A::RealHermSymComplexHerm; full::Bool=false)
             for j = 1:size(V,1); V[j,i] = -V[j,i]; end
         end
     end
+    # The eigenvalues that come with the vectors can be off by 10ϵ and more, so that a zero lies above
+    # the usual tolerance of n*ϵ. `svdvals` is closer there, but not for the small values of a graded
+    # matrix. Take them from it only where the two clearly disagree about a zero.
+    if length(vals) > 1
+        ϵ = length(vals) * eps(float(one(eltype(vals))))
+        k = _count_svdvals(vals, 0, ϵ)
+        if k > 1 && vals[k] <= 100ϵ * vals[1]
+            s = svdvals(A)
+            i = max(1, _count_svdvals(s, ϵ / 2 * vals[1], 0)) + 1
+            i <= k && copyto!(vals, i, s, i, length(vals) - i + 1)
+        end
+    end
+    vals[_count_svdvals(vals, atol, rtol)+1:end] .= 0
     return SVD(vecs, vals, V')
 end
-function svd(A::RealHermSymComplexHerm{Float16}; full::Bool = false)
+function svd(A::RealHermSymComplexHerm{Float16}; kws...)
     T = eltype(A)
-    F = svd(eigencopy_oftype(A, eigtype(T)); full)
+    F = svd(eigencopy_oftype(A, eigtype(T)); kws...)
     return SVD{T}(F)
 end
 
@@ -885,6 +960,8 @@ function svdvals!(A::RealHermSymComplexHerm)
     end
     return sort!(vals, rev = true)
 end
+
+_refuses_diagonal(A::Symmetric, D) = true # see dense.jl
 
 #computes U * Diagonal(abs2.(v)) * U'
 function _psd_spectral_product(v, U)
@@ -995,6 +1072,14 @@ end
 # note a `check` keyword argument is accepted for consistency with the generic `sqrt` function,
 # but it is not used here, as a self-adjoint matrix is diagonalizable and hence always has a sqrt.
 function sqrt(A::SelfAdjoint; check::Bool=true, rtol = eps(real(float(eltype(A)))) * size(A, 1))
+    # A rounded half-precision eigenbasis or fourth root can spoil the
+    # final square. Keep both wide through the product, with the original
+    # tolerance for treating small negative eigenvalues as zero.
+    T = eltype(A)
+    if T === Float16 || T === ComplexF16
+        W = T === Float16 ? Float64 : ComplexF64
+        return _tohalf(T, sqrt(AbstractMatrix{W}(A); check, rtol))
+    end
     F = eigen(A)
     λ₀ = -maximum(abs, F.values) * rtol # treat λ ≥ λ₀ as "zero" eigenvalues up to roundoff
     if all(λ -> λ ≥ λ₀, F.values)

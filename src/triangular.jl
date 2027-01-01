@@ -233,10 +233,15 @@ _shouldforwardindex(U::UnitUpperTriangular, row::Integer, col::Integer) = row < 
 _shouldforwardindex(U::UnitLowerTriangular, row::Integer, col::Integer) = row > col
 
 Base.isassigned(A::UpperOrLowerTriangular, i::Signed, j::Signed) =
-    _shouldforwardindex(A, i, j) ? isassigned(A.data, i, j) : true
+    _shouldforwardindex(A, i, j) ? isassigned(A.data, i, j) : checkbounds(Bool, A, i, j)
 
-Base.isstored(A::UpperOrLowerTriangular, i::Signed, j::Signed) =
-    _shouldforwardindex(A, i, j) ? Base.isstored(A.data, i, j) : false
+@inline function Base.isstored(A::UpperOrLowerTriangular, i::Signed, j::Signed)
+    if _shouldforwardindex(A, i, j)
+        return Base.isstored(A.data, i, j)
+    end
+    @boundscheck checkbounds(A, i, j)
+    return false
+end
 
 @propagate_inbounds function getindex(A::Union{UnitLowerTriangular{T}, UnitUpperTriangular{T}}, i::Signed, j::Signed) where {T}
     if _shouldforwardindex(A, i, j)
@@ -357,6 +362,9 @@ end
     return A
 end
 
+_zero_triangular_half_str(::Type{<:UpperOrUnitUpperTriangular}) = "lower"
+_zero_triangular_half_str(::Type{<:LowerOrUnitLowerTriangular}) = "upper"
+
 @noinline function throw_setindex_structuralzero_error(T::DataType, @nospecialize(x))
     Ts = _zero_triangular_half_str(T)
     Tn = nameof(T)
@@ -380,6 +388,7 @@ end
 end
 
 Base._reverse(A::UpperOrUnitUpperTriangular, dims::Integer) = reverse!(Matrix(A); dims)
+Base._reverse(A::UpperOrUnitUpperTriangular, dims::Tuple{Vararg{Integer}}) = _reverse_dims(A, dims)
 Base._reverse(A::UpperTriangular, ::Colon) = LowerTriangular(reverse(A.data))
 Base._reverse(A::UnitUpperTriangular, ::Colon) = UnitLowerTriangular(reverse(A.data))
 Base._reverse(A::LowerOrUnitLowerTriangular, dims) = reverse!(Matrix(A); dims)
@@ -400,7 +409,7 @@ istril(A::UnitLowerTriangular, k::Integer=0) = isempty(A) || k >= 0
 istriu(A::UnitUpperTriangular, k::Integer=0) = isempty(A) || k <= 0
 Base.@constprop :aggressive function istril(A::LowerTriangular, k::Integer=0)
     k >= 0 && return true
-    return _istril(A, k)
+    return _istril(A, _clamp_band(A, k))
 end
 # additional indirection to dispatch to optimized method for banded parents (defined in special.jl)
 @inline function _istril(A::LowerTriangular, k)
@@ -413,7 +422,7 @@ end
 
 Base.@constprop :aggressive function istriu(A::UpperTriangular, k::Integer=0)
     k <= 0 && return true
-    return _istriu(A, k)
+    return _istriu(A, _clamp_band(A, k))
 end
 # additional indirection to dispatch to optimized method for banded parents (defined in special.jl)
 @inline function _istriu(A::UpperTriangular, k)
@@ -425,12 +434,12 @@ end
     return true
 end
 
-istril(A::Adjoint, k::Integer=0) = istriu(A.parent, -k)
-istril(A::Transpose, k::Integer=0) = istriu(A.parent, -k)
-istriu(A::Adjoint, k::Integer=0) = istril(A.parent, -k)
-istriu(A::Transpose, k::Integer=0) = istril(A.parent, -k)
+istril(A::Adjoint, k::Integer=0) = istriu(A.parent, _opposite_band(k))
+istril(A::Transpose, k::Integer=0) = istriu(A.parent, _opposite_band(k))
+istriu(A::Adjoint, k::Integer=0) = istril(A.parent, _opposite_band(k))
+istriu(A::Transpose, k::Integer=0) = istril(A.parent, _opposite_band(k))
 
-istril(U::UpperTriangular, k::Integer=0) = istril(parent(U), max(-1, k))
+istril(U::UpperTriangular, k::Integer=0) = istril(parent(U), max(-1, _signed_band(k)))
 istril(U::UnitUpperTriangular, k::Integer=0) = !isempty(U) && k < 0 ? false : istril(parent(U), k)
 istriu(U::LowerTriangular, k::Integer=0) = istriu(parent(U), min(1, k))
 istriu(U::UnitLowerTriangular, k::Integer=0) = !isempty(U) && k > 0 ? false : istriu(parent(U), k)
@@ -449,6 +458,7 @@ function tril!(A::UpperTriangular{T}, k::Integer=0) where {T}
     end
 end
 function triu!(A::UpperTriangular, k::Integer=0)
+    k = _clamp_band(A, k)
     if k > 0
         for j in axes(A.data,2), i in intersect(axes(A.data,1), range(stop=j, length=k))
             A.data[i,j] = zero(eltype(A))
@@ -497,6 +507,7 @@ function triu!(A::LowerTriangular{T}, k::Integer=0) where {T}
 end
 
 function tril!(A::LowerTriangular, k::Integer=0)
+    k = _clamp_band(A, k)
     if k < 0
         for j in axes(A.data,2), i in intersect(range(j, length=-k), axes(A.data,1))
             A.data[i, j] = zero(eltype(A))
@@ -1329,17 +1340,20 @@ for (t, uploc, isunitc) in ((:LowerTriangular, 'L', 'N'),
 
         # Condition numbers
         function cond(A::$t{<:BlasFloat,<:StridedMatrix}, p::Real=2)
+            # not LAPACK.trcon!, which only estimates the norm of the inverse
             checksquare(A)
-            if p == 1 && !isempty(A)
-                return inv(LAPACK.trcon!('O', $uploc, $isunitc, A.data))
-            elseif p == Inf && !isempty(A)
-                return inv(LAPACK.trcon!('I', $uploc, $isunitc, A.data))
-            else # use fallback
-                return cond(copy!(similar(parent(A)), A), p)
+            c = cond(copy!(similar(parent(A)), A), p)
+            # the inverse can have elements too large for their type; their sums are then NaN
+            if isnan(c) && (p == 1 || p == Inf) && all(isfinite, A)
+                return inv(LAPACK.trcon!(p == 1 ? 'O' : 'I', $uploc, $isunitc, A.data))
             end
+            return c
         end
     end
 end
+
+_refuses_diagonal(A::Union{UnitUpperTriangular,UnitLowerTriangular}, D) = !all(isone, D.diag)
+_refuses_diagonal(A::Union{UpperTriangular,LowerTriangular}, D) = _refuses_diagonal(parent(A), D)
 
 # multiplication
 function generic_trimatmul!(c::StridedVector{T}, uploc, isunitc, tfun::F, A::StridedMatrix{T}, b::AbstractVector) where {T<:BlasFloat, F<:Function}
@@ -2052,9 +2066,22 @@ postop_proc(::MulOrDiv, C, ::UnitUpperTriangular, ::UnitUpperTriangular) = UnitU
 #   Higham and Lin, "An improved Schur-Padé algorithm for fractional powers of
 #     a matrix and their Fréchet derivatives", SIAM. J. Matrix Anal. & Appl.,
 #     34(3), (2013) 1341–1360.
-function powm!(A0::UpperTriangular, p::Real)
+function powm!(A0::UpperTriangular, p::Real, refine::Bool=false)
     if abs(p) >= 1
         throw(ArgumentError(lazy"p must be a real number in (-1,1), got $p"))
+    end
+    A0 = _one_side(A0)
+
+    if p > 0 && any(iszero, diagview(A0))
+        # The method below needs a nonsingular matrix. If the eigenvalue 0 has no Jordan block
+        # larger than 1, then A0 = C*D, where D*C is nonsingular, and A0^p = C*(D*C)^(p-1)*D.
+        nz = findall(!iszero, diagview(A0))
+        C = A0[:, nz]
+        D = UpperTriangular(A0[nz, nz]) \ A0[nz, :]
+        n = checksquare(A0)
+        norm(C * D - A0) <= n^2 * eps(real(eltype(A0))) * norm(C) * norm(D) ||
+            throw(SingularException(findfirst(iszero, diagview(A0))))
+        return UpperTriangular(isempty(nz) ? zero(A0.data) : C * powm!(UpperTriangular(D * C), p - 1, true) * D)
     end
 
     normA0 = opnorm(A0, 1)
@@ -2104,11 +2131,22 @@ function powm!(A0::UpperTriangular, p::Real)
         @inbounds S[i, i] = S[i, i] + 1
     end
 
-    blockpower!(A0, S, p/(2^s))
+    # Digits can cancel in the squarings if an eigenvalue is tiny. Then the 2×2 blocks on the
+    # diagonal are also taken from `A0`, and that result is used if the two disagree. Any other
+    # matrix keeps the result of the squarings to the last digit.
+    tol = sqrt(eps(real(eltype(S))))
+    R = refine || minimum(abs, diagview(A0)) < tol ? copy(S) : nothing
+    isnothing(R) || blockpower!(R, A0, p/(2^s))
     for m = 1:s
         mul!(Stmp.data, S, S)
         copy!(S, Stmp)
-        blockpower!(A0, S, p/(2^(s-m)))
+        isnothing(R) && continue
+        mul!(Stmp.data, R, R)
+        copy!(R, Stmp)
+        blockpower!(R, A0, p/(2^(s-m)))
+    end
+    if !isnothing(R) && (refine || (all(isfinite, R) && !(norm(S - R) <= tol * norm(R))))
+        S = R
     end
     rmul!(S, normA0^p)
     return S
@@ -2130,9 +2168,30 @@ log(A::UnitUpperTriangular{T}) where {T<:Union{Real,Complex}} = log_quasitriu(fl
 log(A::LowerTriangular) = copy(transpose(log(copy(transpose(A)))))
 log(A::UnitLowerTriangular) = copy(transpose(log(copy(transpose(A)))))
 
+# The sign of a zero imaginary part says on which side of the branch cut a negative eigenvalue is. If the
+# same one occurs with both signs, sqrt, log and powers have two values for it, and nothing may fit between
+# them in the triangle: then the square root isn't finite. So put them on one side.
+_one_side(A::AbstractMatrix) = A
+function _one_side(A::AbstractMatrix{<:Complex})
+    d = diagview(A)
+    below(z) = iszero(imag(z)) && signbit(imag(z)) && real(z) < 0
+    any(below, d) && !isdiag(A) || return A
+    js = findall(z -> below(z) && any(w -> w == z && !signbit(imag(w)), d), d)
+    isempty(js) && return A
+    R = zeros(typeof(sqrt(zero(eltype(A)))), size(A))
+    _sqrt_quasitriu!(R, A; n = size(A, 1))
+    (all(isfinite, R) || !all(isfinite, A)) && return A
+    B = copy(A)
+    for j in js
+        B[j, j] = complex(real(d[j]), abs(imag(d[j])))
+    end
+    return B
+end
+
 function log_quasitriu(A0::AbstractMatrix{T}) where T<:BlasFloat
     # allocate real A if log(A) will be real and complex A otherwise
     checksquare(A0)
+    A0 = _one_side(A0)
     if isreal(A0) && (!istriu(A0) || !any(x -> real(x) < zero(real(T)), diag(A0)))
         A = _log_quasitriu_copy(real(T), A0)
     else
@@ -2661,13 +2720,15 @@ end
 # End of auxiliary functions for matrix logarithm and matrix power
 
 sqrt(A::UpperTriangular; check::Bool=true) = sqrt_quasitriu(A, diagview(A); check) # matrix is upper triangular, so eigenvalues are just the diagonals
+# The steps between the entries round in half precision, so round only the result
+sqrt(A::UpperTriangular{ComplexF16}; check::Bool=true) = _tohalf(ComplexF16, sqrt(AbstractMatrix{ComplexF64}(A); check))
 # shouldn't need to do a check for UnitUpperTriangular because the eigenvalues are all 1, flag included so the function call lines up
 function sqrt(A::UnitUpperTriangular{T}; check=true) where T
-    B = A.data
     t = typeof(sqrt(zero(T)))
+    B = A.data
     R = Matrix{t}(I, size(A))
     tt = typeof(oneunit(t)*oneunit(t))
-    half = inv(R[1,1]+R[1,1]) # for general, algebraic cases. PR#20214
+    half = inv(t(true)+t(true)) # for general, algebraic cases. PR#20214
     @inbounds for j in axes(B,2)
         for i in j-1:-1:firstindex(B)
             r::tt = B[i,j]
@@ -2688,6 +2749,7 @@ sqrt(A::UnitLowerTriangular; check::Bool=true) = copy(transpose(sqrt(copy(transp
 # A0 is triangular or quasitriangular matrix, evals is the eigenvalues
 function sqrt_quasitriu(A0, evals::AbstractVector; blockwidth = eltype(A0) <: Complex ? 512 : 256, check::Bool=true)
     n = checksquare(A0)
+    A0 = _one_side(A0)
 
     T = eltype(A0)
     Tr = typeof(sqrt(real(zero(T))))
@@ -2717,7 +2779,7 @@ function sqrt_quasitriu(A0, evals::AbstractVector; blockwidth = eltype(A0) <: Co
     _sqrt_quasitriu!(R, A; blockwidth=blockwidth, n=n)
 
     # check that the algorithm worked
-    if check
+    if check && n > 0
         atol = eps(generic_normInf(evals)) * size(A, 1) # should work for any numeric data type
         zero_eig = count(x -> abs(x) <= atol, evals) # count eigenvalues ≈ 0
         if (zero_eig > 1) # in the regime where the algorithm could fail
@@ -2997,7 +3059,8 @@ end
 # End of auxiliary functions for matrix square root
 
 # Generic eigensystems
-eigvals(A::AbstractTriangular; sortby = eigsortby) = sorteig!(diag(A), sortby)
+# permute and scale, as for general matrices, have no effect on triangular ones
+eigvals(A::AbstractTriangular; permute::Bool=true, scale::Bool=true, sortby = eigsortby) = sorteig!(diag(A), sortby)
 # fallback for unknown types
 function eigvecs(A::AbstractTriangular{<:BlasFloat}; sortby = eigsortby)
     if istriu(A)
@@ -3036,7 +3099,7 @@ function logabsdet(A::Union{UpperTriangular{T},LowerTriangular{T}}) where T
     return abs_det, sgn
 end
 
-eigen(A::AbstractTriangular; sortby = eigsortby) = Eigen(sorteig!(eigvals(A; sortby=nothing), eigvecs(A; sortby=nothing), sortby)...)
+eigen(A::AbstractTriangular; permute::Bool=true, scale::Bool=true, sortby = eigsortby) = Eigen(sorteig!(eigvals(A; sortby=nothing), eigvecs(A; sortby=nothing), sortby)...)
 
 # Generic singular systems
 for func in (:svd, :svd!, :svdvals)
@@ -3067,8 +3130,10 @@ function _cbrt_2x2!(A::AbstractMatrix{T}) where {T<:Real}
     @assert checksquare(A) == 2
     @inbounds begin
         (A[1,1] == A[2,2]) || throw(ArgumentError("_cbrt_2x2!: Matrix A must have equal diagonal values."))
-        (A[1,2]*A[2,1] < 0) || throw(ArgumentError("_cbrt_2x2!: Matrix A must have complex conjugate eigenvalues."))
-        μ = sqrt(-A[1,2]*A[2,1])
+        (sign(A[1,2]) * sign(A[2,1]) < 0) || throw(ArgumentError("_cbrt_2x2!: Matrix A must have complex conjugate eigenvalues."))
+        m² = -A[1,2]*A[2,1]
+        # the product can be too large or too small for its type, though μ isn't
+        μ = floatmin(T) <= m² < Inf ? sqrt(m²) : sqrt(abs(A[1,2])) * sqrt(abs(A[2,1]))
         r = cbrt(hypot(A[1,1], μ))
         θ = atan(μ, A[1,1])
         s, c = sincos(θ/3)
@@ -3088,6 +3153,17 @@ end
 @views function _cbrt_quasi_triu!(A::AbstractMatrix{T}) where {T<:Real}
     m, n = size(A)
     (m == n) || throw(ArgumentError("_cbrt_quasi_triu!: Matrix A must be square."))
+    # If the eigenvalue 0 occurs more than once, the equations below are singular. Without a Jordan
+    # block larger than 1 for it, A = C*D, where M = D*C is nonsingular, and cbrt(A) = C*M^(-2/3)*D.
+    nz = findall(i -> !iszero(A[i,i]) || (i > 1 && !iszero(A[i,i-1])) || (i < n && !iszero(A[i+1,i])), 1:n)
+    if length(nz) < n - 1
+        C = A[:,nz]
+        D = A[nz,nz] \ A[nz,:]
+        M = D * C
+        B = C * (M \ cbrt(M)) * D
+        norm(B * B * B - A) + eps(T) * norm(B)^3 <= eps(T)^(1/4) * norm(A) || throw(SingularException(first(setdiff(1:n, nz))))
+        return copyto!(A, B)
+    end
     # Cube roots of 1x1 and 2x2 diagonal blocks
     i = 1
     sizes = ones(Int,n)

@@ -1372,4 +1372,57 @@ end
     @test issuccess(cholesky(SymTridiagonal([2.0, 2.0], [1.0]); check=false))
 end
 
+@testset "Multiplication by an empty Bidiagonal" begin
+    for uplo in (:U, :L)
+        A = Bidiagonal(Int[], Int[], uplo)
+        x, B, C = Int[], zeros(Int, 0, 3), zeros(Int, 3, 0)
+        @test lmul!(A, x) === x
+        @test lmul!(A, B) === B
+        @test rmul!(C, A) === C
+        @test_throws DimensionMismatch lmul!(A, C)
+        @test_throws DimensionMismatch rmul!(B, A)
+    end
+end
+
+@testset "eigmax, eigmin, and permute and scale in eigvals and eigen" begin
+    for B in (Bidiagonal([1.0, -2, 5], [2.0, 4], :U), Bidiagonal([1.0, -2, 5], [2.0, 4], :L))
+        @test eigmax(B) ≈ eigmax(Matrix(B))
+        @test eigmin(B) ≈ eigmin(Matrix(B))
+        @test eigvals(B; permute=false, scale=false) == eigvals(B)
+        @test eigen(B; permute=false, scale=false).values == eigen(B).values
+    end
+end
+
+@testset "svd keywords and nullspace" begin
+    for T in (Float32, Float64, ComplexF64, Int), uplo in (:U, :L)
+        # singular, with a nullspace of dimension one
+        B = Bidiagonal(T[1, 2, 0, 4, 0], T[1, 1, 1, 1], uplo)
+        A = Matrix(B)
+        ε = eps(real(float(T)))
+        for kw in ((;), (; full = true), (; full = false),
+                   (; alg = LinearAlgebra.DivideAndConquer()), (; alg = LinearAlgebra.QRIteration()))
+            F = svd(B; kw...)
+            @test F.U * Diagonal(F.S) * F.Vt ≈ A
+            @test F.S ≈ svdvals(A)
+            @test F.U' * F.U ≈ I
+            @test F.Vt * F.Vt' ≈ I
+        end
+        N = nullspace(B)
+        Nd = nullspace(A)
+        @test size(N) == size(Nd) == (5, 1)
+        @test norm(A * N) ≤ 100 * ε * norm(A)
+        @test N * N' ≈ Nd * Nd'
+    end
+    for alg in (LinearAlgebra.DivideAndConquer(), LinearAlgebra.QRIteration())
+        F = svd(Bidiagonal(Float64[], Float64[], :U); alg)
+        @test size(F.U) == size(F.Vt) == (0, 0)
+        @test isempty(F \ Float64[])
+    end
+    B = Bidiagonal([3.0, 2.0, 1.0], [1.0, 1.0], :U)
+    @test svd(B; atol = 1.5).S ≈ svd(Matrix(B); atol = 1.5).S
+    @test svd(B; rtol = 0.5).S ≈ svd(Matrix(B); rtol = 0.5).S
+    @test svd!(copy(B); full = true).S ≈ svdvals(Matrix(B))
+    @test_throws ArgumentError svd(B; alg = LinearAlgebra.RobustRepresentations())
+end
+
 end # module TestBidiagonal

@@ -37,6 +37,11 @@ let n = 10
             @test (k <= -1 ? istriu(H, k) : !istriu(H, k))
         end
         @test UpperHessenberg(H) === H
+        for (i, j) in ((typemin(Int8), 1), (n+1, 1), (2, 0))
+            @test !isassigned(H, i, j)
+            @test_throws BoundsError H[i,j]
+            @test_throws BoundsError H[i,j] = 0
+        end
         @test parent(H) === A
         @test Matrix(H) == Array(H) == H == AH
         @test real(H) == real(AH)
@@ -202,6 +207,24 @@ end
     @test Array(H) ≈ A
 end
 
+@testset "eigenvalues of very small UpperHessenberg matrices" begin
+    A = [4.0 3 -2; -2 2 4; 0 1 5]
+    @testset for T in (Float32, Float64, ComplexF32, ComplexF64), k in (0, 60, 110, 900, 1020)
+        x = ldexp(one(real(T)), -k)
+        iszero(x) && continue
+        H = UpperHessenberg(T.(A) .* x)
+        issubnormal(x) && continue
+        λ = eigvals(UpperHessenberg(T.(A)))
+        @test eigvals(H) ./ x ≈ λ
+        F = eigen(H)
+        @test F.values ./ x ≈ λ
+        @test (H ./ x) * F.vectors ≈ F.vectors * Diagonal(F.values ./ x)
+        S = schur(H)
+        @test S.Z * (S.T ./ x) * S.Z' ≈ A
+        @test sort(S.values ./ x, by=LinearAlgebra.eigsortby) ≈ λ
+    end
+end
+
 # check logdet on a matrix that has a positive determinant
 let A = [0.5 0.1 0.9 0.4; 0.9 0.7 0.5 0.4; 0.3 0.4 0.9 0.0; 0.4 0.0 0.0 0.5]
     @test logdet(hessenberg(A)) ≈ logdet(A) ≈ -3.5065578973199822
@@ -348,6 +371,25 @@ end
     end
 end
 
+@testset "singular value decomposition" begin
+    @testset for T in (Float16, Float64, ComplexF64)
+        # the entries of A below the subdiagonal are not part of H
+        A = T[1 2 3 4; 5 6 7 8; 9 10 11 12; 13 14 15 17]
+        H = UpperHessenberg(A)
+        M = Matrix(H)
+        @test svdvals(H) ≈ svdvals(M)
+        F = svd(H)
+        @test F.S ≈ svdvals(M)
+        # Float16 is computed in Float32, and the result converted back
+        @test eltype(svdvals(H)) == eltype(F.S) == real(T) && eltype(F.U) == eltype(F.Vt) == T
+        @test F.U * Diagonal(F.S) * F.Vt ≈ M
+        @test size(svd(H; full=true).U) == (4, 4)
+        @test cond(H) ≈ cond(M)
+        @test opnorm(H, 2) ≈ opnorm(M, 2)
+        @test H.data == A
+    end
+end
+
 @testset "generic multiplication with HessenbergQ and its adjoint" begin
     hessenbergQs(A) = (hessenberg(A).Q, hessenberg(Hermitian(A'A, :U)).Q, hessenberg(Hermitian(A'A, :L)).Q)
 
@@ -468,6 +510,68 @@ end
     BH = BigInt.(H)
     @test isa(det(BH), BigInt)
     @test det(BH) == det(Matrix(BH))
+end
+
+@testset "exact cancellation of a shift in the last diagonal entry" begin
+    for n in (2^53, -2^53), d in (-1, 1)
+        H = UpperHessenberg([n+1 0; 0 n+d])
+        @test logabsdet(H; shift=-n) === (0.0, Float64(d))
+    end
+end
+
+@testset "logabsdet of integers and rationals (Verne #3780)" begin
+    @test logabsdet(UpperHessenberg([5;;])) === logabsdet([5;;]) === (log(5.0), 1)
+    @test logabsdet(UpperHessenberg([-5//2;;])) === (log(2.5), -1//1)
+    for A in ([1 2 3; 4 5 6; 7 8 10], [1 2; 3 4]//3, [1 2; 3 4+im], [true true; true false], BigInt[1 2; 3 4], [-5;;])
+        H = UpperHessenberg(A)
+        for shift in (0, 2)
+            M = Matrix(H) + shift*I
+            l, s = logabsdet(H; shift)
+            @test l ≈ log(abs(det(M))) atol=1e-14
+            @test s ≈ sign(det(M))
+        end
+        @test logabsdet(H)[1] isa AbstractFloat
+    end
+    @test logdet(UpperHessenberg([1 2; -3 4])) ≈ log(10)
+    @test logabsdet(UpperHessenberg(zeros(Int, 0, 0))) === (0, 1)
+end
+
+@testset "show a shifted Hessenberg factorization" begin
+    A = [4.0 1 2; 1 3 0; 2 1 5]
+    F = hessenberg(A) + 2I
+    @test occursin("\nwith shift μI for μ = 2\nQ factor:", sprint(show, "text/plain", F))
+    @test !occursin("with shift", sprint(show, "text/plain", hessenberg(A)))
+end
+
+@testset "exact and singular solves (LinearAlgebra.jl issue 1902)" begin
+    M = [2//1 1 5; 1 2 -1//3; 0 3//2 1]
+    b, B = [1//1, 1, -1//2], [1//1 0; 2 1//3; 0 -1]
+    for M in (M, triu(complex.(M, M'), -1))
+        H = UpperHessenberg(M)
+        for op in (identity, transpose, adjoint)
+            A = op(H)
+            @test A \ b == op(M) \ b
+            @test A * (A \ b) == b
+            @test A \ B == op(M) \ B
+            @test (A \ B) isa Matrix{eltype(M)}
+            @test transpose(B) / A == transpose(transpose(op(M)) \ B)
+            @test (transpose(B) / A) * A == transpose(B)
+            @test transpose(b) / A == transpose(transpose(op(M)) \ b)
+        end
+    end
+    for S in ([1.0 2; 0 0], [1.0 2; 2 4], [0.0 1; 0 1], [1 2; 2 4], [1//1 2; 2 4], [0.0;;])
+        H, c = UpperHessenberg(S), ones(size(S, 1))
+        for A in (H, transpose(H), H')
+            @test_throws SingularException A \ c
+            @test_throws SingularException c' / A
+            @test_throws SingularException permutedims(c) / A
+        end
+    end
+end
+
+@testset "dot with a 1×1 UpperHessenberg matrix" begin
+    @test dot([2], UpperHessenberg([3;;]), [5]) === 30
+    @test dot([2.0im], UpperHessenberg([3.0 + im;;]), [5]) === dot([2.0im], [3.0 + im;;], [5])
 end
 
 end # module TestHessenberg

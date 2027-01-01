@@ -260,6 +260,17 @@ end
     end
 end
 
+@testset "pinv of a diagonal matrix with typemin" begin
+    for T in (Int8, Int16, Int32, Int64)
+        m = typemin(T)
+        # In Int64, 1 is below the tolerance
+        @test pinv(T[m 0; 0 1]) == pinv(Float64[m 0; 0 1]) == [inv(m) 0; 0 T !== Int64]
+        @test pinv(T[m 0; 0 m]) == pinv(Float64[m 0; 0 m]) == [inv(m) 0; 0 inv(m)]
+        @test pinv(Diagonal(T[m, 1]), 0.0) == Diagonal([inv(m), 1])
+        @test pinv(Diagonal(T[m, 1]), 0.1) == Diagonal([inv(m), T(1) > 0.1 * -float(m) ? 1 : 0])
+    end
+end
+
 @testset "Test pinv (rtol, atol)" begin
     M = [1 0 0; 0 1 0; 0 0 0]
     @test pinv(M,atol=1)== zeros(3,3)
@@ -835,6 +846,74 @@ end
                             abs(imag(z) + π/2) < abstol && real(z) <= 0 ||
                             abs(imag(z) - π/2) < abstol && real(z) <= 0),
                       eigen(asinh(A)).values)
+        end
+    end
+end
+
+@testset "asin, acos and asinh with eigenvalues b and -b on the branch cuts" begin
+    r(f, finv, A) = norm(f(complex(finv(A))) - A) / norm(A)
+    for T in (Float32, Float64), a in -3:3, b in 1:6, c in 1:6
+        A = T[a b; -c -a]
+        det(A) > 1.01 || continue
+        @test r(sinh, asinh, A) < 100 * eps(T)
+        @test r(sinh, asinh, complex(A)) < 100 * eps(T)
+        @test r(sin, asin, im * A) < 100 * eps(T)
+        @test r(cos, acos, im * A) < 100 * eps(T)
+    end
+end
+
+@testset "asinh and atan of a real matrix with eigenvalues on the branch cut" begin
+    @testset for A in ([0.0 2; -2 0], [0 -3; 3 0], [0.0 1.5 -1.2; -1.5 0 0.3; 1.2 -0.3 0], [0 2 1; -2 0 1; 0 0 1],
+                       [0.0 5 0 0; -5 0 0 0; 0 0 0 4; 0 0 -4 0], [0.0 2 1 0; -2 0 0 1; 0 0 0 2; 0 0 -2 0],
+                       [0 0.5; -0.5 0], [1.0 2; -2 1], [4.0 3 -2; -2 2 4; 0 1 5])
+        for B in (A, A', Float32.(A))
+            @test @inferred(asinh(B)) isa Matrix{float(eltype(B))}
+            @test @inferred(atan(B)) isa Matrix{float(eltype(B))}
+            @test sinh(asinh(B)) ≈ B
+            @test tan(atan(B)) ≈ B
+        end
+        @test sinh(asinh(complex(A))) ≈ A
+    end
+    for a in -3:3, b in 1:6, c in 1:6
+        A = Float64[a b; -c -a]
+        det(A) > 1.01 || continue
+        @test sinh(asinh(A)) ≈ A
+        @test tan(atan(A)) ≈ A
+    end
+    # the values on the right side of the cuts, where the real part of the eigenvalue is 0.0
+    @test asinh([0.0 2; -2 0]) ≈ [acosh(2) pi/2; -pi/2 acosh(2)]
+    @test atan([0.0 2; -2 0]) ≈ [pi/2 atanh(0.5); -atanh(0.5) pi/2]
+end
+
+@testset "functions of matrices with a negative eigenvalue more than once" begin
+    for A in ([-2.0 1 1; 0 -2 0; 0 0 -2], [-3.0 1 1; 0 -3 -1; 0 0 -2], [-2.0 0 0; 1 -2 0; 0 0 3])
+        @test tanh(atanh(A)) ≈ A
+        @test tanh(atanh(A')) ≈ A'
+    end
+    for A in ([0.0 2 1 0; -2 0 0 1; 0 0 0 2; 0 0 -2 0], [0 3 0 1; -3 0 1 0; 0 0 0 3; 0 0 -3 0])
+        @test tan(atan(A)) ≈ A
+        @test tan(atan(complex(A))) ≈ A
+    end
+    # the same eigenvalue on both sides of the branch cut
+    U = UpperTriangular([complex(-2.0, 0.0) 1 3; 0 complex(-2.0, -0.0) 1; 0 0 1])
+    @testset for V in (U, Matrix(U))
+        @test exp(log(V)) ≈ U
+        @test sqrt(V)^2 ≈ U
+        @test (V^0.5)^2 ≈ U
+        @test (V^(1/3))^3 ≈ U
+    end
+end
+
+@testset "sqrt, log and cbrt of very large and very small matrices" begin
+    # one real eigenvalue and a pair of complex ones, in both orders
+    @testset for T in (Float32, Float64), A in (T[2 -3 0; 2 5 -3; 3 -3 6], T[1 2 0; -2 1 1; 0 0 3], T[3 1 1; 0 1 2; 0 -2 1])
+        e = exponent(floatmax(T))
+        for k in (3 * ((e - 4) ÷ 3), 3 * (e ÷ 4), -3 * (e ÷ 4), -3 * ((e - 4) ÷ 3))
+            x = ldexp(one(T), k)
+            j = k - mod(k, 2)
+            @test sqrt(A * ldexp(one(T), j)) * ldexp(one(T), -(j ÷ 2)) ≈ sqrt(A)
+            @test log(A * x) ≈ log(A) + k * log(T(2)) * I
+            @test cbrt(A * x) * ldexp(one(T), -(k ÷ 3)) ≈ cbrt(A)
         end
     end
 end
@@ -1596,6 +1675,119 @@ end
     A = [0.5 0.0;0.0 2.0]
     for f ∈ (acos, asin, acosh, atanh)
         @test f(A) == f(complex(A))
+    end
+end
+
+@testset "bands given in another integer type (Verne #3774)" begin
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        k = typemin(T)
+        @test istriu([1 2; 3 4]', k)
+        @test !istril([1 2; 3 4]', k)
+        @test !istril(SymTridiagonal([1, 2], [3]), k)
+        @test triu!(collect([1 2; 3 4])', k) == [1 3; 2 4]
+    end
+    A = [1 2 3; 4 5 6; 7 8 9]
+    U, L = [1 2 3; 0 5 6; 0 0 9], [0 0 0; 4 0 0; 7 8 0]
+    types = (A -> A, transpose, adjoint, M -> UpperHessenberg(M)', M -> UpperTriangular(M)',
+             M -> transpose(LowerTriangular(M)), M -> SymTridiagonal(diag(M), diag(M, 1)),
+             M -> Tridiagonal(M), M -> Bidiagonal(M, :U)', M -> Diagonal(M))
+    for M in (A, U, L, zero(A)), f in types
+        B = f(M)
+        for T in (UInt8, UInt16, UInt32, UInt, UInt128, Int8, Int128, BigInt), k in 0:3
+            for g in (T in (UInt, UInt128) ? (diag,) : (istriu, istril, diag, triu, tril))
+                # triu and tril of a banded matrix refuse this band
+                k == 3 && B isa LinearAlgebra.BandedMatrix && g in (triu, tril) && continue
+                @test g(B, T(k)) == g(B, k)
+                T <: Unsigned || @test g(B, T(-k)) == g(B, -k)
+            end
+            @test diagind(B, T(k), IndexCartesian()) == diagind(B, k, IndexCartesian())
+            @test diagind(B, T(k)) == diagind(B, k)
+        end
+        for g in (istriu, istril)
+            @test g(B, typemin(Int8)) == g(B, -128)
+        end
+    end
+    @test isempty(diag(A, 0x05))
+    @test isempty(diag(A, UInt(5)))
+    @test isempty(diag(A', UInt(5)))
+    @test isempty(diag(A, typemax(UInt)))
+end
+
+@testset "bands far outside the matrix (Verne #3784)" begin
+    @test LinearAlgebra.isbanded([1 2; 3 4], typemin(Int), typemax(Int))
+    @test !LinearAlgebra.isbanded([1 2; 3 4], big(0), 0x01)
+    A = [1 2 3; 4 5 6; 7 8 9]
+    for M in (A, triu(A), tril(A), zero(A), A[1:2, :], A[:, 1:2], A[1:1, 1:1], A[1:0, 1:0], BigInt.(A)),
+            f in (identity, transpose, adjoint, M -> view(M, :, :), M -> PermutedDimsArray(M, (2, 1)),
+                UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular, UpperHessenberg,
+                M -> UpperHessenberg(M)', Symmetric, Hermitian, Diagonal, Tridiagonal,
+                M -> Bidiagonal(M, :L), M -> SymTridiagonal(diag(M), diag(M, 1)))
+        f in (identity, transpose, adjoint) || size(M, 1) == size(M, 2) || continue
+        B = f(M)
+        D = Matrix(B)
+        for k in (typemin(Int), typemin(Int) + 1, typemax(Int) - 1, typemax(Int), typemax(UInt), big(2)^70,
+                  UInt(0), UInt(1), UInt(2), UInt(3), UInt(5))
+            i = Int(clamp(big(k), -9, 9))
+            @test istriu(B, k) == istriu(D, i)
+            @test istril(B, k) == istril(D, i)
+            @test triu!(copy(D), k) == triu(D, i)
+            @test tril!(copy(D), k) == tril(D, i)
+            B isa LinearAlgebra.BandedMatrix && continue # refuses the band
+            @test triu(B, k) == triu(D, i)
+            @test tril(B, k) == tril(D, i)
+        end
+    end
+end
+
+@testset "diagonal offsets and unsigned dimensions" begin
+    n = 1 << (Sys.WORD_SIZE - 2)
+    @test collect(diagind(1, n, UInt(n-1))) == [n]
+    @test isempty(diagind(1, n, UInt(n)))
+    @test isempty(diagind(IndexCartesian(), 1, n, UInt(n)))
+    @test length(diagind(UInt(2), 3, UInt(1))) === UInt(2)
+    @test isempty(diagind(UInt(2), 3, -3))
+    @test first(diagind(1, 1, big(n)*2)) == big(n)*2 + 1
+    @test first(diagind(IndexCartesian(), 1, 1, UInt(2))) == CartesianIndex(1, 3)
+    A = ones(Int, 3, 1)
+    @test isempty(diagview(A, typemax(UInt)))
+    @test isempty(diagview(A, big(2)^75))
+    for M in (zeros(0, 2), zeros(1, 1))
+        @test typeof(diagview(M', typemax(UInt))) === typeof(diagview(M, UInt(1)))
+    end
+    for B in (adjoint(A), transpose(A))
+        @test isempty(diagview(B, typemax(UInt)))
+        @test parentindices(diagview(B, UInt(0))) === parentindices(diagview(A, UInt(0)))
+    end
+    for k in (typemin(Int), typemin(Int)+1, typemax(Int), typemax(UInt)-1)
+        @test isempty(diagind(A, k))
+        @test isempty(diagind(A, k, IndexCartesian()))
+    end
+end
+
+struct CustomDiagStyle <: Base.IndexStyle end
+LinearAlgebra.diagind(::CustomDiagStyle, m, n, k=0) = diagind(IndexLinear(), m, n, k)
+
+@testset "diagind of a reshaped reinterpreted array (Verne #3779)" begin
+    @test diagind(CustomDiagStyle(), 2, 2) == 1:3:4
+    @test diagind(CustomDiagStyle(), 2, 2, 1) == 3:3:3
+    A = reinterpret(reshape, Float32, [1.0, 2.0, 3.0])
+    M = Array(A)
+    for k in -3:4
+        @test diag(A, k) == diag(M, k)
+        @test A[diagind(A, k)] == diag(M, k)
+        @test diagind(A, k, IndexLinear()) == diagind(M, k)
+    end
+    B = reinterpret(reshape, Float32, [1.0, 2.0])
+    N = Array(B)
+    @test det(B) == det(N)
+    @test tr(B) == tr(N)
+    @test B + I == N + I
+    @test exp(B) ≈ exp(N)
+end
+
+@testset "a Matrix of an array of unknown element type is a Matrix to inference" begin
+    for T in (AbstractArray, Any)
+        @test Base.infer_return_type(x -> map(Matrix{Int}, x), Tuple{Vector{T}}) == Vector{Matrix{Int}}
     end
 end
 

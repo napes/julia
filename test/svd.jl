@@ -324,6 +324,10 @@ end
     @test rank(svd([1.0 0.0; 0.0 1.0]), atol=1.01) == 0
 
     @test rank(svd([1.0 2.0; 2.0 4.0])) == 1
+    # an absolute tolerance replaces the relative one, as for a matrix
+    @test rank(svd([1.0 0.0; 0.0 1e-20]), atol=1e-30) == rank([1.0 0.0; 0.0 1e-20], atol=1e-30) == 2
+    @test rank(svd([1.0 0.0; 0.0 1e-20]), atol=1e-30, rtol=1e-10) == 1
+    @test rank(svd(zeros(0, 0))) == rank(svd(zeros(3, 0))) == rank(svd(zeros(0, 3))) == 0
     @test rank(svd([1.0 2.0 3.0; 4.0 5.0 6.0 ; 7.0 8.0 9.0])) == 2
 end
 
@@ -356,6 +360,20 @@ end
     # tall matrices: thin and full SVDs both have the complete V
     for T in (A2, randn(7, 3))
         @test size(nullspace(svd(T))) == size(nullspace(svd(T; full = true))) == size(nullspace(T))
+    end
+end
+
+@testset "options of svd for symmetric matrices" begin
+    for T in (Float16, Float32, Float64, ComplexF64), A in (T[2 1; 1 2], T[1 0 2; 0 5 0; 2 0 1])
+        for S in (Symmetric(real(A)), Hermitian(A))
+            for alg in (LinearAlgebra.DivideAndConquer(), LinearAlgebra.QRIteration())
+                @test svd(S; alg).S ≈ svd(A).S
+                @test Matrix(svd(S; alg, full=true)) ≈ A
+            end
+            @test svd(S; rtol=0.5).S ≈ svd(A; rtol=0.5).S
+            @test svd(S; atol=2).S ≈ svd(A; atol=2).S
+            @test count(iszero, svd(S; atol=2).S) >= 1
+        end
     end
 end
 
