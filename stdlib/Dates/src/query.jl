@@ -84,6 +84,7 @@ end
 
 # Monday = 1....Sunday = 7
 dayofweek(days) = mod1(days, 7)
+dayofweek(days::Base.BitUnsigned) = mod1(promote(days, 7)...)
 
 # Number of days in year
 """

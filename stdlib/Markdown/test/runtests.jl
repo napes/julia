@@ -2005,6 +2005,18 @@ end
     end
 end
 
+@testset "a document in a command is one argument" begin
+    d = Markdown.parse("a\n\n---\n\nb")
+    @test length(collect(d)) == 3
+    @test collect(`x $d`) == ["x", string(d)]
+    @test collect(`x --m=$d.`) == ["x", "--m=$d."]
+    @test collect(`x $d$d`) == ["x", "$d$d"]
+    @test collect(`x $([d, d])`) == ["x", string(d), string(d)]
+    # provisional, crutcher/verne#4462: as in 1.13; 1.14.0-rc2 gives no argument
+    @test collect(`x $(Markdown.parse(""))`) == ["x", ""]
+    @test_throws ArgumentError `x $(Markdown.parse("a\0b"))`
+end
+
 include("test_spec_roundtrip_common.jl")
 include("test_spec_roundtrip_github.jl")
 include("test_spec_roundtrip_julia.jl")

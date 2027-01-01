@@ -77,8 +77,14 @@ corresponding `DateTime`. If `localtime` is `true`, then the output is in the ho
 system's local time zone, otherwise it is in UTC/GMT.
 """
 function unix2datetime(x::Real; localtime::Bool=false)
-    # Rounding should match `now` below
-    ms = trunc(Int64, Int64(1000) * x)
+    # Truncate like `now` below, except where `x` is the number of seconds
+    # that `datetime2unix` gives for a whole millisecond.
+    y = Int64(1000) * x
+    ms = trunc(Int64, y)
+    if x isa AbstractFloat
+        nearest = round(Int64, y)
+        oftype(x, nearest) / 1000 == x && (ms = nearest)
+    end
     if localtime
         s, ms = divrem(ms, 1000)
         return DateTime(Libc.TmStruct(s)) + Millisecond(ms)

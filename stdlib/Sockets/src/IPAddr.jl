@@ -218,40 +218,38 @@ function parse(::Type{IPv4}, str::AbstractString)
     IPv4(ret)
 end
 
-function parseipv6fields(fields,num_fields)
-    if length(fields) > num_fields
-        throw(ArgumentError("too many fields in IPv6 address"))
-    end
-    cf = 7
-    ret = UInt128(0)
-    for f in fields
-        if isempty(f)
-            # ::abc:... and ..:abc::
-            if cf != 7 && cf != 0
-                cf -= num_fields-length(fields)
-            end
-            cf -= 1
-            continue
-        end
-        ret |= UInt128(parse(Int, f, base = 16))<<(cf*16)
-        cf -= 1
-    end
-    ret
-end
-parseipv6fields(fields) = parseipv6fields(fields,8)
-
 function parse(::Type{IPv6}, str::AbstractString)
-    fields = split(str,':')
-    if length(fields) > 8
-        throw(ArgumentError("too many fields in IPv6 address"))
-    elseif length(fields) == 8
-        return IPv6(parseipv6fields(fields))
-    elseif in('.',fields[end])
-        return IPv6((parseipv6fields(fields[1:(end-1)],6))
-            | parse(IPv4, fields[end]).host )
-    else
-        return IPv6(parseipv6fields(fields))
+    fields = split(str, ':')
+    # Leave one empty field for ::, even at either end. An IPv4 tail
+    # occupies two of the eight 16-bit fields.
+    lo = 1 + startswith(str, "::")
+    hi = length(fields) - endswith(str, "::")
+    dotted = '.' in fields[end]
+    n = hi - lo + 1 + dotted
+    n > 8 && throw(ArgumentError("too many fields in IPv6 address"))
+
+    compressed = false
+    ret = UInt128(0)
+    for i in lo:hi
+        f = fields[i]
+        if isempty(f)
+            if compressed || i == 1 || i == length(fields)
+                throw(ArgumentError("invalid use of ':' in IPv6 address"))
+            end
+            compressed = true
+            ret <<= 16 * (9 - n) # the empty field itself and the 8 - n missing fields
+        elseif dotted && i == hi
+            ret = (ret << 32) | parse(IPv4, f).host
+        else
+            r = parse(Int, f, base = 16)
+            if r < 0 || r > 0xffff
+                throw(ArgumentError("IPv6 field out of range (must be 0-ffff)"))
+            end
+            ret = (ret << 16) | UInt128(r)
+        end
     end
+    !compressed && n < 8 && throw(ArgumentError("too few fields in IPv6 address"))
+    return IPv6(ret)
 end
 
 #

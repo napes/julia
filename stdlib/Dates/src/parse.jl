@@ -316,7 +316,11 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 val === nothing && break error
                 tms, j = val
                 tms *= 10 ^ (3 - (j - i))
-                j > end_pos || break error
+                # More digits may follow if nothing is lost without them.
+                while j <= end_pos
+                    c, j = iterate(s, j)::Tuple{Char, Int}
+                    c == '0' || break error
+                end
             end
         end
 

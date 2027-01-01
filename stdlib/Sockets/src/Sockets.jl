@@ -111,6 +111,7 @@ if OS_HANDLE != RawFD
 end
 
 Base.fd(sock::TCPSocket) = Base._fd(sock)
+Base._surely_eof(sock::TCPSocket) = Base._surely_ended(sock)
 
 
 mutable struct TCPServer <: LibuvServer

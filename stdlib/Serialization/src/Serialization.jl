@@ -588,8 +588,8 @@ end
 
 function serialize(s::AbstractSerializer, @nospecialize(u::Union))
     serialize_type(s, Union, false)
-    serialize(s, u.a)
-    serialize(s, u.b)
+    serialize(s, getfield(u, :a))
+    serialize(s, getfield(u, :b))
 end
 
 function serialize(s::AbstractSerializer, t::Task)
@@ -625,7 +625,7 @@ function serialize(s::AbstractSerializer, g::GlobalRef)
 
         v = getglobal(g.mod, g.name)
         unw = unwrap_unionall(v)
-        if isa(unw,DataType) && v === unw.name.wrapper && should_send_whole_type(s, unw)
+        if isa(unw,DataType) && v === getfield(unw, :name).wrapper && should_send_whole_type(s, unw)
             # handle references to types in Main by sending the whole type.
             # needed to be able to send nested functions (#15451).
             writetag(s.io, FULL_GLOBALREF_TAG)
@@ -649,20 +649,20 @@ function serialize_typename(s::AbstractSerializer, t::Core.TypeName)
     serialize(s, t.name)
     serialize(s, t.names)
     primary = unwrap_unionall(t.wrapper)
-    serialize(s, primary.super)
-    serialize(s, primary.parameters)
-    serialize(s, primary.types)
+    serialize(s, getfield(primary, :super))
+    serialize(s, getfield(primary, :parameters))
+    serialize(s, getfield(primary, :types))
     serialize(s, Base.issingletontype(primary))
     serialize(s, t.flags & 0x1 == 0x1) # .abstract
     serialize(s, t.flags & 0x2 == 0x2) # .mutable
-    serialize(s, Int32(length(primary.types) - t.n_uninitialized))
+    serialize(s, Int32(length(getfield(primary, :types)) - t.n_uninitialized))
     serialize(s, t.max_methods)
-    ms = Base.matches_to_methods(Base._methods_by_ftype(Tuple{t.wrapper, Vararg}, -1, Base.get_world_counter()), t, nothing).ms
+    ms = Base._method_table(Tuple{t.wrapper, Vararg}, t, nothing, Base.get_world_counter()).ms
     if t.singletonname !== t.name || !isempty(ms)
         serialize(s, t.singletonname)
         serialize(s, ms)
         serialize(s, t.max_args)
-        kws = Base.matches_to_methods(Base._methods_by_ftype(Tuple{typeof(Core.kwcall), Any, t.wrapper, Vararg}, -1, Base.get_world_counter()), t, nothing).ms
+        kws = Base._method_table(Tuple{typeof(Core.kwcall), Any, t.wrapper, Vararg}, t, nothing, Base.get_world_counter()).ms
         if isempty(kws)
             writetag(s.io, UNDEFREF_TAG)
         else
@@ -676,14 +676,14 @@ end
 
 # decide whether to send all data for a type (instead of just its name)
 function should_send_whole_type(s, t::DataType)
-    tn = t.name
+    tn = getfield(t, :name)
     # TODO improve somehow?
     # send whole type for anonymous functions in Main
     name = tn.singletonname
     mod = tn.module
     mod === __deserialized_types__ && return true
     isanonfunction = mod === Main && # only Main
-        t.super === Function && # only Functions
+        getfield(t, :super) === Function && # only Functions
         unsafe_load(unsafe_convert(Ptr{UInt8}, tn.name)) == UInt8('#') && # hidden type
         (!isdefined(mod, name) || t != typeof(getglobal(mod, name))) # XXX: 95% accurate test for this being an inner function
         # TODO: more accurate test? (tn.name !== "#" name)
@@ -692,27 +692,29 @@ end
 
 function serialize_type_data(s, @nospecialize(t::DataType))
     whole = should_send_whole_type(s, t)
-    iswrapper = (t === unwrap_unionall(t.name.wrapper))
+    tn = getfield(t, :name)
+    iswrapper = (t === unwrap_unionall(tn.wrapper))
     if whole && iswrapper
         writetag(s.io, WRAPPER_DATATYPE_TAG)
-        serialize(s, t.name)
+        serialize(s, tn)
         return
     end
     serialize_cycle(s, t) && return
     if whole
         writetag(s.io, FULL_DATATYPE_TAG)
-        serialize(s, t.name)
+        serialize(s, tn)
     else
         writetag(s.io, DATATYPE_TAG)
         serialize(s, nameof(t))
         serialize(s, parentmodule(t))
     end
-    if !isempty(t.parameters)
+    params = getfield(t, :parameters)
+    if !isempty(params)
         if iswrapper
             write(s.io, Int32(0))
         else
-            write(s.io, Int32(length(t.parameters)))
-            for p in t.parameters
+            write(s.io, Int32(length(params)))
+            for p in params
                 serialize(s, p)
             end
         end
@@ -776,17 +778,17 @@ function serialize(s::AbstractSerializer, u::UnionAll)
     writetag(s.io, UNIONALL_TAG)
     n = 0; t = u
     while isa(t, UnionAll)
-        t = t.body
+        t = getfield(t, :body)
         n += 1
     end
-    if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
+    if isa(t, DataType) && t === unwrap_unionall(getfield(t, :name).wrapper)
         write(s.io, UInt8(1))
         write(s.io, Int16(n))
         serialize(s, t)
     else
         write(s.io, UInt8(0))
-        serialize(s, u.var)
-        serialize(s, u.body)
+        serialize(s, getfield(u, :var))
+        serialize(s, getfield(u, :body))
     end
 end
 
@@ -1044,7 +1046,7 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
         return GlobalRef(deserialize(s)::Module, deserialize(s)::Symbol)
     elseif b == FULL_GLOBALREF_TAG
         ty = deserialize(s)
-        tn = unwrap_unionall(ty).name
+        tn = getfield(unwrap_unionall(ty), :name)
         return GlobalRef(tn.module, tn.name)
     elseif b == LONGTUPLE_TAG
         return deserialize_tuple(s, Int(read(s.io, Int32)::Int32))
@@ -1093,7 +1095,7 @@ function handle_deserialize(s::AbstractSerializer, b::Int32)
         return deserialize_dict(s, t)
     end
     t = desertag(b)::DataType
-    if ismutabletype(t) && length(t.types) > 0  # manual specialization of fieldcount
+    if ismutabletype(t) && length(getfield(t, :types)) > 0  # manual specialization of fieldcount
         slot = s.counter; s.counter += 1
         push!(s.pending_refs, slot)
     end
@@ -1677,7 +1679,7 @@ function deserialize_typename(s::AbstractSerializer, number)
         ndt = ccall(:jl_new_datatype, Any, (Any, Any, Any, Any, Any, Any, Any, Cint, Cint, Cint),
                     tn, tn.module, super, parameters, names, types, attrs,
                     abstr, mutabl, ninitialized)
-        @assert tn == ndt.name
+        @assert tn == getfield(ndt, :name)
         ccall(:jl_set_const, Cvoid, (Any, Any, Any), tn.module, tn.name, tn.wrapper)
         ty = tn.wrapper
         tn.max_methods = maxm
@@ -1722,7 +1724,7 @@ function deserialize_datatype(s::AbstractSerializer, full::Bool)
         mod = deserialize(s)::Module
         ty = getglobal(mod, name)
     end
-    if isa(ty,DataType) && isempty(ty.parameters)
+    if isa(ty,DataType) && isempty(getfield(ty, :parameters))
         t = ty
     else
         np = Int(read(s.io, Int32)::Int32)
@@ -1761,16 +1763,16 @@ function deserialize(s::AbstractSerializer, ::Type{UnionAll})
     else
         n = read(s.io, Int16)
         t = deserialize(s)::DataType
-        w = t.name.wrapper
+        w = getfield(t, :name).wrapper
         k = 0
         while isa(w, UnionAll)
-            w = w.body
+            w = getfield(w, :body)
             k += 1
         end
-        w = t.name.wrapper
+        w = getfield(t, :name).wrapper
         k -= n
         while k > 0
-            w = w.body
+            w = getfield(w, :body)
             k -= 1
         end
         return w
@@ -1817,7 +1819,7 @@ end
 
 # default DataType deserializer
 function deserialize(s::AbstractSerializer, t::DataType)
-    nf = length(t.types)
+    nf = length(getfield(t, :types))
     if isprimitivetype(t)
         return read(s.io, t)
     elseif ismutabletype(t)

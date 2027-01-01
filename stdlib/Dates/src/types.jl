@@ -767,6 +767,13 @@ Base.isless(x::T, y::T) where {T<:TimeType} = isless(value(x), value(y))
 Base.isless(x::TimeType, y::TimeType) = isless(promote(x, y)...)
 (==)(x::T, y::T) where {T<:TimeType} = (==)(value(x), value(y))
 (==)(x::TimeType, y::TimeType) = (===)(promote(x, y)...)
+# A Date can be well outside the DateTime domain. Widen before converting
+# days to milliseconds so two different midnights cannot wrap to the same time.
+_midnight_ms(x::Date) = Int128(value(x)) * 86400000
+Base.isless(x::Date, y::DateTime) = _midnight_ms(x) < value(y)
+Base.isless(x::DateTime, y::Date) = value(x) < _midnight_ms(y)
+(==)(x::Date, y::DateTime) = _midnight_ms(x) == value(y)
+(==)(x::DateTime, y::Date) = y == x
 # A Timestamp compares with a Date, a DateTime, or a Timestamp of another resolution
 # by (day, nanosecond of day). Promotion would throw for values outside the range of
 # the promoted type.

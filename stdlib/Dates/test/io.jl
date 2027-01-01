@@ -517,6 +517,18 @@ end
     @test Dates.parse_components("." * rpad(999, 10, '0'), Dates.DateFormat(".s")) == [Dates.Millisecond(999)]
 end
 
+@testset "zeros behind the milliseconds" begin
+    for (s, ms) in (("1000", 100), ("120000", 120), ("1230000000000000000000000", 123), ("0000", 0))
+        str = "2000-01-02T03:04:05." * s
+        dt = Dates.DateTime(2000, 1, 2, 3, 4, 5, ms)
+        @test Dates.DateTime(str) == parse(Dates.DateTime, str) == tryparse(Dates.DateTime, str) == dt
+    end
+    for s in ("1234", "0001", "1000x", "10x0", "1000 ")
+        @test_throws ArgumentError Dates.DateTime("2000-01-02T03:04:05." * s)
+        @test tryparse(Dates.DateTime, "2000-01-02T03:04:05." * s) === nothing
+    end
+end
+
 @testset "fractional second code `n`" begin
     # digits parse as a fraction of a second, down to nanosecond resolution
     @test Dates.parse_components(".1", Dates.DateFormat(".n")) == [Dates.Nanosecond(100000000)]

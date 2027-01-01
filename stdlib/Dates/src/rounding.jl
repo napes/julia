@@ -309,7 +309,13 @@ julia> round(DateTime(2016, 8, 6, 12, 0, 0), Day)
 Valid rounding modes for `round(::TimeType, ::Period, ::RoundingMode)` are
 `RoundNearestTiesUp` (default), `RoundDown` (`floor`), and `RoundUp` (`ceil`).
 """
-function Base.round(dt::TimeType, p::Period, ::RoundingMode{:NearestTiesUp})
+function Base.round(dt::TimeType, p::Period, mode::RoundingMode{:NearestTiesUp})
+    # A package's own TimePeriod may define only floor and arithmetic.
+    if dt isa Time && p isa TimePeriod && p isa FixedPeriod
+        value(p) < 1 && throw(DomainError(p))
+        # Round elapsed nanoseconds before Time wraps the upper bound at midnight.
+        return Time(round(dt.instant, Nanosecond(p), mode))
+    end
     f, c = floorceil(dt, p)
     return (dt - f) < (c - dt) ? f : c
 end

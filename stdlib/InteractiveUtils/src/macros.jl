@@ -135,7 +135,7 @@ end
 
 function construct_callable(@nospecialize(func::Type))
     # Support function singleton types such as `(::typeof(f))(args...)`
-    Base.issingletontype(func) && isdefined(func, :instance) && return func.instance
+    Base.issingletontype(func) && isdefined(func, :instance) && return getfield(func, :instance)
     # Don't support type annotations otherwise, we don't want to give wrong answers
     # for callables such as `(::Returns{Int})(args...)` where using `Returns{Int}`
     # would give us code for the constructor, not for the callable object.

@@ -90,6 +90,8 @@ for op in (:rem, :mod)
 end
 
 (*)(x::P, y::Real) where {P<:Period} = P(value(x) * y)
+# the product of an `Int64` and one of these would be unsigned
+(*)(x::P, y::Union{UInt64,UInt128}) where {P<:Period} = P(widemul(value(x), y))
 (*)(y::Real, x::Period) = x * y
 
 (*)(A::Period, B::AbstractArray) = Broadcast.broadcast_preserving_zero_d(*, A, B)
@@ -215,6 +217,9 @@ Reduces the `Period` into its canonical form by applying the following rules:
   into multiple `Period`s (eg. `Hour(30)` becomes `Day(1) + Hour(6)`)
 * `Period`s with opposite signs will be combined when possible
   (eg. `Hour(1) - Day(1)` becomes `-Hour(23)`)
+* `Quarter`s are kept, unless their sign is opposite to that of the years and
+  months, or the years are beyond the range of `Year`. They then count as three
+  months each.
 
 # Examples
 ```jldoctest
@@ -235,32 +240,48 @@ julia> canonicalize(Dates.Minute(50000))
     Prior to Julia 1.6, the argument of `canonicalize` could only be a `CompoundPeriod`.
 """
 canonicalize(x::Period) = canonicalize(CompoundPeriod(x))
-function canonicalize(x::CompoundPeriod)
+canonicalize(x::CompoundPeriod) = _canonicalize(x, true)
+function _canonicalize(x::CompoundPeriod, keepquarters::Bool)
     # canonicalize Periods by pushing "overflow" into a coarser period.
     p = x.periods
     n = length(p)
+    months = Int128(0)
+    quarters = Int128(0)
+    # Next to a custom unit of the same length, calendar units stay in their places and carry
+    # like the others: moved to the end, they would come after it.
+    # A lone custom unit needn't have a length.
+    tied = n > 1 && any(p) do period
+        !(period isa Union{FixedPeriod,OtherPeriod}) &&
+            tons(oneunit(period)) in (tons(Month(1)), tons(Quarter(1)), tons(Year(1)))
+    end
     if n > 0
         pc = sizehint!(Period[], n)
-        P = typeof(p[n])
-        v = value(p[n])
-        i = n - 1
-        while true
-            Pc, f = coarserperiod(P)
-            if i > 0 && typeof(p[i]) == P
-                v += value(p[i])
-                i -= 1
+        i = n
+        while i > 0
+            period = p[i]
+            i -= 1
+            # Combine all calendar units before carrying. Even the final number
+            # of whole years can be outside the range of Year.
+            if !tied && period isa Quarter
+                quarters += value(period)
+                continue
+            elseif !tied && period isa OtherPeriod
+                months += _months(period)
+                continue
             end
-            v0 = f == 1 ? v : rem(v, f)
-            v0 != 0 && push!(pc, P(v0))
-            if v != v0
+            P = typeof(period)
+            v = value(period)
+            while true
+                Pc, f = coarserperiod(P)
+                if i > 0 && typeof(p[i]) == P
+                    v += value(p[i])
+                    i -= 1
+                end
+                v0 = f == 1 ? v : rem(v, f)
+                v0 != 0 && push!(pc, P(v0))
+                v == v0 && break
                 P = Pc
                 v = div(v - v0, f)
-            elseif i > 0
-                P = typeof(p[i])
-                v = value(p[i])
-                i -= 1
-            else
-                break
             end
         end
         p = reverse!(pc)
@@ -314,6 +335,20 @@ function canonicalize(x::CompoundPeriod)
         p = reverse!(pc)
     end
 
+    if !keepquarters || sign(quarters) * sign(months) < 0 ||
+            !(typemin(Int64) <= div(months, 12) <= typemax(Int64))
+        months += 3 * quarters
+        quarters = Int128(0)
+    end
+    years = clamp(div(months, 12), Int64)
+    months -= 12 * Int128(years)
+    if !(typemin(Int64) <= months <= typemax(Int64))
+        quarters = Int128(clamp(div(months, 3), Int64))
+        months -= 3 * quarters
+    end
+    iszero(years) || push!(p, Year(years))
+    iszero(quarters) || push!(p, Quarter(quarters))
+    iszero(months) || push!(p, Month(months))
     return CompoundPeriod(p)
 end
 
@@ -350,15 +385,16 @@ GeneralPeriod = Union{Period, CompoundPeriod}
 
 (==)(x::CompoundPeriod, y::Period) = x == CompoundPeriod(y)
 (==)(x::Period, y::CompoundPeriod) = y == x
-(==)(x::CompoundPeriod, y::CompoundPeriod) = canonicalize(x).periods == canonicalize(y).periods
+# Equal numbers of months are equal, however they are split into quarters.
+(==)(x::CompoundPeriod, y::CompoundPeriod) =
+    _canonicalize(x, false).periods == _canonicalize(y, false).periods
 
 Base.isequal(x::CompoundPeriod, y::Period) = isequal(x, CompoundPeriod(y))
 Base.isequal(x::Period, y::CompoundPeriod) = isequal(y, x)
 Base.isequal(x::CompoundPeriod, y::CompoundPeriod) = isequal(x.periods, y.periods)
 
 # Capture TimeType+-Period methods
-(+)(a::TimeType, b::Period, c::Period) = (+)(a, b + c)
-(+)(a::TimeType, b::Period, c::Period, d::Period...) = (+)((+)(a, b + c), d...)
+(+)(a::TimeType, b::Period, c::Period, d::Period...) = (+)(a, (+)(b, c, d...))
 
 function (+)(x::TimeType, y::CompoundPeriod)
     for p in y.periods
@@ -375,7 +411,7 @@ function (-)(x::TimeType, y::CompoundPeriod)
     return x
 end
 
-Base.iszero(x::CompoundPeriod) = isempty(canonicalize(x).periods)
+Base.iszero(x::CompoundPeriod) = isempty(_canonicalize(x, false).periods)
 Base.zero(::Union{CompoundPeriod,Type{CompoundPeriod}}) = CompoundPeriod()
 
 # Fixed-value Periods (periods corresponding to a well-defined time interval,
@@ -421,8 +457,15 @@ define_conversions([(:Week, 7), (:Day, 24), (:Hour, 60), (:Minute, 60), (:Second
                     (:Millisecond, 1000), (:Microsecond, 1000), (:Nanosecond, 1)])
 define_conversions([(:Year, 4), (:Quarter, 3), (:Month, 1)])
 
-# fixed is not comparable to other periods, except when both are zero (#37459)
+# Converting to a Month can overflow even when only comparing or hashing.
 const OtherPeriod = Union{Month, Quarter, Year}
+_months(p::Year) = 12 * Int128(value(p))
+_months(p::Quarter) = 3 * Int128(value(p))
+_months(p::Month) = Int128(value(p))
+(==)(x::OtherPeriod, y::OtherPeriod) = _months(x) == _months(y)
+Base.isless(x::OtherPeriod, y::OtherPeriod) = _months(x) < _months(y)
+
+# Fixed periods are comparable to calendar periods only when both are zero (#37459).
 (==)(x::FixedPeriod, y::OtherPeriod) = iszero(x) & iszero(y)
 (==)(x::OtherPeriod, y::FixedPeriod) = y == x
 
@@ -432,10 +475,7 @@ otherperiod_seed(x) = iszero(value(x)) ? zero_or_fixedperiod_seed : nonzero_othe
 # tons() will overflow for periods longer than ~300,000 years, implying a hash collision
 # which is relatively harmless given how infrequently such periods should appear
 Base.hash(x::FixedPeriod, h::UInt) = hash(tons(x), h + zero_or_fixedperiod_seed)
-# Overflow can also happen here for really long periods (~8e17 years)
-Base.hash(x::Year, h::UInt) = hash(12 * value(x), h + otherperiod_seed(x))
-Base.hash(x::Quarter, h::UInt) = hash(3 * value(x), h + otherperiod_seed(x))
-Base.hash(x::Month, h::UInt) = hash(value(x), h + otherperiod_seed(x))
+Base.hash(x::OtherPeriod, h::UInt) = hash(_months(x), h + otherperiod_seed(x))
 
 function Base.hash(x::CompoundPeriod, h::UInt)
     isempty(x.periods) && return hash(0, h + zero_or_fixedperiod_seed)
@@ -450,7 +490,50 @@ Base.isless(x::OtherPeriod, y::FixedPeriod) = throw(MethodError(isless, (x, y)))
 
 Base.isless(x::Period, y::CompoundPeriod) = CompoundPeriod(x) < y
 Base.isless(x::CompoundPeriod, y::Period) = x < CompoundPeriod(y)
-Base.isless(x::CompoundPeriod, y::CompoundPeriod) = tons(x) < tons(y)
+function Base.isless(x::CompoundPeriod, y::CompoundPeriod)
+    a, b = _comparison_ns(x), _comparison_ns(y)
+    (a === nothing || b === nothing) && return tons(x) < tons(y)
+    return a < b
+end
+
+# Keep the same mean calendar month as days(::Month), but distinguish adjacent
+# periods even at the limits of Year. A 400-year cycle has 146097 days.
+const MEAN_MONTH_NS = (NS_PER_DAY ÷ 4800) * 146097
+# Each operand has one exact value, whatever it is compared with. Otherwise
+# three compound periods can be less than each other in a circle.
+function _comparison_ns(x::CompoundPeriod)
+    ns = Int128(0)
+    custom = Rational{BigInt}(0)
+    for p in x.periods
+        if p isa OtherPeriod
+            ns += _months(p) * MEAN_MONTH_NS
+        elseif p isa FixedPeriod
+            ns += Int128(value(p)) * tons(oneunit(p))
+        else
+            c = _custom_ns(p)
+            c === nothing && return nothing
+            custom += c
+        end
+    end
+    return iszero(custom) ? ns : ns + custom
+end
+
+# A custom unit may supply only tons. When that is a float, and one unit has a
+# whole number of nanoseconds, take the exact multiple, so that the unit stays
+# equal to a calendar period of the same length.
+function _custom_ns(p::Period)
+    t = tons(p)
+    t isa Union{Integer,Rational,AbstractFloat} && isfinite(t) || return nothing
+    if t isa AbstractFloat && value(p) isa Integer
+        u = tons(oneunit(p))
+        if u isa AbstractFloat && isinteger(u)
+            ns = value(p) * Rational{BigInt}(u)
+            isapprox(oftype(t, ns), t) && return ns
+        end
+    end
+    return Rational{BigInt}(t)
+end
+
 # truncating conversions to milliseconds, nanoseconds and days:
 # overflow can happen for periods longer than ~300,000 years
 toms(c::Nanosecond)  = div(value(c), 1000000, RoundNearest)

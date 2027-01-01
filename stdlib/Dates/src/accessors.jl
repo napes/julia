@@ -36,10 +36,40 @@ end
 # ISO year utils
 # https://en.wikipedia.org/wiki/Talk:ISO_week_date#Algorithms
 const WEEK_INDEX = (15, 23, 3, 11)
-function week(days)
-    w = div(abs(days - 1), 7) % 20871
+# Day 1 is a Monday. Reduce before subtracting to protect the minimum
+# signed day and unsigned zero. Promote first to keep unsigned results.
+const _DayInteger = Union{Base.BitInteger,Bool,BigInt}
+week(days::_DayInteger) = _week(div(mod1(promote(days, 146097)...) - 1, 7))
+
+# Keep the original distance calculation for inputs without an integral
+# day count. In particular, abs can be defined even when mod is not.
+_week_distance(days) = _week(div(abs(days - 1), 7) % 20871)
+week(days) = _week_distance(days)
+week(days::Rational{<:_DayInteger}) =
+    isinteger(days) ? week(numerator(days)) : _week_distance(days)
+const _DayFloat = Union{Float16,Float32,Float64,BigFloat}
+function week(days::_DayFloat)
+    isinteger(days) || return _week_distance(days)
+    # Neither Float16 nor a BigFloat of fewer than 18 bits can represent
+    # the length of a Gregorian cycle.
+    d = if days isa Float16
+        Int(mod(Float32(days), 146097))
+    elseif days isa BigFloat && precision(BigFloat) < 18
+        setprecision(() -> Int(mod(days, 146097)), BigFloat, 18)
+    else
+        Int(mod(days, 146097))
+    end
+    return oftype(days, week(d))
+end
+function week(days::Complex{<:Union{_DayInteger,_DayFloat}})
+    isreal(days) && isinteger(real(days)) || return _week_distance(days)
+    return oftype(abs(days - 1), week(real(days)))
+end
+
+function _week(w)
     c, w = divrem((w + (w >= 10435)), 5218)
-    w = (w * 28 + WEEK_INDEX[c + 1]) % 1461
+    i = c + 1
+    w = (w * 28 + WEEK_INDEX[i isa AbstractFloat ? Int(i) : i]) % 1461
     return div(w, 28) + 1
 end
 
@@ -81,21 +111,25 @@ julia> isoyear(Date(2021, 12, 31))
 !!! compat "Julia 1.13"
     This function requires Julia 1.13 or later.
 """
-function isoyear(dt::Union{DateTime,Timestamp})
-    thisyear = Year(dt)
-    thismonth = Month(dt)
-    weeknumber = week(dt)
-    if weeknumber >= 52 && thismonth.value == 1
-        # If it is january, then it's the iso year from before
-        return Year(thisyear.value - 1)
-    elseif weeknumber == 1 && thismonth.value == 12
-        # If it is december, then it's the next year
-        return Year(thisyear.value + 1)
+function isoyear(dt::Union{Date,DateTime,Timestamp})
+    # A raw UTInstant can exceed the advertised Date limits. In that
+    # case the century calculation in yearmonth needs a wider product.
+    y, m = if dt isa Date && !(typemin(Date) <= dt <= typemax(Date))
+        yearmonth(Int128(value(dt)))
     else
-        return thisyear
+        yearmonth(dt)
+    end
+    weeknumber = week(dt)
+    if weeknumber >= 52 && m == 1
+        # If it is january, then it's the iso year from before
+        return Year(y - 1)
+    elseif weeknumber == 1 && m == 12
+        # If it is december, then it's the next year
+        return Year(y + 1)
+    else
+        return Year(y)
     end
 end
-isoyear(dt::Date) = isoyear(DateTime(dt))
 
 """
 Return the ISO week date that corresponds to `dt` (see
@@ -115,8 +149,7 @@ julia> isoweekdate(Date(2023, 01, 01))
 !!! compat "Julia 1.13"
     This function requires Julia 1.13 or later.
 """
-isoweekdate(dt::Union{DateTime,Timestamp}) = (isoyear(dt).value, week(dt), dayofweek(dt))
-isoweekdate(dt::Date) = isoweekdate(DateTime(dt))
+isoweekdate(dt::Union{Date,DateTime,Timestamp}) = (isoyear(dt).value, week(dt), dayofweek(dt))
 
 function quarter(days)
     m = month(days)

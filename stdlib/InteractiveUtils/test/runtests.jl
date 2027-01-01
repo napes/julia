@@ -21,6 +21,33 @@ func4union(::Union{Type4Union,Int}) = ()
 # PR #19964
 @test isempty(subtypes(Float64))
 
+module CustomTypeName
+struct Item end
+Base.getproperty(::Type{Item}, s::Symbol) = s === :name ? "item" : getfield(Item, s)
+end
+@test isempty(subtypes(CustomTypeName, Number))
+@test !InteractiveUtils.type_close_enough(CustomTypeName.Item, Int)
+
+module CustomSuper
+abstract type Parent end
+struct Child <: Parent end
+Base.getproperty(::Type{Child}, s::Symbol) = s === :super ? Int : getfield(Child, s)
+end
+@test CustomSuper.Child.super === Int
+@test supertype(CustomSuper.Child) === CustomSuper.Parent
+@test subtypes(CustomSuper, CustomSuper.Parent) == [CustomSuper.Child]
+@test supertypes(CustomSuper.Child) == (CustomSuper.Child, CustomSuper.Parent, Any)
+
+module CustomBody
+abstract type Parent end
+struct Child{T} <: Parent end
+Base.getproperty(::Type{Child}, s::Symbol) = s === :body ? Int : getfield(Child, s)
+end
+@test CustomBody.Child.body === Int
+@test Base.unwrap_unionall(CustomBody.Child) === getfield(CustomBody.Child, :body)
+@test supertype(CustomBody.Child) === CustomBody.Parent
+@test subtypes(CustomBody, CustomBody.Parent) == [CustomBody.Child]
+
 # Issue #20086
 abstract type A20086{T,N} end
 struct B20086{T,N} <: A20086{T,N} end

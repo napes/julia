@@ -38,6 +38,10 @@ Base.copy(md::MD) = MD(copy(md.content), copy(md.meta))
 Base.iterate(md::MD) = iterate(md.content)
 Base.iterate(md::MD, state) = iterate(md.content, state)
 
+# Iterating a document gives its blocks, but in a command it is one argument, its text.
+# provisional, crutcher/verne#3168
+Base.arg_gen(md::MD) = Base.arg_gen(string(md))
+
 ==(a::MD, b::MD) = (html(a) == html(b))
 
 # Parser functions:

@@ -5,6 +5,92 @@ module PeriodsTest
 using Dates
 using Test
 
+struct CustomNanosecond <: Dates.TimePeriod
+    value::Int64
+end
+Dates.tons(p::CustomNanosecond) = p.value
+
+@testset "equal durations with a custom clock unit" begin
+    for n in ((Int64(1) << 53) + 1, (Int64(1) << 53) + 3)
+        x = Dates.CompoundPeriod(CustomNanosecond(n))
+        y = Dates.CompoundPeriod(Nanosecond(n))
+        @test !(x < y)
+        @test !(y < x)
+    end
+end
+
+struct CustomMonth <: Dates.DatePeriod
+    value::Int64
+end
+Dates.tons(p::CustomMonth) = Dates.tons(Month(p.value))
+
+@testset "stable order of equal-length calendar units" begin
+    for p in (Month(1) + CustomMonth(1), CustomMonth(1) + Month(1))
+        @test typeof.(Dates.periods(canonicalize(p))) == typeof.(Dates.periods(p))
+    end
+end
+
+struct CustomDay <: Dates.DatePeriod
+    value::Int64
+end
+Dates.tons(p::CustomDay) = Dates.tons(Day(p.value))
+
+@testset "a carried unit stays behind a custom unit of equal length" begin
+    c = canonicalize(Dates.CompoundPeriod(Period[Month(1), Day(1), CustomDay(1), Hour(24)]))
+    @test Dates.periods(c) == [Month(1), Day(1), CustomDay(1), Day(1)]
+    c = canonicalize(Dates.CompoundPeriod(Period[Month(1), CustomMonth(1), Hour(24)]))
+    @test Dates.periods(c) == [Month(1), CustomMonth(1), Day(1)]
+    c = canonicalize(Dates.CompoundPeriod(Period[Year(1), CustomDay(1), Month(14)]))
+    @test Dates.periods(c) == [Year(2), Month(2), CustomDay(1)]
+    # quarters and months of opposite sign combine beside a unit of another length
+    c = canonicalize(Dates.CompoundPeriod(Period[Quarter(1), CustomDay(1), Month(-1)]))
+    @test Dates.periods(c) == [Month(2), CustomDay(1)]
+end
+
+struct Shift <: Dates.DatePeriod
+    value::Int64
+end
+
+@testset "a lone custom unit needs no length" begin
+    x = Shift(1)
+    c = Dates.CompoundPeriod(x)
+    @test only(Dates.periods(canonicalize(x))) === x
+    @test c == c == x
+    @test c != Dates.CompoundPeriod(Shift(2))
+    @test !iszero(c)
+    @test Day(1) + Hour(2) != x
+end
+
+struct CustomThird <: Dates.TimePeriod
+    value::Int64
+end
+Dates.tons(p::CustomThird) = p.value / 3
+
+@testset "compound periods with custom units have one order" begin
+    n = 417 * Dates.NS_PER_DAY
+    ps = Dates.CompoundPeriod.([Nanosecond(1), Nanosecond(2), CustomNanosecond(1), CustomThird(3), CustomThird(4),
+        Month(7), CustomMonth(7), Month(1001), CustomMonth(1001), Nanosecond(n), CustomNanosecond(n + 1)])
+    append!(ps, [Day(417) - Nanosecond(n - 3), CustomMonth(1) - Month(1) + CustomNanosecond(1), Year(1) - CustomMonth(12)])
+    ns = Real[1, 2, 1, 1, 4/3, (7, 7, 1001, 1001) .* Dates.MEAN_MONTH_NS..., n, n + 1, 3, 1, 0]
+    for i in eachindex(ps), j in eachindex(ps)
+        @test isless(ps[i], ps[j]) == (big(ns[i]) < big(ns[j]))
+    end
+end
+
+@testset "product with an unsigned integer" for T in (UInt8, UInt32, UInt64, UInt128)
+    @test Dates.Day(-1) * T(2) === T(2) * Dates.Day(-1) === Dates.Day(-2)
+    @test Dates.Month(3) * T(2) === Dates.Month(6)
+    @test Dates.Day(0) * typemax(T) === Dates.Day(0)
+    r = Dates.Date(2020, 1, 5):Dates.Day(-1):Dates.Date(2020, 1, 1)
+    @test r[T(2)] == Dates.Date(2020, 1, 4)
+    @test r[T(1):T(3)] == r[1:3]
+    m = Dates.Date(2020, 5):Dates.Month(-1):Dates.Date(2020, 1)
+    @test m[T(2)] == Dates.Date(2020, 4)
+    @test m[T(1):T(3)] == m[1:3]
+    @test collect(range(first(r), step=Dates.Day(-1), length=T(3))) == r[1:3]
+end
+@test_throws InexactError Dates.Day(2) * typemax(UInt64)
+
 @testset "basic arithmetic" begin
     @test -Dates.Year(1) == Dates.Year(-1)
     @test Dates.Year(1) > Dates.Year(0)
@@ -299,6 +385,8 @@ Beat(p::Period) = Beat(Dates.toms(p) ÷ 86400)
 
     @test Beat(1000) == Dates.Day(1)
     @test Beat(1) < Dates.Day(1)
+    @test Dates.periods(canonicalize(Quarter(4) + Beat(1))) == Period[Quarter(4), Beat(1)]
+    @test Year(1) + Beat(1) < Year(1) + Beat(2)
 end
 
 @testset "basic properties" begin
@@ -418,8 +506,47 @@ end
     @test Dates.canonicalize(y - m + w - d + h - mi + s - ms).periods == Dates.Period[11m, 6d, 59mi, 999ms]
     @test Dates.canonicalize(-y + m - w + d - h + mi - s + ms).periods == Dates.Period[-11m, -6d, -59mi, -999ms]
 
+    @test isempty(Dates.periods(canonicalize(q - 3m)))
+    @test iszero(y - 4q)
+    # Quarters stay quarters where nothing has the opposite sign.
+    for n in (1, 4, 5, -4)
+        @test only(canonicalize(n * q).periods) === n * q
+        @test Dates.CompoundPeriod(n * q) == Dates.CompoundPeriod(3n * m)
+    end
+    @test canonicalize(y + 4q + 13m).periods == Dates.Period[2y, 4q, m]
+    @test canonicalize(y - q).periods == Dates.Period[9m]
+    @test canonicalize(q - 4m).periods == Dates.Period[-m]
+    @test canonicalize(-y + q + m - w + d).periods == Dates.Period[-8m, -6d]
+    @test canonicalize(q + 10m).periods == Dates.Period[q, 10m]
+    @test canonicalize(typemax(Quarter) + 3m).periods == Dates.Period[typemax(Quarter), 3m]
+
     @test Dates.Date(2009, 2, 1) - (Dates.Month(1) + Dates.Day(1)) == Dates.Date(2008, 12, 31)
     @test_throws MethodError (Dates.Month(1) + Dates.Day(1)) - Dates.Date(2009,2,1)
+end
+@testset "Calendar periods beyond the range of Year" begin
+    for (limit, direction) in ((typemax, 1), (typemin, -1))
+        year = limit(Year)
+        p = year + Quarter(4direction)
+        c = year + Month(12direction)
+        @test !iszero(p)
+        @test p == p == c
+        @test isequal(canonicalize(p), c)
+        @test isequal(p, c)
+        @test hash(p) == hash(c)
+        @test sprint(show, p) == string(year, ", ", Quarter(4direction))
+        @test !isless(p, c) && !isless(c, p)
+        @test p - Month(1) < p < p + Month(1)
+        @test p < p + Nanosecond(1)
+        @test year != limit(Month)
+        @test (year < limit(Quarter)) == (direction < 0)
+        @test (year < p) == (direction > 0)
+        @test (p < year) == (direction < 0)
+
+        # Even the excess after filling Year can exceed the range of Month.
+        full = year + limit(Quarter) + limit(Month)
+        @test isequal(canonicalize(full), full)
+    end
+    @test iszero(Year(Int64(1) << 61) + typemin(Quarter))
 end
 
 @testset "canonicalize Period" begin

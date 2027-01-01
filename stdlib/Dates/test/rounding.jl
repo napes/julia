@@ -188,7 +188,25 @@ end
     @test round(x, Dates.Microsecond) == Dates.Microsecond(2001000)
     @test round(x, Dates.Nanosecond) == x
 end
+
+# A package's own precision may define only floor and addition.
+struct Tock <: Dates.TimePeriod
+    value::Int64
+end
+Base.floor(t::Time, p::Tock) = floor(t, Minute(p.value))
+Base.:+(t::Time, p::Tock) = t + Minute(p.value)
+
+# A package may specialize round on its own precision for every TimeType.
+struct Tick <: Dates.TimePeriod
+    value::Int64
+end
+Base.round(dt::Dates.TimeType, p::Tick, mode::RoundingMode{:NearestTiesUp}) =
+    round(dt, Minute(p.value), mode)
+
 @testset "Rounding Time" begin
+    @test round(Time(2, 31), Tick(5)) == Time(2, 30)
+    @test round(Time(1, 1), Tock(5)) == Time(1)
+    @test round(Time(1, 3), Tock(5)) == Time(1, 5)
     x = Time(9, 25, 45, 25, 650, 500)
     @test floor(x, Dates.Hour) == Time(9)
     @test floor(x, Dates.Minute) == Time(9, 25)
@@ -208,6 +226,15 @@ end
     @test round(x, Dates.Millisecond) == Time(9, 25, 45, 26)
     @test round(x, Dates.Microsecond) == Time(9, 25, 45, 25, 651)
     @test round(x, Dates.Nanosecond) == x
+
+    @test round(Time(23, 1), Hour) == Time(23)
+    @test_throws DomainError round(Time(23, 1), Hour(typemin(Int64)))
+    @test round(Time(23, 30), Hour) == Time(0)
+    @test round(Time(23, 59, 1), Minute) == Time(23, 59)
+    @test round(Time(0) - Nanosecond(3), Nanosecond(4)) == Time(0) - Nanosecond(4)
+    # The next multiple after 20:00 is 01:00 the next day.
+    @test round(Time(22), Hour(5)) == Time(20)
+    @test round(Time(22, 30), Hour(5), RoundNearestTiesUp) == Time(1)
 end
 @testset "Rounding DateTime to Date" begin
     now_ = DateTime(2020, 9, 1, 13)

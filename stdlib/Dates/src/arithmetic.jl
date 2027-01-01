@@ -82,8 +82,11 @@ end
 (-)(x::Date, y::Day)  = return Date(UTD(value(x) - value(y)))
 (+)(x::DateTime, y::Period) = return DateTime(UTM(value(x) + toms(y)))
 (-)(x::DateTime, y::Period) = return DateTime(UTM(value(x) - toms(y)))
-(+)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) + tons(y)))
-(-)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) - tons(y)))
+(+)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) + tons(_within_day(y))))
+(-)(x::Time, y::TimePeriod) = return Time(Nanosecond(value(x) - tons(_within_day(y))))
+# Whole days don't change a Time, and the nanoseconds of a long period don't fit in an Int64.
+_within_day(y::Union{Hour,Minute,Second,Millisecond,Microsecond,Nanosecond}) = rem(y, oftype(y, Day(1)))
+_within_day(y::TimePeriod) = y
 # The period `y` as a count of P. Throws an InexactError if `y` has more precision than P.
 function timestamp_period_ticks(::Type{P}, y::Union{FixedPeriod,TimePeriod}) where {P}
     ticks, remainder = divrem(widen(value(y)) * timestamp_period_scale(typeof(y)), timestamp_scale(P))

@@ -309,4 +309,22 @@ end
     @test timedwait(() -> false, Second(0); pollint=Millisecond(1)) === :timed_out
 end
 
+@testset "comparison beyond the DateTime domain" begin
+    epoch = Date(1970)
+    midnight = DateTime(epoch)
+    for d in (typemin(Date), epoch - Day(Int64(2)^54), epoch - Day(1), epoch, epoch + Day(1),
+              epoch + Day(Int64(2)^54), typemax(Date)),
+        dt in (typemin(DateTime), midnight - Millisecond(1), midnight,
+               midnight + Millisecond(1), typemax(DateTime))
+        a = (d, Time(0))
+        b = (Date(dt), Time(dt))
+        @test isequal(d, dt) == isequal(dt, d) == (a == b)
+        @test isless(d, dt) == (a < b)
+        @test isless(dt, d) == (b < a)
+        @test (d == dt) == (dt == d) == (a == b)
+        @test d != dt || hash(d) == hash(dt)
+    end
+    @test length(Set{Any}((epoch, midnight, epoch + Day(Int64(2)^54)))) == 2
+end
+
 end

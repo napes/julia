@@ -283,4 +283,54 @@ end
     @test Dates.nanosecond.(tr) == repeat([6], 10)
 end
 
+@testset "weekday and week preserve the promoted day type" begin
+    for T in (Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128, BigInt)
+        R = promote_type(T, Int)
+        @test week(T(3)) isa R
+        @test week(T(3)) == 1
+        @test dayofweek(T(3)) isa R
+        @test dayofweek(T(3)) == 3
+    end
+    @test dayofweek(typemax(UInt64)) === UInt64(1)
+    @test week(true) === 1
+end
+
+@testset "week accepts non-integer types" begin
+    @test week(complex(3, 0)) === 1.0
+    @test week(3 + 4im) === 1.0
+    @test week(3//1) === 1
+    @test week(-1//2) === 1
+    @test week(Float16(-727)) === Float16(1)
+    @test week(3.0f0) === 1.0f0
+end
+
+@testset "ISO weeks across the epoch and beyond DateTime" begin
+    for n in (typemin(Int64), typemax(Int64))
+        cycles, i = fldmod(n, 146097)
+        y, w, d = isoweekdate(Date(Dates.UTD(i)))
+        @test isoweekdate(Date(Dates.UTD(n))) == (400cycles + y, w, d)
+    end
+    @test week(Date(0, 1, 6)) == week(Date(-400, 1, 6)) == 1
+    @test all(d -> week(d) == week(d + Year(800)), Date(-399):Day(1):Date(0, 12, 31))
+    for d in (typemin(Date), typemax(Date), Date(10^9, 1, 1), Date(-10^9, 12, 31))
+        y, m, day = yearmonthday(d)
+        offset = 400 * (fld(y, 400) - 1)
+        iy, w, wd = Dates.isoweekdate(Date(y - offset, m, day))
+        @test Dates.isoyear(d) == Year(iy + offset)
+        @test Dates.isoweekdate(d) == (iy + offset, w, wd)
+    end
+end
+
+@testset "week of an exact BigFloat of few digits" begin
+    for p in (8, 12, 17, 18, 24), d in (0, 1, 7, 8, 146096, 146097, 146098, 146432, 150528, -150528, 292194)
+        setprecision(BigFloat, p) do
+            x = BigFloat(d)
+            x == d || return
+            @test Dates.week(x) isa BigFloat
+            @test Dates.week(x) == Dates.week(d)
+            @test Dates.week(complex(x)) == Dates.week(d)
+        end
+    end
+end
+
 end

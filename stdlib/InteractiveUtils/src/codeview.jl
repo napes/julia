@@ -100,7 +100,7 @@ function print_warntype_mi(io::IO, mi::Core.MethodInstance)
         warn_color = Base.warn_color() # more mild user notification
         for i = 1:length(mi.sparam_vals)
             sig = sig::UnionAll
-            name = sig.var.name
+            name = getfield(sig, :var).name
             val = mi.sparam_vals[i]
             # Env entries from intersection may be wrapped as svec(tvar, constrained, egal)
             if val isa Core.SimpleVector
@@ -117,23 +117,23 @@ function print_warntype_mi(io::IO, mi::Core.MethodInstance)
                     print(io, "  ", name, " <: ")
                     print_highlighted(io, "$(val.ub)", warn_color)
                 elseif val.ub === Any
-                    print(io, "  ", sig.var.name, " >: ")
+                    print(io, "  ", name, " >: ")
                     print_highlighted(io, "$(val.lb)", warn_color)
                 else
                     print(io, "  ")
                     print_highlighted(io, "$(val.lb)", warn_color)
-                    print(io, " <: ", sig.var.name, " <: ")
+                    print(io, " <: ", name, " <: ")
                     print_highlighted(io, "$(val.ub)", warn_color)
                 end
             elseif val isa typeof(Vararg)
                 print(io, "  ", name, "::")
                 print_highlighted(io, "Int", warn_color)
             else
-                print(io, "  ", sig.var.name, " = ")
+                print(io, "  ", name, " = ")
                 print_highlighted(io, "$(val)", :cyan) # show the "good" type
             end
             println(io)
-            sig = sig.body
+            sig = getfield(sig, :body)
         end
     end
 end
@@ -237,9 +237,9 @@ function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
             # specialization and we can't infer anything more precise either.
             world = oc.source.primary_world
             mi = oc.source.specializations::Core.MethodInstance
-            Base.hasintersect(typeof(oc).parameters[1], tt) || (warning = OC_MISMATCH_WARNING)
+            Base.hasintersect(getfield(typeof(oc), :parameters)[1], tt) || (warning = OC_MISMATCH_WARNING)
         else
-            mi = Base.specialize_method(oc.source, Tuple{typeof(oc.captures), tt.parameters...}, Core.svec())
+            mi = Base.specialize_method(oc.source, Tuple{typeof(oc.captures), getfield(tt, :parameters)...}, Core.svec())
             isdispatchtuple(mi.specTypes) || (warning = GENERIC_SIG_WARNING)
         end
     end

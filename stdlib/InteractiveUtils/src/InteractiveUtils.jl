@@ -213,8 +213,8 @@ end
 function type_close_enough(@nospecialize(x), @nospecialize(t))
     x == t && return true
     # TODO: handle UnionAll properly
-    return (isa(x, DataType) && isa(t, DataType) && x.name === t.name && x <: t) ||
-           (isa(x, Union) && isa(t, DataType) && (type_close_enough(x.a, t) || type_close_enough(x.b, t)))
+    return (isa(x, DataType) && isa(t, DataType) && getfield(x, :name) === getfield(t, :name) && x <: t) ||
+           (isa(x, Union) && isa(t, DataType) && (type_close_enough(getfield(x, :a), t) || type_close_enough(getfield(x, :b), t)))
 end
 
 # `methodswith` -- shows a list of methods using the type given
@@ -241,7 +241,7 @@ function methodswith(@nospecialize(t::Type), @nospecialize(f::Base.Callable), me
                         x != Any)
                    end
                end,
-               unwrap_unionall(d.sig).parameters)
+               getfield(unwrap_unionall(d.sig), :parameters))
             push!(meths, d)
         end
     end
@@ -287,7 +287,8 @@ function _subtypes_in!(mods::Array, @nospecialize(x::Type), world::UInt)
                 t = Base.invoke_in_world(world, getglobal, m, s)
                 dt = isa(t, UnionAll) ? unwrap_unionall(t) : t
                 if isa(dt, DataType)
-                    if dt.name.name === s && dt.name.module == m && supertype(dt).name == xt.name
+                    tn = getfield(dt, :name)
+                    if tn.name === s && tn.module == m && getfield(supertype(dt), :name) == getfield(xt, :name)
                         ti = typeintersect(t, x)
                         ti != Bottom && push!(sts, ti)
                     end

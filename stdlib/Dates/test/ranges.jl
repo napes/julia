@@ -6,6 +6,9 @@ using Test
 using Dates
 
 using InteractiveUtils: subtypes
+# Extension tests may have loaded other periods with different constructors
+# and resolutions. Exercise all the periods supplied by Dates itself.
+builtin_periods(T) = filter(P -> parentmodule(P) === Dates, subtypes(T))
 
 let
     for T in (Dates.Date, Dates.DateTime)
@@ -14,7 +17,7 @@ let
         f3 = T(-2000); l3 = T(2000)
         f4 = typemin(T); l4 = typemax(T)
 
-        for P in subtypes(Dates.DatePeriod)
+        for P in builtin_periods(Dates.DatePeriod)
             for pos_step in (P(1), P(2), P(50), P(2048), P(10000))
                 # empty range
                 dr = f1:pos_step:l1
@@ -131,7 +134,7 @@ let
             end
         end
         if T == Dates.DateTime
-            for P in subtypes(Dates.TimePeriod)
+            for P in builtin_periods(Dates.TimePeriod)
                 P in (Dates.Microsecond, Dates.Nanosecond) && continue
                 for pos_step in (P(1), P(2), P(50), P(2048), P(10000))
                     # empty range
@@ -375,7 +378,19 @@ drs = Any[dr, dr1, dr2, dr3, dr4, dr5, dr6, dr7, dr8, dr9, dr10,
 @test map(length, drs) == map(x->size(x)[1], drs)
 @test all(x->findall(in(x), x) == [1:length(x);], drs[1:4])
 @test isempty(dr2)
-@test all(x->reverse(x) == last(x): - step(x):first(x), drs)
+for x in drs
+    rev = reverse(x)
+    @test length(rev) == length(x)
+    if !isempty(x) && step(x) isa Union{Month,Quarter,Year} && day(first(x)) != day(last(x))
+        # A schedule restarted at the other end would use a different day.
+        @test first(rev) == last(x)
+        @test last(rev) == first(x)
+        i = cld(length(x), 2)
+        @test rev[i] == x[end-i+1]
+    else
+        @test rev == last(x): -step(x):first(x)
+    end
+end
 @test all(x->minimum(x) == (step(x) < zero(step(x)) ? last(x) : first(x)), drs[4:end])
 @test all(x->maximum(x) == (step(x) < zero(step(x)) ? first(x) : last(x)), drs[4:end])
 @test all(drs[1:3]) do dd
@@ -398,8 +413,23 @@ b = Dates.Date(2013, 2, 1)
 @test Dates.Date(2013, 1, 26) in dr
 @test !(Dates.Date(2012, 1, 1) in dr)
 
-@test all(x->sort(x) == (step(x) < zero(step(x)) ? reverse(x) : x), drs)
-@test all(x->step(x) < zero(step(x)) ? issorted(reverse(x)) : issorted(x), drs)
+for x in drs
+    y = step(x) < zero(step(x)) ? reverse(x) : x
+    z = sort(x)
+    # A clipped calendar reversal is a lazy view, possibly billions of
+    # dates long. Identical views select exactly the same dates.
+    @test z === y || z == y
+    @test issorted(y)
+end
+
+@testset "reversed calendar ranges use their endpoints" begin
+    r = Date(1, 1, 31):Month(1):Date(2_000_000, 4, 30)
+    v = reverse(r)
+    # Check for a specialized reduction without a wall-clock limit.
+    @test which(maximum, (typeof(v),)) !== which(maximum, (Vector{Date},))
+    @test maximum(v) == Date(2_000_000, 4, 30)
+    @test !issorted(v)
+end
 
 @test length(b:Dates.Day(-1):a) == 32
 @test length(b:Dates.Day(1):a) == 0
@@ -615,6 +645,246 @@ end
     dmax = epoch + Day(typemax(fieldtype(Day, :value)))
     dmin = epoch + Day(typemin(fieldtype(Day, :value)))
     @test_throws OverflowError StepRange(dmin, Day(1), dmax)
+end
+
+@testset "counted ends of period ranges" begin
+    r = Day(0):Day(typemin(Int)):Day(typemin(Int))
+    for f in (first, last)
+        @test f(r, 1) == f(collect(r), 1)
+    end
+end
+
+@testset "calendar steps count from the first date" begin
+    for T in (Date, DateTime, Dates.Timestamp), sign in (-1, 1),
+            (a, p) in ((T(2019, 1, 31), Month(1)), (T(2020, 2, 29), Year(1)),
+                       (T(2019, 8, 31), Quarter(1)), (T(2020, 12, 31), Month(2)))
+        s = sign * p
+        for offset in (-1, 0, 1)
+            stop = a + 4s + Day(sign * offset)
+            r = a:s:stop
+            expected = [a + i*s for i in 0:(offset < 0 ? 3 : 4)]
+            @test collect(r) == expected
+            @test last(r) == last(expected)
+            @test all(in(r), expected)
+        end
+    end
+    for T in (DateTime, Dates.Timestamp)
+        a = T(2019, 1, 31, 1)
+        @test last(a:Month(1):T(2019, 3, 31)) == T(2019, 2, 28, 1)
+    end
+    @test last(Date(2019, 1, 31):Month(1):Date(2019, 3, 30)) == Date(2019, 2, 28)
+end
+
+@testset "abstract calendar steps" begin
+    for S in (DatePeriod, Period, Any)
+        r = StepRange{Date,S}(Date(2020, 1, 31), Month(1), Date(2020, 4, 30))
+        @test length(reverse(r)) == 4
+        @test first(reverse(r)) == Date(2020, 4, 30)
+    end
+end
+
+@testset "empty calendar slices are ranges" begin
+    for T in (Date, DateTime, Dates.Timestamp), p in (Month(1), Quarter(1), Year(1))
+        r = T(2020, 1, 1):p:T(2020, 5, 1)
+        for s in (1:0, 2:1)
+            @test r[s] isa typeof(r)
+            @test isempty(r[s])
+        end
+    end
+end
+
+@testset "slices retain the original day of the month" begin
+    for T in (Date, DateTime, Dates.Timestamp), sign in (-1, 1),
+            (a, p) in ((T(2019, 1, 31), Month(1)), (T(2020, 2, 29), Year(1)),
+                       (T(2019, 8, 31), Quarter(1)))
+        s = sign * p
+        r = a:s:(a + 5s)
+        v = [a + i*s for i in 0:5]
+        @test collect(reverse(r)) == reverse(v)
+        for n in 0:7, f in (first, last)
+            @test collect(f(r, n)) == f(v, n)
+        end
+        for inds in (2:6, 2:2:6, 5:-1:1, 6:-2:1)
+            @test collect(r[inds]) == v[inds]
+        end
+        @test_throws BoundsError r[2:7]
+    end
+    r = Date(2000, 2, 29):Year(25):Date(2400, 2, 29)
+    @test last(r, 16)[end] == Date(2400, 2, 29)
+end
+
+@testset "partitions that contain only ranges" begin
+    for r in (Date(2020, 1, 1):Month(1):Date(2020, 5, 1),
+              Date(2020, 2, 29):Year(1):Date(2023, 2, 28))
+        p = Iterators.partition(r, 2)
+        @test eltype(p) === typeof(r)
+        @test eltype(collect(p)) === typeof(r)
+    end
+end
+
+@testset "partitions across a shorter month" begin
+    for start in (Date(2025,1,31), Dates.DateTime(2025,1,31))
+        r = start:Dates.Month(1):start + Dates.Month(4)
+        p = Iterators.partition(r, 3)
+        T = @inferred eltype(p)
+        @test all(X -> X isa T, p)
+        @test collect(Iterators.flatten(collect(p))) == collect(r)
+    end
+end
+
+@testset "Changing the origin of a date progression" begin
+    cost(r, s) = (r == s; @allocated(r == s))
+    for (a, d) in ((Date(1), Day(1)), (Date(1), Week(-1)),
+                   (DateTime(1), Millisecond(2)), (DateTime(1), Hour(-3)))
+        r = a:d:(a + 4095d)
+        for n in (4096, big(4096))
+            s = StepRangeLen(a + d, d, n, 2)
+            @test r == s && s == r
+            @test cost(r, s) < 8192
+            @test r != StepRangeLen(a + d, d, n, 3)
+        end
+    end
+    r = Date(2023, 2, 28):Month(1):Date(2025, 2, 28)
+    s = StepRangeLen(Date(2023, 3, 29), Month(1), length(r), 2)
+    @test first(r) == first(s) && last(r) == last(s)
+    @test r != s && s != r
+end
+
+@testset "Calendar and fixed steps with the same endpoints" begin
+    a, b = Date(2019, 1, 1), Date(2019, 4, 1)
+    for make in (d -> StepRange{Date,Period}(a, d, b),
+                 d -> StepRangeLen{Date,Date,Period}(a, d, 4))
+        x, y = make(Month(1)), make(Day(30))
+        @test last(x) == last(y)
+        @test cmp(x, y) == 1
+        @test cmp(y, x) == -1
+    end
+end
+
+
+@testset "membership outside a millisecond range" begin
+    a = DateTime(2020)
+    r = a:Millisecond(1):a + Millisecond(5)
+    for v in (r, view(r, 1:5), reverse(r), view(r, 1:0))
+        @test DateTime(Dates.UTM(typemin(Int64))) ∉ v
+        @test (a in v) == !isempty(v)
+    end
+end
+
+@testset "membership outside a millisecond slice" begin
+    a = DateTime(2020)
+    r = a:Millisecond(1):a + Millisecond(5)
+    for s in (1:5, 5:-1:1, 1:0)
+        v = SubArray(r, (s,))
+        # Even estimating the distance to this miss would overflow Int64.
+        @test DateTime(Dates.UTM(typemin(Int64))) ∉ v
+        @test (a in v) == !isempty(s)
+    end
+end
+
+@testset "repeated date indices" begin
+    r = Date(2020):Day(1):Date(2020, 1, 10)
+    v = SubArray(r, (StepRangeLen(1, 0, 5),))
+    @test reverse(v) == fill(first(r), 5)
+end
+
+@testset "ordinary date views produce mutable vectors" begin
+    r = Date(2020, 1, 31):Month(1):Date(2024, 4, 30)
+    v = reverse(r)
+    @test step(v) == Month(-1)
+    @test v[1:12:end] === Date(2024, 4, 30):Month(-12):Date(2020, 4, 30)
+    @test sortperm(v) === (lastindex(v):-1:firstindex(v))
+    for p in (Day(1), Month(1)), s in (1:5, 5:-1:1, 1:0)
+        a = Date(2020, 1, 31)
+        r = a:p:(a + 5p)
+        v = SubArray(r, (s,))
+        for f in (reverse, sort)
+            @test f(v) isa Vector{Date}
+            @test f(v) == f(collect(v))
+        end
+    end
+end
+
+@testset "partition keeps the declared date step type" begin
+    for S in (DatePeriod, Period, Any)
+        r = StepRange{Date,S}(Date(2020), Month(1), Date(2020, 5))
+        p = Iterators.partition(r, 2)
+        @test eltype(p) === eltype(collect(p)) === typeof(r)
+    end
+end
+
+@testset "the axis of a clipped slice starts at one" begin
+    r = Date(2020, 1, 31):Month(1):Date(2020, 6, 30)
+    for s in (Base.IdentityUnitRange(2:4), Base.Slice(2:4), Base.Slice(Base.IdentityUnitRange(2:4)))
+        v = invoke(getindex, Tuple{StepRange,AbstractRange{Int}}, r, s)
+        @test axes(v) === (Base.OneTo(3),)
+        @test v == map(identity, v) == [Date(2020, 2, 29), Date(2020, 3, 31), Date(2020, 4, 30)]
+    end
+end
+
+@testset "calendar indices with offset axes" begin
+    r = Date(2020, 2, 29):Year(1):Date(2023, 2, 28)
+    # another test may have loaded the offset arrays already, and then the axes are kept
+    @test Tuple(r[Base.IdentityUnitRange(3:4)]) === (Date(2022, 2, 28), Date(2023, 2, 28))
+    isdefined(Main, :OffsetArrays) || Base.include(Main,
+        joinpath(Sys.BINDIR, "..", "share", "julia", "test", "testhelpers", "OffsetArrays.jl"))
+    for a in (Date(2020, 1, 31), Date(2020, 2, 29)), p in (Day(1), Month(1), Year(1))
+        r = a:p:(a + 5p)
+        v = @invokelatest r[Base.IdentityUnitRange(3:4)]
+        @test axes(v, 1) == 3:4
+        @test Tuple(v) === (r[3], r[4])
+    end
+end
+
+# The positions of an arbitrary range. Its step can be read only once.
+struct Positions <: AbstractRange{Int}
+    indices::UnitRange{Int}
+    steps::Vector{Int}
+end
+Base.first(x::Positions) = first(x.indices)
+Base.last(x::Positions) = last(x.indices)
+Base.length(x::Positions) = length(x.indices)
+Base.step(x::Positions) = popfirst!(x.steps)
+Base.getindex(x::Positions, i::Int) = x.indices[i]
+
+@testset "slices of calendar ranges at unsigned positions" begin
+    for T in (Date, DateTime, Dates.Timestamp), P in (Month, Quarter, Year), n in (1, -1, -2), d in (1, 31)
+        a = T(2020, 1, d)
+        r = a:P(n):(a + 6P(n))
+        v = [a + i*P(n) for i in 0:6]
+        for I in (Int, UInt8, UInt32, UInt64, UInt128)
+            @test r[I(3)] == v[3]
+            for s in (StepRangeLen(I(1), 1, 3), StepRangeLen(I(2), 2, 3), StepRangeLen(I(5), -1, 3), StepRangeLen(I(2), 1, 0))
+                @test r[s] == v[Int.(s)]
+            end
+        end
+        for s in (2:2, 3:2, 2:4)
+            d == 1 && @test r[Positions(s, [1])] == v[s]
+        end
+    end
+end
+
+# Issue #64956
+@testset "findfirst of a value in a range" begin
+    for r in (Date(2026, 1, 1):Day(1):Date(2026, 1, 31),
+              Date(2026, 1, 31):Day(-2):Date(2026, 1, 1),
+              DateTime(2026, 1, 1):Hour(1):DateTime(2026, 1, 2),
+              Time(1):Minute(30):Time(5),
+              Day(1):Day(2):Day(9),
+              Date(2024, 1, 31):Month(1):Date(2025, 12, 31),
+              Date(2025, 12, 31):Month(-1):Date(2024, 1, 31),
+              Date(2024, 2, 29):Year(1):Date(2032, 2, 29),
+              DateTime(2024, 1, 31, 12):Quarter(1):DateTime(2028, 1, 1))
+        v = collect(r)
+        for x in (v..., first(r) - step(r), last(r) + step(r))
+            @test findfirst(==(x), r) === findfirst(==(x), v)
+            @test findfirst(isequal(x), r) === findfirst(isequal(x), v)
+            @test findlast(==(x), r) === findlast(==(x), v)
+        end
+    end
+    @test findfirst(==(Date(2026, 1, 2)), Date(2026, 1, 1):Day(2):Date(2026, 1, 31)) === nothing
+    @test findfirst(==(DateTime(2026, 1, 1, 0, 30)), DateTime(2026, 1, 1):Hour(1):DateTime(2026, 1, 2)) === nothing
+    @test findfirst(==(Date(2024, 2, 28)), Date(2024, 1, 31):Month(1):Date(2024, 5, 31)) === nothing
 end
 
 end  # RangesTest module

@@ -5,6 +5,12 @@ module ConversionTests
 using Test
 using Dates
 
+struct OnlyTrunc <: Real
+    v::Float64
+end
+Base.:*(a::Int64, b::OnlyTrunc) = OnlyTrunc(a * b.v)
+Base.trunc(::Type{Int64}, a::OnlyTrunc) = trunc(Int64, a.v)
+
 @testset "conversion to/from UNIX" begin
     # Test conversion to and from unix
     @test Dates.unix2datetime(Dates.datetime2unix(DateTime(2000, 1, 1))) == DateTime(2000, 1, 1)
@@ -15,11 +21,25 @@ using Dates
     @test string(Dates.unix2datetime(1095379199.00)) == string("2004-09-16T23:59:59")
     @test string(Dates.unix2datetime(1095379199.25)) == string("2004-09-16T23:59:59.250")
     @test string(Dates.unix2datetime(1095379199.50)) == string("2004-09-16T23:59:59.500")
+    # a number that isn't an `AbstractFloat` is only truncated, and needs no `round`
+    @test Dates.unix2datetime(3//2) == DateTime(1970, 1, 1, 0, 0, 1, 500)
+    @test Dates.unix2datetime(OnlyTrunc(1.5)) == DateTime(1970, 1, 1, 0, 0, 1, 500)
     @test string(Dates.unix2datetime(1095379199.75)) == string("2004-09-16T23:59:59.750")
     @test string(Dates.unix2datetime(1095379200.00)) == string("2004-09-17T00:00:00")
     @test string(Dates.unix2datetime(1095379200.25)) == string("2004-09-17T00:00:00.250")
     @test string(Dates.unix2datetime(1095379200.50)) == string("2004-09-17T00:00:00.500")
     @test string(Dates.unix2datetime(1095379200.75)) == string("2004-09-17T00:00:00.750")
+
+    # every DateTime comes back from `datetime2unix`, and other fractions are truncated
+    for start in (DateTime(1), DateTime(1969, 12, 31, 23, 59, 58), DateTime(1970), DateTime(1971, 2, 2, 13, 4, 31),
+                  DateTime(2004, 9, 16), DateTime(2243, 4, 12, 2, 7), DateTime(9999)), ms in 0:1999
+        dt = start + Dates.Millisecond(ms)
+        @test Dates.unix2datetime(Dates.datetime2unix(dt)) == dt
+    end
+    @test Dates.unix2datetime(1.001) == DateTime(1970, 1, 1, 0, 0, 1, 1)
+    @test Dates.unix2datetime(1.0019) == DateTime(1970, 1, 1, 0, 0, 1, 1)
+    @test Dates.unix2datetime(1095379200.7509) == DateTime(2004, 9, 17, 0, 0, 0, 750)
+    @test Dates.unix2datetime(1001//1000) == DateTime(1970, 1, 1, 0, 0, 1, 1)
     @test string(Dates.unix2datetime(1095379201.00)) == string("2004-09-17T00:00:01")
     @test string(Dates.unix2datetime(1095379201.25)) == string("2004-09-17T00:00:01.250")
     @test string(Dates.unix2datetime(915148798.75)) == string("1998-12-31T23:59:58.750")

@@ -331,6 +331,16 @@ end
     @test Printf.@sprintf("%.2s", "föó") == "fö"
     @test Printf.@sprintf("%5s", "föó") == "  föó"
     @test Printf.@sprintf("%6s", "😍🍕") == "  😍🍕"
+    @test Printf.@sprintf("%3.1s|", "中") == "   |"
+    @test Printf.@sprintf("%1.1s", "中") == " "
+    @test Printf.@sprintf("%-4.2s", "a中b") == "a   "
+    @test Printf.@sprintf("%*.*s", 4, 2, "a\u0308🍕") == "   a\u0308"
+    @test Printf.@sprintf("%4.2s", "中a") == "  中"
+    @test Printf.@sprintf("%#4.2s", "中") == "   \""
+    @test Printf.@sprintf("%#-4.2s", :中) == ":   "
+    @test Printf.@sprintf("%#3.0s", "test") == "   "
+    @test Printf.@sprintf("%#-3.0s", :test) == "   "
+    @test Printf.@sprintf("%#3s", 42) == " 42"
     @test Printf.@sprintf("%2c", '🍕') == "🍕"
     @test Printf.@sprintf("%3c", '🍕') == " 🍕"
 end
@@ -522,6 +532,10 @@ end
     @test Printf.@sprintf("%320f", big"2.0") == " "^312 * "2.000000"
     @test Printf.@sprintf("%s%320f", "a"^100, big"2.0") == "a"^100 * " "^312 * "2.000000"
     @test Printf.@sprintf("%s%f", "a"^100, big"1e400") == "a"^100 * Printf.@sprintf("%f", big"1e400")
+    # and with something behind it
+    @test Printf.@sprintf("%.0f km", big(2.0)^1400) == string(big(2)^1400, " km")
+    @test Printf.@sprintf("%.0f %d%500s|", big(2.0)^1400, 7, "x") == string(big(2)^1400, " 7", " "^499, "x|")
+    @test Printf.@sprintf("%.0f,%.0f,", big(2.0)^1400, big(2.0)^1500) == string(big(2)^1400, ",", big(2)^1500, ",")
 
     # Check bug with precision > length of string
     @test Printf.@sprintf("%4.2s", "a") == "   a"
@@ -1266,3 +1280,34 @@ end
 @test @sprintf("%.160g", 1.38e-23) == "1.380000000000000060010582465734078799297660966782642624395399644741944111814291318296454846858978271484375e-23"
 
 end # @testset "Printf"
+
+@testset "negative dynamic widths and empty alternate strings" begin
+    @test @sprintf("[%*d]", -5, 12) == "[12   ]"
+    @test @sprintf("[%0*d]", -5, 12) == "[12   ]"
+    @test @sprintf("[%*.*f]", -6, 1, 1.5) == "[1.5   ]"
+    @test @sprintf("[%*c]", -3, 'x') == "[x  ]"
+    @test @sprintf("[%*s]", -5, "ab") == "[ab   ]"
+    @test @sprintf("%*s", typemin(Int8), "a") == rpad("a", 128)
+    # there is no width of -typemin(Int), so nothing is padded
+    for (f, x, s) in (("%*d", 12, "12"), ("%0*d", 12, "12"), ("%*s", "ab", "ab"), ("%*.3f", 1.5, "1.500"), ("%*c", 'A', "A"))
+        @test Printf.format(Printf.Format(f), typemin(Int), x) == s
+    end
+    @test @sprintf("%#.0s", "abc") == ""
+    @test @sprintf("%#.0s", :abc) == ""
+    @test @sprintf("[%#3.0s]", "abc") == "[   ]"
+    @test @sprintf("[%#-3.0s]", :abc) == "[   ]"
+end
+
+struct TracedWidth <: Integer
+    n::Int
+    calls::Vector{Symbol}
+end
+Base.convert(::Type{Int}, w::TracedWidth) = (push!(w.calls, :convert); w.n)
+Base.:<(w::TracedWidth, n::Int) = (push!(w.calls, :compare); w.n < n)
+@testset "Check precision before converting width (#3662)" begin
+    for (fmt, arg) in (("%*.*d", 1), ("%*.*c", 'a'), ("%*.*p", C_NULL))
+        calls = Symbol[]
+        Printf.format(Printf.Format(fmt), TracedWidth(4, calls), TracedWidth(1, calls), arg)
+        @test calls[1:2] == [:compare, :convert]
+    end
+end

@@ -256,8 +256,8 @@ completes_module(mod::Module, x::Symbol) = isdefined(mod, x) && isa(getglobal(mo
 
 function add_field_completions!(suggestions::Vector{Completion}, name::String, @nospecialize(t))
     if isa(t, Union)
-        add_field_completions!(suggestions, name, t.a)
-        add_field_completions!(suggestions, name, t.b)
+        add_field_completions!(suggestions, name, getfield(t, :a))
+        add_field_completions!(suggestions, name, getfield(t, :b))
     else
         @assert isconcretetype(t)
         fields = fieldnames(t)
@@ -275,7 +275,7 @@ const GENERIC_PROPERTYNAMES_METHOD = which(propertynames, (Any,))
 
 function field_completion_eligible(@nospecialize t)
     if isa(t, Union)
-        return field_completion_eligible(t.a) && field_completion_eligible(t.b)
+        return field_completion_eligible(getfield(t, :a)) && field_completion_eligible(getfield(t, :b))
     end
     isconcretetype(t) || return false
     # field completion is correct only when `getproperty` fallbacks to `getfield`
@@ -842,7 +842,7 @@ function complete_any_methods(ex_org::Expr, callee_module::Module, context_modul
             isa(c, TextCompletion) && return false
             isa(c, MethodCompletion) || return true
             sig = Base.unwrap_unionall(c.method.sig)::DataType
-            return !all(@nospecialize(T) -> T === Any || T === Vararg{Any}, sig.parameters[2:end])
+            return !all(@nospecialize(T) -> T === Any || T === Vararg{Any}, getfield(sig, :parameters)[2:end])
         end
     end
 

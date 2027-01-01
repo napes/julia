@@ -659,6 +659,20 @@ let s = join(rand('a':'z', 1024)), io = IOBuffer()
     @test Base.summarysize(s2) < 2*sizeof(s)
 end
 
+# A method callable only by invoke must survive serialization too.
+@eval Main begin
+    using Test, Serialization
+    let io = IOBuffer()
+        f(::Int; k=0) = k + 1
+        f(::String; k=0) = k + 2
+        f(::Union{Int,String}; k=0) = k + 3
+        serialize(io, f)
+        g = deserialize(seekstart(io))
+        @test invokelatest(invoke, g, Tuple{Union{Int,String}}, 1) == 3
+        @test invokelatest(invoke, g, Tuple{Union{Int,String}}, 1; k=7) == 10
+    end
+end
+
 # issue #39895
 @eval Main begin
     using Test, Serialization
@@ -784,6 +798,13 @@ function serialize_roundtrip(x)
     seekstart(buf)
     return deserialize(buf)
 end
+
+struct WithTypeProperties
+    x::Int
+end
+Base.getproperty(::Type{WithTypeProperties}, s::Symbol) =
+    s in (:parameters, :types) ? :custom : getfield(WithTypeProperties, s)
+@test serialize_roundtrip(WithTypeProperties(1)) === WithTypeProperties(1)
 
 module SerializeMethodFields
 serrec(x) = x

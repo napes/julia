@@ -483,6 +483,12 @@ isequal_normalized_naive(s1, s2; kws...) = normalize(s1; kws...) == normalize(s2
     @test !isequal_normalized("no\u00EBl", "noel")
     @test isequal_normalized("no\u00EBl", "noel", stripmark=true)
     @test isequal_normalized("no\u00EBl", "NOEL", stripmark=true, casefold=true)
+    @test isequal_normalized("e", "e\u0301", stripmark=true)
+    @test isequal_normalized("ea", "e\u0301a", stripmark=true)
+    @test isequal_normalized("\u0301\u0308", "", stripmark=true)
+    @test isequal_normalized("\u0301E\u0308", "é", stripmark=true, casefold=true)
+    @test !isequal_normalized("e\u0301a", "e", stripmark=true)
+    @test !isequal_normalized("e", "e\u0301")
     @test isequal_normalized("\u00B5\u0302m", "\u03BC\u0302m", chartransform=julia_chartransform)
 
     # issue #52408

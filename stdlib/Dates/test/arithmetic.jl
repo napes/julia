@@ -373,6 +373,17 @@ end
     @test t + Dates.Millisecond(1) == Dates.Time(0, 0, 0, 1)
     @test t + Dates.Microsecond(1) == Dates.Time(0, 0, 0, 0, 1)
     @test_throws MethodError t + Dates.Day(1)
+    @testset "long periods: $P" for P in (Dates.Hour, Dates.Minute, Dates.Second, Dates.Millisecond, Dates.Microsecond, Dates.Nanosecond)
+        t = Dates.Time(12, 34, 56, 789, 12, 345)
+        day = P(Dates.Day(1))
+        n = typemax(Int) ÷ Dates.value(day)
+        for y in (day * n, day * n - P(1), day * -n, P(typemin(Int)), P(typemax(Int)))
+            r = Dates.Nanosecond(rem(Dates.value(y) * big(Dates.value(Dates.Nanosecond(P(1)))), 86400000000000))
+            @test t + y == t + r
+            @test t - y == t - r
+        end
+        @test t + day * n == t - day * n == t
+    end
     @testset "Time-TimePeriod arithmetic inequalities" begin
         t = Dates.Time(4, 20)
         @test t - Dates.Nanosecond(1) < t
@@ -534,6 +545,18 @@ end
         # best we can get in Dates as there is no other tz functionality
         @test ((a, _) -> now(typeof(a))).(UTC(), [1,2,3]) isa Vector{DateTime}
     end
+end
+
+@testset "several periods are added in the order of their types" begin
+    d = Dates.Date(2019, 1, 28)
+    for ps in ((Dates.Day(1), Dates.Day(1), Dates.Month(1)), (Dates.Day(1), Dates.Month(1), Dates.Day(1)),
+               (Dates.Month(1), Dates.Day(1), Dates.Day(1)))
+        @test +(d, ps...) == Dates.Date(2019, 3, 2)
+        @test +(Dates.DateTime(d), ps...) == Dates.DateTime(2019, 3, 2)
+        @test +(d, ps..., Dates.Week(-1)) == Dates.Date(2019, 2, 23)
+    end
+    @test Dates.DateTime(2019, 1, 30, 23) + Dates.Hour(1) + Dates.Minute(1) + Dates.Month(1) == Dates.DateTime(2019, 3, 1, 0, 1)
+    @test Dates.Time(1) + Dates.Hour(1) + Dates.Hour(22) + Dates.Minute(1) == Dates.Time(0, 1)
 end
 
 @testset "Missing arithmetic" begin

@@ -111,6 +111,7 @@ function randsubseq!(r::AbstractRNG, S::AbstractArray, A::AbstractArray, p::Real
     p == 1 && return copyto!(resize!(S, n), A)
     empty!(S)
     p == 0 && return S
+    p isa Float16 && (p = Float64(p)) # the numbers below don't fit into a `Float16`
     nexpected = p * length(A)
     sizehint!(S, round(Int,nexpected + 5*sqrt(nexpected)))
     if p > 0.15 # empirical threshold for trivial O(n) algorithm to be better
@@ -238,7 +239,11 @@ function shuffle!(rng::AbstractRNG, a::AbstractArray)
     require_one_based_indexing(a)
     @inbounds for i = 2:length(a)
         j = rand(rng, 1:i)
-        a[i], a[j] = a[j], a[i]
+        if Base._hasviewelements(a)
+            Base._swapviewelements!(a, i, j)
+        else
+            a[i], a[j] = a[j], a[i]
+        end
     end
     return a
 end

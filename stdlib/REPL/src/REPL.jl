@@ -728,7 +728,7 @@ function print_response(errio::IO, @nospecialize(response), backend::Union{REPLB
                     val = current_exceptions()
                     iserr = true
                 else
-                    println(errio, "SYSTEM (REPL): caught exception of type ", typeof(ex).name.name,
+                    println(errio, "SYSTEM (REPL): caught exception of type ", getfield(typeof(ex), :name).name,
                         " while trying to print an exception; giving up")
                     break
                 end

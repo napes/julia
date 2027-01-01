@@ -939,6 +939,20 @@ struct ZeroWords <: AbstractRNG end
 Random.rng_native_52(::ZeroWords) = UInt64
 Random.rand(::ZeroWords, ::Random.SamplerType{UInt64}) = UInt64(0)
 
+@testset "randsubseq with a Float16" begin
+    p = Float16(2.0^-16)
+    for n in (65504, 10^6)
+        @test randsubseq(Xoshiro(1), 1:n, p) == randsubseq(Xoshiro(1), 1:n, Float64(p))
+    end
+    @test sum(i -> length(randsubseq(Xoshiro(i), 1:65504, p)), 1:100) > 50
+end
+
+@testset "sampling a wrapped range of small integers" for wrap in (Base.Slice, Base.IdentityUnitRange)
+    r = wrap(Int8(-64):Int8(64))
+    x = rand(Xoshiro(1), r, 1000)
+    @test extrema(x) == (-64, 64)
+end
+
 @testset "randsubseq with a zero exponential draw" begin
     @test randexp(ZeroWords()) == 0.0
     @test randsubseq(ZeroWords(), [10, 20, 30], 0.1) == [10, 20, 30]
@@ -1494,4 +1508,14 @@ end
     r2 = fetch(Threads.@spawn rand())
 
     @test r1 == r2
+end
+
+@testset "shuffle! moves whole slices" begin
+    A = [3 1 2 5; 30 10 20 50]
+    for slices in (eachcol, A -> eachrow(permutedims(A)), A -> view(eachcol(A), 4:-1:1))
+        v = slices(copy(A))
+        w = map(copy, v)
+        @test shuffle!(MersenneTwister(1), v) == shuffle!(MersenneTwister(1), w)
+        @test v == w
+    end
 end

@@ -190,6 +190,43 @@ sockets_watchdog_timer = Timer(t -> killjob("KILLING BY SOCKETS TEST WATCHDOG\n"
 
     @test ip"0:0:0:0:0:ffff:127.0.0.1" == IPv6(0xffff7f000001)
 
+    @test IPv6("::1:2:3:4:5:6:7") == IPv6(0,1,2,3,4,5,6,7)
+    @test IPv6("1:2:3:4:5:6:7::") == IPv6(1,2,3,4,5,6,7,0)
+    @test IPv6("1::2:3:4:5:6:7") == IPv6(1,0,2,3,4,5,6,7)
+    @test IPv6("::") == IPv6(0)
+    @test IPv6("::1:2:3:4:5:127.0.0.1") == IPv6(0,1,2,3,4,5,0x7f00,1)
+    @test IPv6("1:2:3:4:5::127.0.0.1") == IPv6(1,2,3,4,5,0,0x7f00,1)
+    @test_throws ArgumentError IPv6("::1:2:3:4:5:6:7:8")
+    @test_throws ArgumentError IPv6("1:2:3:4:5:6:7:8::")
+    @test_throws ArgumentError IPv6("::1:2:3:4:5:6:127.0.0.1")
+    @test_throws ArgumentError IPv6("1:2:3:4:5:6:7")
+    @test_throws ArgumentError IPv6("1::2::3")
+    @test_throws ArgumentError IPv6("1:2:3:4:5:6:7:")
+
+    # A fifth digit could set the preceding field's low bit, or go unnoticed if it was set.
+    @test_throws ArgumentError IPv6("::1:2:3:4:5:6:10000")
+    @test_throws ArgumentError IPv6("::1:2:3:4:5:7:10000")
+    @test IPv6("::1:2:3:4:5:7:0") == IPv6(0,1,2,3,4,5,7,0)
+    @test IPv6("f:0F:00f:000F:ff:fff:FfFf:0") == IPv6(15,15,15,15,255,4095,65535,0)
+    for i in 1:8, bad in ("10000", "ffffff", "-1")
+        fields = fill("1", 8)
+        fields[i] = bad
+        @test_throws ArgumentError parse(IPv6, join(fields, ':'))
+    end
+
+    # Leading zeros and the line end left by a reader are accepted.
+    @test parse(IPv6, "::00001") == parse(IPv6, "::1\n") == IPv6(1)
+    @test parse(IPv4, "1.2.3.4\n") == ip"1.2.3.4"
+    @test IPv6("::ffff:255.255.255.255\n") == IPv6(0xffffffffffff)
+    @test_throws ArgumentError IPv6("::10000:127.0.0.1")
+    for i in 1:4, bad in ("256", "01", "-1")
+        fields = fill("1", 4)
+        fields[i] = bad
+        quad = join(fields, '.')
+        @test_throws ArgumentError IPv4(quad)
+        @test_throws ArgumentError IPv6("::ffff:" * quad)
+    end
+
     let ipv = parse(IPAddr, "0:0:0:0:0:ffff:127.0.0.1")
         @test isa(ipv, IPv6)
         @test ipv == ip"0:0:0:0:0:ffff:127.0.0.1"

@@ -299,6 +299,7 @@ end
 
 
 @inline function rmdynamic(spec::Spec{T}, args, argp) where {T}
+    leftalign = spec.leftalign
     zero, width, precision = spec.zero, spec.width, spec.precision
     if spec.dynamic_width
         width = args[argp]::Integer
@@ -313,7 +314,15 @@ end
         end
         argp += 1
     end
-    (Spec{T}(spec.leftalign, spec.plus, spec.space, zero, spec.hash, width, precision, false, false), argp)
+    if spec.dynamic_width
+        width = convert(Int, width)
+        if width < 0
+            width = abs(width) # that of typemin(Int) stays negative, and no format pads for it
+            leftalign = true
+            zero = false
+        end
+    end
+    (Spec{T}(leftalign, spec.plus, spec.space, zero, spec.hash, width, precision, false, false), argp)
 end
 
 Base.@constprop :aggressive function fmt(buf, pos, args, argp, spec::Spec{T}) where {T}
@@ -342,34 +351,44 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Chars}
 end
 
 # strings
+# Measure the prefix that fits. A wide character can leave a column unused.
+function stringwidth(str, prec, prefix, suffix)
+    prec == -1 && return textwidth(str)::Int + prefix + suffix
+    prec == 0 && return 0
+    w = Int(prefix)
+    for c in str
+        next = w + textwidth(c)
+        next > prec && return w
+        w = next
+    end
+    return min(w + suffix, prec)
+end
+
 function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
     leftalign, hash, width, prec = spec.leftalign, spec.hash, spec.width, spec.precision
     str = string(arg)
-    slen = textwidth(str)::Int + (hash ? arg isa AbstractString ? 2 : 1 : 0)
-    op = p = prec == -1 ? slen : min(slen, prec)
+    quoted = hash && arg isa AbstractString
+    prefix = quoted || (hash && arg isa Symbol)
+    op = p = stringwidth(str, prec, prefix, quoted)
     if !leftalign && width > p
         for _ = 1:(width - p)
             buf[pos] = UInt8(' ')
             pos += 1
         end
     end
-    if hash
-        if arg isa Symbol
-            buf[pos] = UInt8(':')
+    if prefix
+        if p > 0
+            buf[pos] = UInt8(quoted ? '"' : ':')
             pos += 1
-            p -= 1
-        elseif arg isa AbstractString
-            buf[pos] = UInt8('"')
-            pos += 1
-            p -= 1
         end
+        p -= 1
     end
     for c in str
         p -= textwidth(c)
         p < 0 && break
         pos = writechar(buf, pos, c)
     end
-    if hash && arg isa AbstractString && p > 0
+    if quoted && p > 0
         buf[pos] = UInt8('"')
         pos += 1
     end
@@ -513,10 +532,12 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Floats}
                 siz = length(buf) - pos + 1
                 str = string(spec; modifier="R")
                 required_length = _snprintf(pointer(buf, pos), siz, str, x)
-                if required_length >= siz
-                    required_length > __BIG_FLOAT_MAX__ &&
+                planned = plength(spec, x)
+                if required_length >= planned
+                    required_length >= siz && required_length > __BIG_FLOAT_MAX__ &&
                         throw(ArgumentError("The given BigFloat requires $required_length bytes to be printed, which is more than the maximum of $__BIG_FLOAT_MAX__ bytes supported."))
-                    resize!(buf, pos + required_length)
+                    # the number may not take the room that was planned for the rest of the text
+                    resize!(buf, length(buf) + required_length + 1 - planned)
                     required_length = _snprintf(pointer(buf, pos), required_length + 1, str, x)
                 end
                 required_length > 0 || throw(ArgumentError("The given BigFloat would produce less than the maximum allowed number of bytes $__BIG_FLOAT_MAX__, but still couldn't be printed fully for an unknown reason."))

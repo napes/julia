@@ -2825,7 +2825,7 @@ function detect_unbound_args(mods...;
             idxs = unbound_sparams(m.sig, inhabited_params)
             isempty(idxs) && continue
             tuple_sig = Base.unwrap_unionall(m.sig)::DataType
-            params = tuple_sig.parameters
+            params = getfield(tuple_sig, :parameters)
             # The calls that leave a parameter unbound may all dispatch to
             # more specific methods, making the unboundness unreachable.
             # Verify which of the two shadowable call classes are covered,
@@ -2845,8 +2845,8 @@ function detect_unbound_args(mods...;
             sig_vars = TypeVar[]
             let body = m.sig
                 while body isa UnionAll
-                    push!(sig_vars, body.var)
-                    body = body.body
+                    push!(sig_vars, getfield(body, :var))
+                    body = getfield(body, :body)
                 end
             end
             shadowed_slots = Int[]
@@ -2891,8 +2891,8 @@ end
 # (`Type{S} where S<:UB`) or a plain method parameter (`Type{S}` with `S`
 # bound in the signature's `where` chain). Returns `S`, or `nothing`.
 function type_slot_var(@nospecialize(p))
-    if p isa UnionAll && Base.isTypeEq(p.body) && Base.type_parameter(p.body) === p.var
-        return p.var
+    if p isa UnionAll && Base.isTypeEq(getfield(p, :body)) && Base.type_parameter(getfield(p, :body)) === getfield(p, :var)
+        return getfield(p, :var)
     elseif Base.isTypeEq(p)
         q = Base.type_parameter(p)
         q isa TypeVar && return q
@@ -2909,13 +2909,13 @@ function unbound_sparams(@nospecialize(sig), inhabited_params::Bool, nonempty_va
                          shadowed_slots::Vector{Int}=Int[])
     idxs = Int[]
     params = isempty(shadowed_slots) ? Core.svec() :
-        (Base.unwrap_unionall(sig)::DataType).parameters
+        getfield(Base.unwrap_unionall(sig)::DataType, :parameters)
     body = sig
     i = 0
     while body isa UnionAll
         i += 1
-        var = body.var
-        body = body.body
+        var = getfield(body, :var)
+        body = getfield(body, :body)
         Base.Compiler.constrains_var(var, body, Core.Compiler.MATCH_TYPEOF, nonempty_vararg, inhabited_params) && continue
         pinned = false
         for j in shadowed_slots
