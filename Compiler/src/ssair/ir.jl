@@ -934,12 +934,30 @@ function getindex(compact::IncrementalCompact, ssa::SSAValue)
     return compact.result[ssa.id]
 end
 
+"""
+    renamed_value(compact::IncrementalCompact, old::OldSSAValue)
+
+The value that stands for `old` now. The entry of a statement in `ssa_rename` is only valid once the
+statement is inserted. It is then the statement's `SSAValue`, or what replaced the statement: any
+other SSA value, which can have been renamed itself, or a constant or argument. A statement that isn't
+inserted yet has no other name, so `old` is returned.
+"""
+function renamed_value(compact::IncrementalCompact, old::OldSSAValue)
+    val = old
+    while isa(val, OldSSAValue) && already_inserted(compact, val)
+        val = compact.ssa_rename[val.id]
+        isa(val, Refined) && (val = val.val)
+    end
+    return val
+end
+
 function getindex(compact::IncrementalCompact, ssa::OldSSAValue)
     id = ssa.id
     (id ≥ 1) || throw(InvalidIRError())
-    if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        return compact.result[new_idx]
+    if already_inserted(compact, ssa)
+        val = renamed_value(compact, ssa)
+        isa(val, AnySSAValue) || throw(InvalidIRError())
+        return compact[val]
     elseif id <= length(compact.ir.stmts)
         return compact.ir.stmts[id]
     end
@@ -972,13 +990,20 @@ function block_for_inst(compact::IncrementalCompact, idx::SSAValue)
     end
 end
 
+# The position in `compact.ir` of a statement that isn't inserted yet
+function old_position(compact::IncrementalCompact, old::OldSSAValue)
+    id = old.id
+    id <= length(compact.ir.stmts) && return id
+    id -= length(compact.ir.stmts)
+    id <= length(compact.ir.new_nodes) && return compact.ir.new_nodes.info[id].pos
+    return compact.pending_nodes.info[id - length(compact.ir.new_nodes)].pos
+end
+
 function block_for_inst(compact::IncrementalCompact, idx::OldSSAValue)
-    id = idx.id
-    if id < compact.idx # if ssa within result
-        id = compact.ssa_rename[id]::Int
-        return block_for_inst(compact, SSAValue(id))
+    if already_inserted(compact, idx)
+        return block_for_inst(compact, renamed_value(compact, idx)::AnySSAValue)
     else
-        return block_for_inst(compact.ir.cfg, id)
+        return block_for_inst(compact.ir.cfg, old_position(compact, idx))
     end
 end
 
@@ -992,6 +1017,14 @@ function block_for_inst(compact::IncrementalCompact, idx::NewSSAValue)
 end
 
 function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAValue, y::AnySSAValue)
+    if isa(x, OldSSAValue)
+        x = renamed_value(compact, x)
+        isa(x, AnySSAValue) || return true # a constant or an argument
+    end
+    if isa(y, OldSSAValue)
+        y = renamed_value(compact, y)
+        isa(y, AnySSAValue) || return false # there is no statement any more
+    end
     xb = block_for_inst(compact, x)
     yb = block_for_inst(compact, y)
     if xb == yb
@@ -1005,10 +1038,14 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
                 return false
             end
         end
-        xinfo = yinfo = nothing
+        # What isn't inserted yet comes after all of this block that is
         if isa(x, OldSSAValue)
-            x′ = compact.ssa_rename[x.id]::SSAValue
-        elseif isa(x, NewSSAValue)
+            return isa(y, OldSSAValue) && old_position(compact, x) < old_position(compact, y)
+        elseif isa(y, OldSSAValue)
+            return true
+        end
+        xinfo = yinfo = nothing
+        if isa(x, NewSSAValue)
             if x.id > 0
                 x′ = SSAValue(x.id)
             else
@@ -1018,9 +1055,7 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
         else
             x′ = x
         end
-        if isa(y, OldSSAValue)
-            y′ = compact.ssa_rename[y.id]::SSAValue
-        elseif isa(y, NewSSAValue)
+        if isa(y, NewSSAValue)
             if y.id > 0
                 y′ = SSAValue(y.id)
             else
@@ -1109,14 +1144,8 @@ function insert_node!(compact::IncrementalCompact, @nospecialize(before), newins
         end
     elseif isa(before, OldSSAValue)
         pos = before.id
-        if pos < compact.idx
-            renamed = compact.ssa_rename[pos]::AnySSAValue
-            count_added_node!(compact, newinst.stmt)
-            newline = something(newinst.line, compact.result[renamed.id][:line])
-            node = add_inst!(compact.new_new_nodes, renamed.id, attach_after)
-            node = inst_from_newinst!(node, newinst, newline, newflag)
-            push!(compact.new_new_used_ssas, 0)
-            return NewSSAValue(-node.idx)
+        if already_inserted(compact, before)
+            return insert_node!(compact, renamed_value(compact, before)::AnySSAValue, newinst, attach_after)
         else
             if pos > length(compact.ir.stmts)
                 #@assert attach_after
@@ -1242,13 +1271,8 @@ end
 
 function setindex!(compact::IncrementalCompact, @nospecialize(v), idx::OldSSAValue)
     id = idx.id
-    if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        (compact.result[new_idx][:stmt] === v) && return compact
-        kill_current_uses!(compact, compact.result[new_idx][:stmt])
-        compact.result[new_idx][:stmt] = v
-        count_added_node!(compact, v) && push!(compact.late_fixup, new_idx)
-        return compact
+    if already_inserted(compact, idx)
+        return setindex!(compact, v, renamed_value(compact, idx)::AnySSAValue)
     elseif id <= length(compact.ir.stmts)  # ir.stmts, new_nodes, and pending_nodes uses aren't counted yet, so no need to adjust
         compact.ir.stmts[id][:stmt] = v
         return compact

@@ -1269,6 +1269,19 @@ const x57872 = "Hello"
 f57872() = (Core.isdefinedglobal(@__MODULE__, Base.compilerbarrier(:const, :x57872)), x57872) # Extra globalref here to force world age bounds
 @test f57872() == (true, "Hello")
 
+# `invoke` of a builtin waited forever for a flag that its `CodeInstance` never got
+let script = """
+        f() = invoke(tuple, Tuple{Int}, 1)
+        g(x) = invoke(isa, Tuple{Any,Any}, x, Int)
+        exit(f() === (1,) && g(1) && !g("a") ? 0 : 1)
+        """
+    p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`; stderr); wait=false)
+    if timedwait(() -> process_exited(p), 120) === :timed_out
+        kill(p, Base.SIGKILL)
+    end
+    @test success(p)
+end
+
 @noinline f_mutateany(@nospecialize x) = x[] = 1
 g_mutateany() = (y = Ref(0); f_mutateany(y); y[])
 @test g_mutateany() === 1
@@ -1664,6 +1677,21 @@ const const_svec_ref = Core.svec(1, "a", :b)
     @test_throws BoundsError(const_svec_ref, 4) const_svec_ref_test(4)
 end
 
+# The length of a SimpleVector is a load, after a check that the argument is one
+@testset "inline _svec_len" begin
+    svec_len_test(x) = Core._svec_len(x)
+    @test !occursin("jl_f__svec_len", get_llvm(svec_len_test, Tuple{Core.SimpleVector}))
+    @test !occursin("jl_f__svec_len", get_llvm(svec_len_test, Tuple{Any}))
+    @test svec_len_test(Core.svec(1, 2)) === 2
+    @test svec_len_test(Core.svec()) === 0
+    for x in ([1, 2, 3], "abc", 1.5, :a)
+        @test_throws TypeError svec_len_test(x)
+        @test_throws TypeError (r -> Core._svec_len(r[]))(Ref{Any}(x))
+    end
+    @test_throws TypeError (() -> Core._svec_len(1))()
+    @test (r -> Core._svec_len(r[]))(Ref{Any}(Core.svec(1))) === 1
+end
+
 # LLVM can merge allocations of arrays whose element types differ in whether they need zeroing
 memory_zeroinit_merge(row, names) = collect(getfield(row, nm) for nm in names)
 @testset "merged Memory allocations" begin
@@ -1828,4 +1856,16 @@ end
 @testset "undefined fields of an object moved to the stack" begin
     @test_throws UndefRefError undef_ref_fields_getfield(1)
     @test_throws UndefRefError undef_ref_fields_loop(1)
+end
+
+# an invalid setting is the runtime's error; compiled code ran into an `unreachable` instead,
+# so ask another process
+let script = """
+        invalid() = Core.compilerbarrier(:nonsense, 1)
+        setting(s) = Core.compilerbarrier(s, 1)
+        err(f, args...) = try f(args...) catch e; typeof(e) end
+        exit(err(invalid) === ErrorException && err(setting, :nonsense) === ErrorException &&
+             err(setting, "type") === TypeError && setting(:type) === 1 ? 0 : 1)
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $script`)
 end

@@ -3184,9 +3184,9 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             # inlined, rather than left as a dynamic dispatch
             return CallMeta(typename_static(argtypes[2]), Bottom, EFFECTS_TOTAL, MethodResultPure(call.info))
         end
-    elseif f === Core._hasmethod
+    elseif f === Core._hasmethod || (f === Core._whichmethod && la == 2)
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
-            return _hasmethod_tfunc(interp, argtypes, sv)
+            return _hasmethod_tfunc(interp, argtypes, sv, f === Core._whichmethod)
         end
     end
     return call
@@ -3807,7 +3807,8 @@ function abstract_eval_isdefinedglobal(interp::AbstractInterpreter, mod::Module,
     if allow_import !== true
         gr = GlobalRef(mod, sym)
         partition = lookup_binding_partition!(interp, gr, sv)
-        if allow_import !== true && !is_leaf_partition(partition)
+        # Not `!is_leaf_partition`: an implicitly imported constant is a leaf, but still an import
+        if is_some_imported(binding_kind(partition))
             if allow_import === false
                 rt = Const(false)
             else
@@ -4277,7 +4278,7 @@ function abstract_eval_partition_load(binding::Core.Binding, partition::Core.Bin
     end
     if (assume_bindings_static &&
         is_some_global(kind) &&
-        isdefined(binding, :value))
+        isdefined(partition.value_binding, :value))
         exct = Union{}
         effects = Effects(generic_getglobal_effects; nothrow=true)
     else
@@ -4306,7 +4307,7 @@ end
 # The depwarn flag is carried through the effect_free of the result.
 function binding_access_key(leaf::LeafAccess)
     kind = binding_kind(leaf.partition)
-    slot = is_some_global(kind) ? leaf.binding : nothing
+    slot = is_some_global(kind) ? leaf.partition.value_binding : nothing
     return Pair{RTEffects,Union{Core.Binding,Nothing}}(abstract_eval_partition_load(leaf, false), slot)
 end
 

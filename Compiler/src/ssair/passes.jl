@@ -142,6 +142,8 @@ function has_safe_def(
         pred = pop!(worklist)
         # if this block has already been examined, bail out to avoid infinite cycles
         pred in seen && return false
+        # the way into a `catch` block is written as block 0
+        pred == 0 && return false
         idx = last(ir.cfg.blocks[pred].stmts)
         # NOTE `idx` isn't a load, thus we can use inclusive condition within the `find_def_for_use`
         def, _, _ = find_def_for_use(ir, domtree, allblocks, du, idx, true)
@@ -428,6 +430,8 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
                         return nothing
                     end
                     ftyp = fieldtype(typ, field)
+                    # An omitted field may be a bits field for some instantiations.
+                    has_free_typevars(ftyp) && return nothing
                     if !isbitstype(ftyp)
                         # On this branch, this will be a guaranteed UndefRefError.
                         # We use the regular undef mechanic to lift this to a boolean slot

@@ -154,11 +154,10 @@ function instanceof_tfunc(@nospecialize(t), astag::Bool=false, @nospecialize(tro
         tb, isexact_b, isconcrete_b, istype_b = instanceof_tfunc(unwraptv(t.b), astag, troot)
         isconcrete = isconcrete_a && isconcrete_b
         istype = istype_a && istype_b
-        # most users already handle the Union case, so here we assume that
-        # `isexact` only cares about the answers where there's actually a Type
-        # (and assuming other cases causing runtime errors)
-        ta === Union{} && return tb, isexact_b, isconcrete, istype
-        tb === Union{} && return ta, isexact_a, isconcrete, istype
+        # A non-type arm throws, but the type object Union{} is a valid
+        # alternative. In that case the other arm is only an upper bound.
+        ta === Bottom && return tb, isexact_b && !isa(Bottom, unwraptv(t.a)), isconcrete, istype
+        tb === Bottom && return ta, isexact_a && !isa(Bottom, unwraptv(t.b)), isconcrete, istype
         return Union{ta, tb}, false, isconcrete, istype # at runtime, will be exactly one of these
     end
     return Any, false, false, false
@@ -457,6 +456,8 @@ end
                 end
             elseif idx ≤ 0 || (!isvatuple(a1) && idx > fieldcount(a1))
                 return Const(false)
+            elseif !isvatuple(a1) && isbitstype(fieldtype(a1, idx))
+                return Const(true) # a field of bits type is always defined
             elseif isa(arg1, Const)
                 if !ismutabletype(a1) || isconst(a1, idx)
                     return Const(isdefined(arg1.val, idx))
@@ -467,11 +468,6 @@ end
                     if aundefᵢ isa Bool
                         return Const(!aundefᵢ)
                     end
-                end
-            elseif !isvatuple(a1)
-                fieldT = fieldtype(a1, idx)
-                if isa(fieldT, DataType) && isbitstype(fieldT)
-                    return Const(true)
                 end
             end
         # datatype_fieldcount is what `fieldcount` uses internally
@@ -600,6 +596,13 @@ end
         bitsizeof_nothrow(x) || return Int
         return Const(Core.bitsizeof(x.val))
     end
+    # A union may contain both primitive values and types. instanceof_tfunc
+    # only accounts for the types, so consider each arm separately.
+    xu = unwrap_unionall(x)
+    if isa(xu, Union)
+        return tmerge(bitsizeof_tfunc(𝕃, rewrap_unionall(xu.a, x)),
+                      bitsizeof_tfunc(𝕃, rewrap_unionall(xu.b, x)))
+    end
     t, exact = instanceof_tfunc(x, false)
     if t === Bottom
         x = widenconst(x)
@@ -670,6 +673,15 @@ end
     return Any
 end
 add_tfunc(Core._svec_ref, 2, 2, _svec_ref_tfunc, 1)
+function _svec_ref_exct(𝕃::AbstractLattice, argtypes::Vector{Any})
+    hasvarargtype(argtypes) && return Union{ArgumentError, TypeError, BoundsError}
+    length(argtypes) == 2 || return ArgumentError
+    ⊑ = partialorder(𝕃)
+    if argtypes[1] ⊑ SimpleVector && argtypes[2] ⊑ Int
+        return BoundsError
+    end
+    return Union{TypeError, BoundsError}
+end
 @nospecs function typevar_tfunc(::AbstractLattice, n, lb_arg, ub_arg)
     ub_certain = lb_certain = true
     if isa(n, Const)
@@ -1005,8 +1017,8 @@ add_tfunc(isa, 2, 2, isa_tfunc, 1)
     return typ ⊑ Type
 end
 
-@nospecs function subtype_tfunc(𝕃::AbstractLattice, a, b)
-    a, isexact_a = instanceof_tfunc(a, false)
+@nospecs function subtype_tfunc(𝕃::AbstractLattice, a0, b)
+    a, isexact_a = instanceof_tfunc(a0, false)
     b, isexact_b = instanceof_tfunc(b, false)
     if !has_free_typevars(a) && !has_free_typevars(b)
         if a <: b
@@ -1014,7 +1026,8 @@ end
                 return Const(true)
             end
         else
-            if isexact_a || (b !== Bottom && !hasintersect(a, b))
+            # Even disjoint bounds allow Union{} on the left, a subtype of every type.
+            if isexact_a || (b !== Bottom && !hasintersect(a, b) && !isa(Bottom, widenconst(a0)))
                 return Const(false)
             end
         end
@@ -1071,16 +1084,35 @@ function getfield_boundscheck(argtypes::Vector{Any})
     return :unsafe
 end
 
+# whether the field of `s00` named by `name` may be `@atomic`
+@nospecs function getfield_may_be_atomic(s00, name)
+    s = unwrap_unionall(widenconst(s00))
+    if isa(s, Union)
+        return getfield_may_be_atomic(rewrap_unionall(s.a, s00), name) ||
+               getfield_may_be_atomic(rewrap_unionall(s.b, s00), name)
+    elseif isa(s, Core.TypeEgal) && isTypeDataType(type_parameter(s))
+        s = DataType
+    end
+    isa(s, DataType) && !isabstracttype(s) || return true
+    s.name.atomicfields === C_NULL && return false
+    isa(name, Const) || return true
+    field = try_compute_fieldidx(s, name.val)
+    return field !== nothing && isfieldatomic(s, field)
+end
+
 function getfield_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, boundscheck::Symbol=getfield_boundscheck(argtypes))
     boundscheck === :unsafe && return false
     ordering = Const(:not_atomic)
+    explicit_ordering = false
     if length(argtypes) == 3
         isvarargtype(argtypes[3]) && return false
         if widenconst(argtypes[3]) !== Bool
             ordering = argtypes[3]
+            explicit_ordering = true
         end
     elseif length(argtypes) == 4
         ordering = argtypes[3]
+        explicit_ordering = true
     elseif length(argtypes) ≠ 2
         return false
     end
@@ -1090,6 +1122,8 @@ function getfield_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, boundsch
     if ordering !== :not_atomic # TODO: this is assuming not atomic
         return false
     end
+    # an explicit `:not_atomic` order throws for an `@atomic` field
+    explicit_ordering && getfield_may_be_atomic(argtypes[1], argtypes[2]) && return false
     return getfield_nothrow(𝕃, argtypes[1], argtypes[2], !(boundscheck === :off))
 end
 @nospecs function getfield_nothrow(𝕃::AbstractLattice, s00, name, boundscheck::Bool)
@@ -1160,7 +1194,6 @@ end
         isa(name, Const) || return false
         field = try_compute_fieldidx(s, name.val)
         field === nothing && return false
-        isfieldatomic(s, field) && return false # TODO: currently we're only testing for ordering === :not_atomic
         field <= datatype_min_ninitialized(s) && return true
         # `try_compute_fieldidx` already check for field index bound.
         # fieldtype(s0, field) can be an upper bound when the actual field type is Union{}.
@@ -1449,6 +1482,8 @@ end
         isconst(s, field) && return false
         isfieldatomic(s, field) && return false # TODO: currently we're only testing for ordering === :not_atomic
         v_expected = fieldtype(s, field)
+        # a field of type `T` takes what the lower bound of `T` takes
+        isa(v_expected, TypeVar) && (v_expected = v_expected.lb)
         has_free_typevars(v_expected) && return false # only bounds of the type are known
         ⊑ = partialorder(𝕃)
         return v ⊑ v_expected
@@ -2183,6 +2218,11 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     allexact && return true
     uw = unwrap_unionall(headtype)
     u = headtype
+    if length(argtypes) == 2 && u.var.lb === Bottom && u.var.ub === Any && isa(u.body, DataType) &&
+       length(uw.parameters) == 1 && uw.parameters[1] === u.var && isa(uw.name.wrapper, UnionAll)
+        # An alias such as `const Alias{T} = Rational{T}` doesn't state the bounds of `T`
+        u = uw.name.wrapper
+    end
     for i = 2:length(argtypes)
         isa(u, UnionAll) || return false
         ai = widenconditional(argtypes[i])
@@ -2924,21 +2964,43 @@ end
     return boundscheck ⊑ Bool && memtype ⊑ GenericMemoryRef && order ⊑ Symbol
 end
 
-function memorynew_nothrow(argtypes::Vector{Any})
+# The size in bytes up to which an allocation of constant size is taken to succeed, like any
+# other object that code allocates: the compiler doesn't model that the memory may be full.
+# A larger one can't be served on many machines, so expect an `OutOfMemoryError` from it.
+const MAX_NOTHROW_MEMORY_NBYTES = Int === Int64 ? 1 << 37 : 1 << 26
+
+# The number of bytes that `Core.memorynew(argtypes...)` needs for its data,
+# or `nothing` if it isn't known, or if the call is invalid.
+function memorynew_nbytes(argtypes::Vector{Any})
+    length(argtypes) == 2 || return nothing
     if !(argtypes[1] isa Const && argtypes[2] isa Const)
-        return false
+        return nothing
     end
     MemT = argtypes[1].val
     if !(isconcretetype(MemT) && MemT <: GenericMemory)
-        return false
+        return nothing
     end
     len = argtypes[2].val
-    if !(len isa Int && 0 <= len < typemax(Int))
-        return false
+    if !(len isa Int && 0 <= len < typemax(Int) - 1)
+        return nothing
     end
     elsz = datatype_layoutsize(MemT)
-    overflows = checked_smul_int(len, elsz)[2]
-    return !overflows
+    nbytes, overflow = checked_smul_int(len, Int(elsz))
+    overflow && return nothing
+    if datatype_arrayelem(MemT) == 2 # an inline union has a selector byte for each element
+        nbytes, overflow = checked_sadd_int(nbytes, len)
+        overflow && return nothing
+    end
+    return nbytes < typemax(Int) - 1 ? nbytes : nothing
+end
+
+function memorynew_nothrow(argtypes::Vector{Any})
+    nbytes = memorynew_nbytes(argtypes)
+    return nbytes !== nothing && nbytes <= MAX_NOTHROW_MEMORY_NBYTES
+end
+
+function memorynew_exct(argtypes::Vector{Any})
+    return memorynew_nbytes(argtypes) === nothing ? Any : OutOfMemoryError
 end
 
 # Query whether the given builtin is guaranteed not to throw given the `argtypes`.
@@ -3663,7 +3725,9 @@ function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes
     if isa(f, IntrinsicFunction)
         return intrinsic_exct(𝕃, f, argtypes)
     elseif f === Core._svec_ref
-        return BoundsError
+        return _svec_ref_exct(𝕃, argtypes)
+    elseif f === Core.memorynew
+        return memorynew_exct(argtypes)
     end
     return Any
 end
@@ -3714,7 +3778,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         warg1 = widenconst(arg1)
         warg2 = widenconst(arg2)
         if !(warg1 === warg2 && isprimitivetype(warg1))
-            return Union{TypeError, DivideError}
+            return Union{ErrorException, DivideError}
         end
         if !div_nothrow(f, arg1, arg2)
             return DivideError
@@ -4041,8 +4105,9 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
 end
 add_tfunc(applicable, 1, INT_INF, @nospecs((𝕃::AbstractLattice, f, args...)->Bool), 40)
 
-# a simplified model of abstract_invoke for Core._hasmethod
-function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv::AbsIntState)
+# A simplified model of abstract_invoke for Core._hasmethod and Core._whichmethod.
+function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv::AbsIntState, return_method::Bool)
+    unknown = return_method ? Union{Method,Nothing} : Bool
     if length(argtypes) == 3 && !isvarargtype(argtypes[3])
         ft′ = argtype_by_index(argtypes, 2)
         ft = widenconst(ft′)
@@ -4055,10 +4120,10 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
         return CallMeta(Any, Any, Effects(), NoCallInfo())
     end
     (types, isexact, _, _) = instanceof_tfunc(argtype_by_index(argtypes, typeidx), false)
-    isexact || return CallMeta(Bool, Any, Effects(), NoCallInfo())
+    isexact || return CallMeta(unknown, Any, Effects(), NoCallInfo())
     unwrapped = unwrap_unionall(types)
     if types === Bottom || !(unwrapped isa DataType) || unwrapped.name !== Tuple.name
-        return CallMeta(Bool, Any, EFFECTS_THROWS, NoCallInfo())
+        return CallMeta(unknown, Any, EFFECTS_THROWS, NoCallInfo())
     end
     if ft !== nothing
         isdispatchelem(ft) || return CallMeta(Bool, Any, Effects(), NoCallInfo()) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
@@ -4067,12 +4132,12 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
     match, valid_worlds = findsup(types, method_table(interp))
     update_valid_age!(sv, get_inference_world(interp), valid_worlds)
     if match === nothing
-        rt = Const(false)
+        rt = Const(return_method ? nothing : false)
         vresults = MethodLookupResult(Any[], valid_worlds, true)
         mt = Core.methodtable
         vinfo = MethodMatchInfo(vresults, mt, types, false) # XXX: this should actually be an info with invoke-type edge
     else
-        rt = Const(true)
+        rt = Const(return_method ? match.method : true)
         vinfo = InvokeCallInfo(nothing, match, nothing, types)
     end
     info = VirtualMethodMatchInfo(vinfo)
@@ -4089,6 +4154,7 @@ end
 
 function global_order_exct(@nospecialize(o), loading::Bool, storing::Bool)
     if !(o isa Const)
+        o = widenconst(o)
         if o === Symbol
             return ConcurrencyViolationError
         elseif !hasintersect(o, Symbol)

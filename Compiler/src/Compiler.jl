@@ -51,7 +51,8 @@ using Base: @_foldable_meta, @_gc_preserve_begin, @_gc_preserve_end, @nospeciali
     Base, BitVector, Bottom, Callable, DataTypeFieldDesc,
     EffectsOverride, Filter, Generator, NUM_EFFECTS_OVERRIDES,
     OneTo, Ordering, RefValue, _NAMEDTUPLE_NAME,
-    _array_for, _bits_findnext, _defaultctors, _methods_by_ftype, _uniontypes, all, allocatedinline, any,
+    _array_for, _bits_findnext, _collect_size, _comprehension_setindex!, _defaultctors, _finish_collection,
+    _methods_by_ftype, _uniontypes, all, allocatedinline, any,
     argument_datatypename, binding_kind, cconvert, copy_exprargs, datatype_arrayelem,
     datatype_fieldcount, datatype_fieldtypes, datatype_hashiddenfields, datatype_layoutsize, datatype_nfields,
     datatype_pointerfree, decode_effects_override, diff_names, fieldindex, visit,
@@ -76,6 +77,11 @@ using Base: @_foldable_meta, @_gc_preserve_begin, @_gc_preserve_end, @nospeciali
 
 using Base
 using Base.Order
+
+# Compiler can also be loaded as a package on an older runtime.
+if isdefined(Base, :_unpack)
+    using Base: _unpack
+end
 
 import Base: ==, _topmod, append!, convert, copy, copy!, findall, first, get, get!,
     getindex, haskey, in, isempty, isready, iterate, iterate, last, length, max_world, merge,

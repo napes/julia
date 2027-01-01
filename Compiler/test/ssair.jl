@@ -7,6 +7,20 @@ using Test
 
 using .Compiler: BasicBlock, CFG, NewSSAValue
 
+@testset "display of a fresh IncrementalCompact" begin
+    ir = first(only(Base.code_ircode(+, (Int, Int))))
+    @test !isempty(sprint(show, Compiler.IncrementalCompact(ir)))
+end
+
+baremodule FilterEnvironment
+using Base
+using Base: Generator, Filter, indexed_iterate
+ccall(:jl_set_istopmod, Cvoid, (Any, Bool), FilterEnvironment, false)
+const _unpack = nothing
+selected_keys(xs) = [k for (k,v) in xs if v]
+end
+@test FilterEnvironment.selected_keys(((1,true),(2,false))) == [1]
+
 make_bb(preds, succs) = BasicBlock(Compiler.StmtRange(0, 0), preds, succs)
 
 # TODO: this test is broken
@@ -1288,3 +1302,36 @@ function deleted_phi_before_phi()
     return b + t
 end
 @test deleted_phi_before_phi() == 12
+
+# An `OldSSAValue` whose statement is inserted already stands for what it was renamed to
+let code = Any[
+        Expr(:call, GlobalRef(Base, :inferencebarrier), Core.Argument(2)),
+        Expr(:call, GlobalRef(Base, :inferencebarrier), SSAValue(1)),
+        SSAValue(2),
+        1,
+        Expr(:call, GlobalRef(Base, :inferencebarrier), SSAValue(2)),
+        ReturnNode(SSAValue(5))
+    ]
+    ir = make_ircode(code; slottypes=Any[Any, Int], ssavaluetypes=Any[Any, Any, Any, Int, Any, Any])
+    compact = Compiler.IncrementalCompact(ir)
+    state = Compiler.iterate(compact)
+    while compact.idx <= 4
+        state = Compiler.iterate(compact, state[2])
+    end
+    old(i) = Compiler.OldSSAValue(i)
+    @test compact[old(2)][:stmt] === compact[SSAValue(2)][:stmt]
+    @test compact[old(3)][:stmt] === compact[SSAValue(2)][:stmt] # renamed to %2
+    @test_throws Compiler.InvalidIRError compact[old(4)] # a constant now
+    @test compact[old(6)][:stmt] === ReturnNode(SSAValue(5)) # not inserted yet
+    call = Expr(:call, GlobalRef(Base, :inferencebarrier), Core.Argument(1))
+    compact[old(3)] = call
+    @test compact[SSAValue(2)][:stmt] === call
+    new = Compiler.insert_node!(compact, old(3), Compiler.NewInstruction(Expr(:call, GlobalRef(Base, :inferencebarrier), 1), Any))
+    @test new isa Compiler.NewSSAValue
+    domtree = Compiler.construct_domtree(ir)
+    dominates(x, y) = Compiler.dominates_ssa(compact, domtree, x, y)
+    @test dominates(old(1), old(2)) && !dominates(old(2), old(1))
+    @test dominates(old(1), old(6)) && !dominates(old(6), old(1)) # inserted comes before not inserted
+    @test dominates(old(1), new) && dominates(new, old(3))
+    @test dominates(old(4), old(1)) && !dominates(old(1), old(4))
+end

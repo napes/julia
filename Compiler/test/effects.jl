@@ -677,6 +677,48 @@ end |> !Compiler.is_nothrow
 @test Base.infer_effects((Some{Any},Any)) do some, boundscheck
     getfield(some, 1, :not_atomic, boundscheck)
 end |> !Compiler.is_nothrow
+# the bits fields of a constant `DataType` are defined, as those of any `DataType` are (crutcher/verne#3199)
+@test Base.infer_effects(() -> getfield(Char, :flags)) |> Compiler.is_nothrow
+mutable struct GetfieldNothrowAtomic; @atomic x::Int; end
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, :not_atomic, false)
+end |> !Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, 1, false)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((GetfieldNothrowAtomic,)) do a
+    getfield(a, :x)
+end |> Compiler.is_nothrow
+@test Base.infer_effects((Tuple{Vararg{Int}},Int)) do t, i
+    getfield(t, i, :not_atomic, false)
+end |> Compiler.is_nothrow
+# A discarded field read must still raise the error that a used read raises.
+struct OmittedField{T}
+    name
+    value::T
+    OmittedField{T}(name) where T = new{T}(name)
+end
+drop_field(a) = (getfield(a, 1, :not_atomic, false); :ok)
+drop_omitted(ts) = (OmittedField{ts[1]}(42).value; :ok)
+drop_omitted(ts, x) = (OmittedField{ts[1]}(x).value; :ok)
+function catch_field(a)
+    try
+        getfield(a, 1, :not_atomic, false)
+        return false
+    catch ex
+        return ex isa ConcurrencyViolationError
+    end
+end
+@testset "Unused field reads" begin
+    @test_throws ConcurrencyViolationError drop_field(GetfieldNothrowAtomic(1))
+    @test catch_field(GetfieldNothrowAtomic(1))
+    @test_throws UndefRefError drop_omitted(Type{<:Int}[Union{}])
+    @test drop_omitted(Type{<:Int}[Int]) === :ok
+    @test drop_omitted(Type{<:Int}[Int], 42) === :ok
+    @test_throws UndefRefError drop_omitted(Type{<:Int}[Union{}], 42)
+    @test drop_field(Ref(1)) === :ok
+end
+
 
 @test Compiler.is_consistent(Base.infer_effects(setindex!, (Base.RefValue{Int}, Int)))
 
@@ -956,6 +998,15 @@ for unsafesig = Any[
     let effects = Base.infer_effects(getindex, unsafesig)
         @test !Compiler.is_nothrow(effects)
     end
+end
+# `convert` may have an effect, also if the array isn't used
+struct ConvertedCounted; x::Float64; end
+const converted_count = Ref(0)
+Base.convert(::Type{Float64}, c::ConvertedCounted) = (converted_count[] += 1; c.x)
+@test !Compiler.is_effect_free(Base.infer_effects(getindex, (Type{Float64}, ConvertedCounted)))
+let f(c) = (Float64[c]; Float64[c, c]; nothing)
+    f(ConvertedCounted(1.0))
+    @test converted_count[] == 3
 end
 # vect
 for safesig = Any[
@@ -2025,4 +2076,19 @@ relocatable_ptr(m) = m.ptr
 @test !fully_eliminated(() -> getfield(relocatable_refs[1], :ptr_or_offset), ())
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
+end
+
+# functions with an assertion that can fail don't promise that they never throw
+let
+    @test_throws TypeError ((x::Ref{Any}) -> (typeintersect(x[], Int); "goes on"))(Ref{Any}(1.5))
+    @test_throws TypeError ((x::Ref{Any}) -> (Base.morespecific(x[], Int); "goes on"))(Ref{Any}(1.5))
+    @test_throws TypeError ((x::Ref{Any}) -> (Base._has_ancestor_typename(x[], Int.name); "goes on"))(Ref{Any}(1))
+    caught(x) = try typeintersect(x, Int); "no error" catch; "caught" end
+    @test caught(1.5) == "caught"
+end
+for f in (typeintersect, Base.morespecific)
+    effects = Base.infer_effects(f, (Type, Any))
+    @test Compiler.is_foldable(effects) && !Compiler.is_nothrow(effects)
+    # but they do for types, so that `--check-bounds=no` can fold them
+    @test Compiler.is_foldable_nothrow(Base.infer_effects(f, (Type, Type)))
 end

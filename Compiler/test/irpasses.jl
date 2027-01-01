@@ -2696,3 +2696,59 @@ let g(f) = @noinline f()
     end
     @test total([1, 2]) == 3
 end
+
+# the search for a safe definition reaches a `catch` block
+let
+    function f(v, i)
+        t = 0
+        for j in 1:3; t = i; end
+        ok = isassigned(v, i)
+        g = () -> t
+        return ok ? t : 0
+    end
+    @test length(code_typed(f, (Vector{Int}, Int32))) == 1
+    @test f([1, 2], Int32(1)) == 1
+end
+
+# The state of a loop carries on the value of a `getfield` of that state. When this `getfield` is
+# lifted, it is itself the only leaf: an `OldSSAValue` whose statement is inserted already.
+let code = Any[
+        # block 1
+        GotoNode(2),
+        # block 2
+        PhiNode(Int32[1, 7], Any[nothing, SSAValue(6)]),
+        GotoIfNot(Core.Argument(2), 5),
+        # block 3
+        ReturnNode(1),
+        # block 4
+        Expr(:call, Core.getfield, SSAValue(2), 1),
+        Expr(:call, Core.tuple, SSAValue(5), 1),
+        GotoNode(2),
+    ]
+    argtypes = Any[Any, Bool]
+    ssavaluetypes = Any[Any, Tuple{Int, Int}, Any, Any, Int, Tuple{Int, Int}, Any]
+    ir = make_ircode(code; slottypes=argtypes, ssavaluetypes, verify=true)
+    ir = Compiler.sroa_pass!(ir)
+    Compiler.verify_ir(ir)
+    @test !any(iscall((ir, Core.getfield)), ir.stmts.stmt)
+end
+struct ThrowingDiagonal <: AbstractMatrix{Any}
+    n::Int
+end
+Base.size(A::ThrowingDiagonal) = (A.n, A.n)
+@inline function Base.getindex(A::ThrowingDiagonal, i::Int, j::Int)
+    @boundscheck checkbounds(A, i, j)
+    return i == j ? error() : nothing
+end
+let
+    function count_nothing(A)
+        n = 0
+        for x in A
+            n += x === nothing
+        end
+        return n
+    end
+    # the first iteration can only end or throw
+    @test only(code_typed(count_nothing, (ThrowingDiagonal,)))[2] === Int
+    @test count_nothing(ThrowingDiagonal(0)) == 0
+end

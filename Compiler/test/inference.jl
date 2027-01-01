@@ -1988,6 +1988,9 @@ let isdefined_tfunc(@nospecialize xs...) =
     @test isdefined_tfunc(ComplexF32, Const(0)) === Const(false)
     @test isdefined_tfunc(SometimesDefined, Const(:x)) == Bool
     @test isdefined_tfunc(SometimesDefined, Const(:y)) === Const(false)
+    # a field of bits type is always defined, also if more is known about the object
+    @test isdefined_tfunc(Const(Ref(1)), Const(:x)) === Const(true)
+    @test isdefined_tfunc(PartialStruct(Compiler.fallback_lattice, Base.RefValue{Int}, Any[Int]), Const(:x)) === Const(true)
     @test isdefined_tfunc(Core.SimpleVector, Const(1)) === Const(false)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Symbol)
     @test Const(false) ⊑ isdefined_tfunc(Const(:x), Const(:y))
@@ -2152,6 +2155,8 @@ function bitsizeof_typeref(typeref)
     return Core.bitsizeof(typeref[])
 end
 @test bitsizeof_typeref(Ref{DataType}(BitsizeofUInt17)) == 17
+@test bitsizeof_typeref(Ref{Union{Int64,Type{Int8}}}(Int64(5))) == 64
+@test bitsizeof_typeref(Ref{Union{Int64,Type{Int8}}}(Int8)) == 8
 let (src, rt) = only(code_typed(bitsizeof_typeref, (Ref{DataType},)))
     @test rt === Int
     @test find_call(src, Core.bitsizeof, 2)
@@ -2170,6 +2175,29 @@ test_const_return(x->isdefined(x, :re), Tuple{ComplexF64}, true)
 isdefined_f3(x) = isdefined(x, 3)
 @test @inferred(isdefined_f3(())) == false
 @test find_call(only(code_typed(isdefined_f3, Tuple{Tuple{Vararg{Int}}}))[1], isdefined, 3)
+
+# Union{} is a possible value of the type argument, even though it has no instances.
+let
+    for t in (Union{Core.TypeofBottom, Type{Int}}, Union{Type{Int}, Type{Union{}}})
+        @test !Compiler.instanceof_tfunc(t)[2]
+    end
+    @test Compiler.instanceof_tfunc(Union{Int, Type{Int}})[2]
+
+    check(x, b) = x isa (b ? Int : Union{})
+    assert_type(x, b) = (x::(b ? Int : Union{}); true)
+    function has_int(xs)
+        t = Union{}
+        for x in xs
+            t = typejoin(t, typeof(x))
+        end
+        return Int <: t
+    end
+    @test !check(1, false)
+    @test check(1, true)
+    @test_throws TypeError assert_type(1, false)
+    @test !has_int(Int[])
+    @test has_int([1])
+end
 
 let isa_tfunc(@nospecialize xs...) =
         Compiler.isa_tfunc(Compiler.fallback_lattice, xs...)
@@ -2211,12 +2239,23 @@ let isa_tfunc(@nospecialize xs...) =
     @test isa_tfunc(Union{Int64, Float64}, Type{AbstractArray}) === Const(false)
 end
 
+let
+    disjoint(b) = (b ? Int : Union{}) <: String
+    @test disjoint(false)
+    @test !disjoint(true)
+end
+
 let subtype_tfunc(@nospecialize xs...) =
         Compiler.subtype_tfunc(Compiler.fallback_lattice, xs...)
     @test subtype_tfunc(Type{<:Array}, Const(AbstractArray)) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray}) === Const(true)
     @test subtype_tfunc(Type{<:Array}, Type{AbstractArray{Int}}) == Bool
-    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Const(false)
+    # Both Union{} and Array{Real} satisfy the left bound. Only Union{} is a subtype.
+    @test Union{} isa Type{<:Array{Real}}
+    @test Union{} <: AbstractArray{Int}
+    @test !(Array{Real} <: AbstractArray{Int})
+    @test subtype_tfunc(Type{<:Array{Real}}, Type{AbstractArray{Int}}) === Bool
+    @test subtype_tfunc(Union{Core.TypeofBottom, Type{Int}}, Type{String}) === Bool
     @test subtype_tfunc(Type{<:Array{Real, 2}}, Const(AbstractArray{Real, 2})) === Const(true)
     @test subtype_tfunc(Type{Array{Real, 2}}, Const(AbstractArray{Int, 2})) === Const(false)
     @test subtype_tfunc(DataType, Int) === Bool
@@ -2346,6 +2385,8 @@ let nfields_tfunc(@nospecialize xs...) =
     @test sizeof_tfunc(Type{Ptr}) === Const(sizeof(Ptr))
     @test bitsizeof_tfunc(Type{BitsizeofUInt17}) === Const(17)
     @test bitsizeof_tfunc(DataType) === Int
+    @test bitsizeof_tfunc(Union{Char,Type{UInt8}}) === Int
+    @test bitsizeof_tfunc(Union{Int8,Core.TypeEgal{UInt8}}) === Const(8)
     @test bitsizeof_tfunc(Core.TypeEgal{BitsizeofUInt17}) === Const(17)
     @test bitsizeof_tfunc(BitsizeofUInt17) === Const(17)
     @test bitsizeof_tfunc(Const(0x01)) === Const(8)
@@ -7377,6 +7418,12 @@ applytypenothrow_typeofslot(x) = (T = typeof((x,)); NamedTuple{(:a,), T}; x)
     @test Compiler.is_nothrow(Base.infer_effects(T -> NTuple{3,T}, (DataType,)))
     @test Compiler.is_nothrow(Base.infer_effects(T -> ApplyTypeNothrowTree{T}, (DataType,)))
     @test Compiler.is_nothrow(Base.infer_effects(T -> ApplyTypeNothrowNested{T}, (DataType,)))
+    # the same for `NTuple{n}` applied to its element type (crutcher/verne#2926)
+    applytypenothrow_ntuple(n) = try NTuple{n,Int}; true catch; false end
+    applytypenothrow_unused(n) = (NTuple{n,Int}; "goes on")
+    @test !applytypenothrow_ntuple(Base.inferencebarrier(-1))
+    @test !applytypenothrow_ntuple(Base.inferencebarrier(1.5))
+    @test_throws Exception applytypenothrow_unused(Base.inferencebarrier(-1))
 end
 
 # `getindex(::SimpleVector, ::Int)` should be concrete-evaluated
@@ -8621,6 +8668,25 @@ module ReformGlobalsImportConst
 end
 @test ReformGlobalsImportConst.getcu() === 42
 
+# an implicitly imported constant is a leaf partition, but it is still an import
+module IsDefinedImportConst
+    module Inner
+        export cv
+        const cv = 42
+    end
+    using .Inner
+    const own = 1
+    noimport() = isdefinedglobal(IsDefinedImportConst, :cv, false)
+    import_() = isdefinedglobal(IsDefinedImportConst, :cv, true)
+    either(allow_import) = isdefinedglobal(IsDefinedImportConst, :cv, allow_import)
+    ownconst() = isdefinedglobal(IsDefinedImportConst, :own, false)
+end
+@test !IsDefinedImportConst.noimport()
+@test IsDefinedImportConst.import_()
+@test !IsDefinedImportConst.either(false)
+@test IsDefinedImportConst.either(true)
+@test IsDefinedImportConst.ownconst()
+
 # An atomic order inference cannot prove constant does not keep an access on the runtime
 # path: it rides along on the reformulated node as an ordinary operand, which the
 # `Core.*_partition` builtin validates exactly as the access it replaces would. Only the
@@ -9400,4 +9466,61 @@ let W = Union{A,B} where {A<:Int,B<:Int} # W == Int, but W !== Int
     @test (r -> typearg_spelling2(r[1]::Vector, r[2]::UnionAll))(Any[[1], W])
 end
 
+# `Core._svec_ref` and the checked divisions check their arguments before anything else
+svec_ref_exct(s, i) = try Core._svec_ref(s, i) catch e; e isa BoundsError end
+@test !svec_ref_exct(1, 1)
+@test svec_ref_exct(Core.svec(1), 2)
+@test Base.infer_exception_type((s, i) -> Core._svec_ref(s, i), (Core.SimpleVector, Int)) == BoundsError
+@test TypeError <: Base.infer_exception_type(x -> Core._svec_ref(x, 1), (Any,))
+checked_div_exct(a, b) = try Core.Intrinsics.checked_sdiv_int(a, b) catch e; e isa Union{TypeError, DivideError} end
+@test !checked_div_exct(1, 0x01)
+@test checked_div_exct(1, 0)
+
+# An allocation of constant size counts as `:nothrow` only up to a size that can be expected to
+# succeed. A handler around a larger one stays, and sees an `OutOfMemoryError`.
+const TOO_LARGE = typemax(Int) - 64
+memorynew_catch() = try Memory{UInt8}(undef, TOO_LARGE) catch; "caught" end
+memorynew_isoom(x) = try m = Memory{UInt8}(undef, TOO_LARGE); m[1] = x; m catch e; e isa OutOfMemoryError end
+array_catch() = try Vector{UInt8}(undef, TOO_LARGE) catch; "caught" end
+memorynew_oom() = Core.memorynew(Memory{UInt8}, TOO_LARGE)
+memorynew_catch_union() = try Memory{Union{Nothing,Int8}}(undef, TOO_LARGE) catch e; e end
+@test memorynew_catch() == "caught"
+@test memorynew_isoom(0x01) === true
+@test array_catch() == "caught"
+@test Base.infer_exception_type(memorynew_oom, ()) == OutOfMemoryError
+# with the selector bytes of the union, this is more than the address space
+@test memorynew_catch_union() isa ArgumentError
+let memorynew_effects(T, n) = Base.infer_effects(@eval(() -> Core.memorynew($T, $n)), ())
+    for (T, n) in ((Memory{UInt8}, 0), (Memory{UInt8}, 2^20), (Memory{Int64}, 2^20), (Memory{Any}, 2^20),
+                   (Memory{Union{Nothing,Int8}}, 2^20), (Memory{Nothing}, typemax(Int) - 2))
+        @test Compiler.is_removable_if_unused(memorynew_effects(T, n))
+    end
+    for (T, n) in ((Memory{UInt8}, typemax(Int) >> 4), (Memory{Int64}, typemax(Int) >> 7), (Memory{Any}, typemax(Int) >> 7),
+                   (Memory{Union{Nothing,Int8}}, typemax(Int) >> 4), (Memory{UInt8}, -1), (Memory{UInt8}, typemax(Int)))
+        @test !Compiler.is_nothrow(memorynew_effects(T, n))
+    end
+end
+# an ordinary size keeps its type, whatever the handler gives
+@test Base.infer_return_type(() -> try Vector{Int}(undef, 2^20) catch; nothing end, ()) == Vector{Int}
+
+
 end # module inference
+
+# the order of a `getglobal` can be a partly known struct
+struct NotAnOrder; a; b::Int; end
+@test length(Base.return_types(x -> getglobal(Main, :sin, NotAnOrder(x, 1)), (Int,))) == 1
+@test TypeError <: Base.infer_exception_type(x -> getglobal(Main, :sin, NotAnOrder(x, 1)), (Int,))
+
+# the bounds of a type can show that a store or a type application can't fail
+mutable struct AnyCell{T}; x::T; end
+const PlainRational{T} = Rational{T}
+let store(c) = try setfield!(c, :x, 3); true; catch; nothing; end,
+    apply(x) = try PlainRational{typeof(x)}; true; catch; nothing; end
+    @test Base.infer_return_type(store, (AnyCell{>:Int},)) == Bool
+    @test Base.infer_return_type(store, (AnyCell{>:Integer},)) == Bool
+    @test Base.infer_return_type(store, (AnyCell{>:Int8},)) == Base.infer_return_type(store, (AnyCell,)) == Union{Bool,Nothing}
+    @test store(AnyCell{Int}(1)) === true && store(AnyCell{Int8}(1)) === store(AnyCell{String}("a")) === nothing
+    @test Base.infer_return_type(apply, (Integer,)) == Base.infer_return_type(apply, (Signed,)) == Bool
+    @test Base.infer_return_type(apply, (Number,)) == Base.infer_return_type(apply, (Any,)) == Union{Bool,Nothing}
+    @test apply(1//2) === nothing
+end

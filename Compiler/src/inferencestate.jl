@@ -794,11 +794,17 @@ descent through an inner variable's upper bound is also taken for
 call `f(Union{})` would not.
 """
 function constrains_var(var::TypeVar, @nospecialize(t), match::Int, nonempty_vararg::Bool=false,
-                        inhabited_params::Bool=false)
+                        inhabited_params::Bool=false,
+                        lb_vars::Bool=lb_names_occurring(var.lb, t))
     if t === var
         # equality pins unconditionally; a lower-bound contribution pins only
-        # when nothing else can union into the least solution
-        return match === MATCH_EGAL || var.lb === Union{}
+        # when no type can union into the least solution
+        return match === MATCH_EGAL || lb_vars
+    end
+    if t isa TypeVar && match !== MATCH_EGAL
+        # so does a contribution to a lower bound of `var`: `{S, T>:S}` is
+        # another spelling of `{T, S<:T}`
+        return lb_vars && in_union(t, var.lb)
     end
     while t isa UnionAll
         # only a concrete `typeof` argument (or any inhabited type, under
@@ -811,13 +817,13 @@ function constrains_var(var::TypeVar, @nospecialize(t), match::Int, nonempty_var
             # an inhabited (possibly abstract) type filling this position can
             # pin the inner variable at most as inhabited
             match === MATCH_INHABITED && (pin = min(pin, PIN_INHABITED))
-            if pin == PIN_TYPEOF && constrains_var(var, t.var.ub, MATCH_TYPEOF, false, inhabited_params)
+            if pin == PIN_TYPEOF && constrains_var(var, t.var.ub, MATCH_TYPEOF, false, inhabited_params, lb_vars)
                 return true
-            elseif pin == PIN_INHABITED && constrains_var(var, t.var.ub, MATCH_INHABITED, false, inhabited_params)
+            elseif pin == PIN_INHABITED && constrains_var(var, t.var.ub, MATCH_INHABITED, false, inhabited_params, lb_vars)
                 return true
             end
         end
-        if t.var === var
+        if t.var === var || in_union(t.var, var.lb)
             # `var` is rebound: occurrences below belong to the inner variable
             return false
         end
@@ -831,32 +837,76 @@ function constrains_var(var::TypeVar, @nospecialize(t), match::Int, nonempty_var
         # only as `var = Union{}` (issue #58427), which we deliberately still
         # report — so in both cases require every arm to pin `var`, accepting
         # the false positive for arms every match must expose (issue #59023)
-        return constrains_var(var, t.a, match, false, inhabited_params) &&
-               constrains_var(var, t.b, match, false, inhabited_params)
+        return constrains_var(var, t.a, match, false, inhabited_params, lb_vars) &&
+               constrains_var(var, t.b, match, false, inhabited_params, lb_vars)
     end
     if isTypeEq(t) # TypeEgal cannot constrain (or contain) a parameter
-        return constrains_var(var, type_parameter(t), MATCH_EGAL, false, inhabited_params)
+        return constrains_var(var, type_parameter(t), MATCH_EGAL, false, inhabited_params, lb_vars)
     end
     t isa DataType || return false
     if t.name === Tuple.name
         for p in t.parameters
             if p isa Core.TypeofVararg
                 # the argument count pins `N` exactly (including zero)
-                isdefined(p, :N) && constrains_var(var, p.N, match, false, inhabited_params) && return true
+                isdefined(p, :N) && constrains_var(var, p.N, match, false, inhabited_params, lb_vars) && return true
                 if match === MATCH_TYPEOF && nonempty_vararg && isdefined(p, :T)
-                    constrains_var(var, p.T, MATCH_TYPEOF, false, inhabited_params) && return true
+                    constrains_var(var, p.T, MATCH_TYPEOF, false, inhabited_params, lb_vars) && return true
                 end
             else
-                constrains_var(var, p, match, false, inhabited_params) && return true
+                constrains_var(var, p, match, false, inhabited_params, lb_vars) && return true
             end
         end
     else
         for p in t.parameters
-            constrains_var(var, p, MATCH_EGAL, false, inhabited_params) && return true
+            constrains_var(var, p, MATCH_EGAL, false, inhabited_params, lb_vars) && return true
         end
     end
     return false
 end
+
+# Whether the declared lower bound `lb` of a variable consists only of other variables that
+# occur in `body`, the rest of the signature, and not just in bounds. `{S, T>:S}` is another
+# spelling of `{T, S<:T}` then, while `T>:Int` makes `Int` a part of each value.
+function lb_names_occurring(@nospecialize(lb), @nospecialize(body))
+    lb === Union{} && return true
+    lb isa Union && return lb_names_occurring(lb.a, body) && lb_names_occurring(lb.b, body)
+    return lb isa TypeVar && has_typevar(unwrap_unionall(body), lb) && lb_takes_types_only(lb, body)
+end
+
+# Whether the variables that `lb` consists of can only be types. A value that is no type, as in
+# `{S, T>:S}` with `Val{S}`, can leave `T` undefined, and then what `T` is a lower bound of.
+function lb_takes_types_only(@nospecialize(lb), @nospecialize(body))
+    lb isa Union && return lb_takes_types_only(lb.a, body) && lb_takes_types_only(lb.b, body)
+    return !(lb isa TypeVar) || (takes_types_only(lb, body) && lb_takes_types_only(lb.lb, body))
+end
+
+# Whether `v` can only be bound to types by `t`: it is not a parameter of a type (like `Val{v}`,
+# where it may be `1`), but at most the type of an argument or the parameter of `Type`.
+function takes_types_only(v::TypeVar, @nospecialize(t))
+    (t === v || !has_typevar(t, v)) && return true
+    if t isa UnionAll
+        # `Val{<:v}` takes the same as `Val{v}`
+        if has_typevar(t.var.lb, v) || has_typevar(t.var.ub, v)
+            takes_types_only(v, t.var.lb) && takes_types_only(v, t.var.ub) &&
+                takes_types_only(t.var, t.body) || return false
+        end
+        return t.var === v || takes_types_only(v, t.body)
+    end
+    t isa Union && return takes_types_only(v, t.a) && takes_types_only(v, t.b)
+    isTypeEq(t) && return type_parameter(t) === v
+    if t isa Core.TypeofVararg
+        isdefined(t, :N) && has_typevar(t.N, v) && return false
+        return takes_types_only(v, t.T)
+    end
+    if t isa DataType && t.name === Tuple.name
+        for p in t.parameters
+            takes_types_only(v, p) || return false
+        end
+        return true
+    end
+    return false
+end
+in_union(v::TypeVar, @nospecialize(lb)) = lb isa Union ? in_union(v, lb.a) || in_union(v, lb.b) : v === lb
 
 # How strongly the position(s) of `v` in `t` pin its value, for every call:
 #  * `PIN_TYPEOF`: `v` takes a `typeof`-produced argument type — a concrete
