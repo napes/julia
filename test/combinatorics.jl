@@ -145,3 +145,10 @@ end
     #array is empty
     @test_throws BoundsError permute!([],[2,1])
 end
+
+@testset "nextprod of narrow factors in any array" begin
+    for w in (identity, x -> view(x, :), Tuple), T in (Int8, Int16, Int), S in (Int8, Int)
+        @test nextprod(w(T[7, 2]), S(64)) === 64
+        @test nextprod(w(T[2, 3]), S(100)) === 108
+    end
+end

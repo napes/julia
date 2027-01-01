@@ -107,7 +107,11 @@ function swapcols!(a::AbstractMatrix, i, j)
     @boundscheck i in cols || throw(BoundsError(a, (:,i)))
     @boundscheck j in cols || throw(BoundsError(a, (:,j)))
     for k in axes(a,1)
-        @inbounds a[k,i],a[k,j] = a[k,j],a[k,i]
+        if _hasviewelements(a)
+            _swapviewelements!(a, CartesianIndex(k,i), CartesianIndex(k,j))
+        else
+            @inbounds a[k,i],a[k,j] = a[k,j],a[k,i]
+        end
     end
 end
 
@@ -118,7 +122,11 @@ function swaprows!(a::AbstractMatrix, i, j)
     @boundscheck i in rows || throw(BoundsError(a, (:,i)))
     @boundscheck j in rows || throw(BoundsError(a, (:,j)))
     for k in axes(a,2)
-        @inbounds a[i,k],a[j,k] = a[j,k],a[i,k]
+        if _hasviewelements(a)
+            _swapviewelements!(a, CartesianIndex(i,k), CartesianIndex(j,k))
+        else
+            @inbounds a[i,k],a[j,k] = a[j,k],a[i,k]
+        end
     end
 end
 
@@ -211,7 +219,12 @@ julia> A
  1
 ```
 """
-permute!(v, p::AbstractVector) = (v .= v[p])
+function permute!(v, p::AbstractVector)
+    _hasviewelements(v) || return (v .= v[p])
+    # the elements that `v .= v[p]` stores, which can also be one for all of `v`
+    x = Broadcast.instantiate(Broadcast.Broadcasted(identity, (map(_detachelement, v[p]),), axes(v)))
+    return _storeviewelements!(v, x, eachindex(x))
+end
 
 """
     invpermute!(v, p)
@@ -240,7 +253,12 @@ julia> A
  1
 ```
 """
-invpermute!(v, p::AbstractVector) = (v[p] = v; v)
+function invpermute!(v, p::AbstractVector)
+    _hasviewelements(v) || return (v[p] = v; v)
+    I, = to_indices(v, (p,))
+    checkbounds(v, I)
+    return _storeviewelements!(v, [_detachelement(x) for x in Iterators.take(v, length(v))], I)
+end
 
 """
     invperm(v)
@@ -338,8 +356,57 @@ function nextprod(a::Union{Tuple{Vararg{Integer}},AbstractVector{<:Integer}}, x:
     if x > typemax(Int)
         throw(ArgumentError("unsafe for x > typemax(Int), got $x"))
     end
+    # A target need only support comparisons and nextpow. A factor may
+    # multiply into the product without converting to Int on its own.
+    I = Union{BitInteger,Bool,BigInt}
+    if !_is_builtin_real(x) || !(a isa Union{Tuple{Vararg{I}},Vector{<:I}})
+        return _nextprod_generic(a, x)
+    end
+    x > 0 || throw(DomainError(x, "`x` must be positive."))
+    target = ceil(Int, x)
+    bound = div(typemax(Int), target)
+    if all(k -> 1 < k <= bound, a)
+        return _nextprod(a, target, typemax(Int))
+    end
+    W = widen(Int)
+    limit = W(typemax(Int)) + 1
+    factors = map(a) do k
+        k > 1 || throw(DomainError(k, "factors must be greater than 1"))
+        k > typemax(Int) ? limit : W(convert(Int, k))
+    end
+    return _nextprod(factors, W(target), limit)
+end
+
+# Each multiplication starts below target. The caller chooses a width
+# in which target times any factor is representable.
+function _nextprod(factors, target::W, limit::W) where W
+    v = fill!(similar(Array{W}, axes(factors)), one(W))
+    p = one(W)
+    best = limit
+    i = firstindex(factors)
+    while v[end] < target
+        if p >= target
+            # All smaller counters are one. Increasing this one further
+            # cannot improve the answer, so reset it and carry.
+            best = min(best, p)
+            p = div(p, v[i])
+            v[i] = one(W)
+            i += 1
+        else
+            i = firstindex(factors)
+        end
+        v[i] *= convert(W, factors[i])
+        p *= convert(W, factors[i])
+    end
+    return Int(min(best, v[end]))
+end
+
+# A power of an `Int8` can fit an `Int` only, which is what the counters are.
+_as_wide_as_int(x) = x isa BitInteger && sizeof(x) < sizeof(Int) ? Int(x) : x
+function _nextprod_generic(a, x)
     v = fill!(similar(Array{Int}, axes(a)), 1) # current value of each counter
-    mx = map(a -> nextpow(a,x), a)   # maximum value of each counter
+    t = _as_wide_as_int(x)
+    mx = map(k -> nextpow(_as_wide_as_int(k), t), a)   # maximum value of each counter
     v[begin] = mx[begin]              # start at first case that is >= x
     p::widen(Int) = mx[begin]         # initial value of product in this case
     best = p

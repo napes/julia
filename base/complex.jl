@@ -101,6 +101,20 @@ julia> reim(1 + 3im)
 """
 reim(z) = (real(z), imag(z))
 
+# Use the same endpoint for both directions of floating LinRange interpolation.
+_linrange_key(z::Complex{T}) where {T<:AbstractFloat} = T <: Union{IEEEFloat,BigFloat} ? reim(z) : nothing
+_affine_range(::StepRangeLen{Complex{T},Complex{T},Complex{T},<:_RangeWrappingInteger}) where {T<:_RangeWrappingInteger} = true
+_range_input_supported(::Complex{T}) where T = _range_real_type(T)
+# Complex numbers can contain separately allocated big numbers. Reducing
+# precision before interpolation can round a finite component to infinity.
+function _same_range_input(a::Complex{T}, b::Complex{T}) where T
+    if T === BigFloat
+        p = precision(BigFloat)
+        max(precision(real(a)), precision(imag(a)), precision(real(b)), precision(imag(b))) <= p || return false
+    end
+    return _same_range_input(real(a), real(b)) && _same_range_input(imag(a), imag(b))
+end
+
 """
     real(T::Type)
 
@@ -248,8 +262,8 @@ bswap(z::Complex) = Complex(bswap(real(z)), bswap(imag(z)))
 ==(x::Real, z::Complex) = isreal(z) && real(z) == x
 
 isequal(z::Complex, w::Complex) = isequal(real(z),real(w))::Bool & isequal(imag(z),imag(w))::Bool
-isequal(z::Complex, w::Real) = isequal(real(z),w)::Bool & isequal(imag(z),zero(w))::Bool
-isequal(z::Real, w::Complex) = isequal(z,real(w))::Bool & isequal(zero(z),imag(w))::Bool
+isequal(z::Complex, w::Real) = iszero(imag(z))::Bool && isequal(real(z),w)::Bool & isequal(imag(z),zero(w))::Bool
+isequal(z::Real, w::Complex) = iszero(imag(w))::Bool && isequal(z,real(w))::Bool & isequal(zero(z),imag(w))::Bool
 
 in(x::Complex, r::AbstractRange{<:Real}) = isreal(x) && real(x) in r
 
@@ -360,15 +374,74 @@ muladd(z::Complex, w::Complex, x::Real) =
 /(z::Complex, x::Real) = Complex(real(z)/x, imag(z)/x)
 
 const _IntegerOrComplex = Union{Integer, Complex{<:Integer}}
-# The generic `\` conjugates both numbers, which would negate an unsigned imaginary part
-\(x::Union{Real,Complex}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
-\(x::Complex{<:Unsigned}, y::Union{Real,Complex}) = _unsigned_ldiv(x, y)
-\(x::Complex{<:Unsigned}, y::Complex{<:Unsigned}) = _unsigned_ldiv(x, y)
-_unsigned_ldiv(x, y) = y / x
-function _unsigned_ldiv(x::_IntegerOrComplex, y::_IntegerOrComplex)
+const _ConjugationRisk = Complex{<:BitUnsigned}
+_ldiv(x::Union{Real,Complex}, y::_ConjugationRisk) = _complex_ldiv(x, y)
+_ldiv(x::_ConjugationRisk, y::Union{Real,Complex}) = _complex_ldiv(x, y)
+_ldiv(x::_ConjugationRisk, y::_ConjugationRisk) = _complex_ldiv(x, y)
+
+# Conjugation wraps a nonzero unsigned imaginary part.
+_unsafe_conjugate(x, y) = false
+function _unsafe_conjugate(x::Complex{T}, y) where {T<:Unsigned}
+    iszero(imag(x)) || return true
+    # Even with a real x, promotion for complex division can force a
+    # negative component of conj(y) into an unsigned type.
+    if y isa Complex{<:Union{Bool,BitSigned,Rational{<:BitInteger}}}
+        i = numerator(imag(y))
+        i isa BitSigned && i == typemin(typeof(i)) && return true
+        return promote_type(T, typeof(-i)) <: Unsigned && (real(y) < 0 || i > 0)
+    end
+    return false
+end
+_is_builtin_number(x::Real) = _is_builtin_real(x)
+_is_builtin_number(x::Complex{T}) where T = _is_builtin_real_type(T)
+function _complex_ldiv(x, y)
+    if _is_builtin_number(x) && _is_builtin_number(y) &&
+            (_unsafe_conjugate(x, y) || _unsafe_conjugate(y, x))
+        # The assertions are for inference where a type is abstract.
+        return _ldiv_without_conj(x, y)::Complex
+    end
+    # Keep the generic method for its choice of zero signs.
+    return invoke(_ldiv, Tuple{Any,Any}, x, y)
+end
+function _ldiv_without_conj(x, y)
+    q = y / x
+    if q isa Union{ComplexF16,ComplexF32} && isnan(q) && isfinite(x) && isfinite(y) && !iszero(x)
+        # A large integer became infinite in the narrow type.
+        return oftype(q, ComplexF64(y) / ComplexF64(x))
+    end
+    return q
+end
+function _ldiv_without_conj(x::_IntegerOrComplex, y::_IntegerOrComplex)
     # `/` can convert both to unsigned numbers, but one of them can be negative
     u = float(one(promote_type(real(typeof(x)), real(typeof(y)))))
-    return (y*u) / (x*u)
+    q = (y*u) / (x*u)
+    if real(typeof(x)) <: Union{Bool,BitInteger} && real(typeof(y)) <: Union{Bool,BitInteger} && !iszero(x)
+        return _integer_quotient(y, x, q)
+    end
+    return q
+end
+
+# Multiplying by a rounded reciprocal can lose a bit even in a component
+# unaffected by conjugation. Divide each numerator just once. Keep the
+# floating calculation's choice of sign for exact zeros.
+function _integer_quotient(a, b, q)
+    z, w = ComplexF64(a), ComplexF64(b)
+    m = max(abs(real(w)), abs(imag(w)))
+    v = if m * max(m, abs(real(z)), abs(imag(z))) <= 0x1p52
+        # Each sum of two integer products fits in 53 bits.
+        z * conj(w) / abs2(w)
+    else
+        _wide_quotient(a, b)
+    end
+    return Complex(iszero(real(v)) ? copysign(0.0, real(q)) : real(v),
+                   iszero(imag(v)) ? copysign(0.0, imag(q)) : imag(v))
+end
+
+@noinline function _wide_quotient(a, b)
+    T = signed(widen(widen(promote_type(real(typeof(a)), real(typeof(b))))))
+    w = Complex{T}(b)
+    n, d = Complex{T}(a) * conj(w), abs2(w)
+    return Complex(Float64(unsafe_rational(real(n), d)), Float64(unsafe_rational(imag(n), d)))
 end
 
 function /(a::Complex{T}, b::Complex{T}) where T<:Real
@@ -603,8 +676,18 @@ function cis(theta::Real)
     Complex(c, s)
 end
 
+# Convert built-in integers and rationals before negating a component. Other reals can
+# implement the operation directly.
+_trig_input(z::Complex) = _is_builtin_number(z) ? float(z) : z
+
 function cis(z::Complex)
-    z = float(z)
+    z = _trig_input(z)
+    # At zero angle the imaginary part stays zero even if the exponential overflows.
+    if z isa Complex{<:Union{IEEEFloat,BigFloat}} && iszero(real(z)) && isfinite(imag(z))
+        # A new zero, since that of the input can have another precision.
+        v = exp(-imag(z))
+        return Complex(v, copysign(zero(v), real(z)))
+    end
     v = exp(-imag(z))
     s, c = sincos(real(z))
     Complex(v * c, v * s)
@@ -956,24 +1039,42 @@ end
 
 
 function tan(z::Complex)
-    z = float(z)
+    z = _trig_input(z)
     zr, zi = reim(z)
     w = tanh(Complex(-zi, zr))
     Complex(imag(w), -real(w))
 end
 
-function asin(z::Complex)
-    z = float(z)
+# The functions below were made for the plain square root. The nearest ComplexF16 for the root,
+# which `sqrt` returns, can cost their result its last digit.
+_step_sqrt(z) = z isa ComplexF16 ? invoke(sqrt, Tuple{Complex}, z) : sqrt(z)
+
+# 1-z or z-1, and z+1. If the real part of z comes from an integer or a rational x, the offset
+# is exact and can't overflow. With `negate` it comes from -x.
+function _branch_offsets(x, z, reverse, negate=false)
+    if x isa Union{BitInteger,BigInt,Rational{<:Union{BitInteger,BigInt}}} && real(z) isa AbstractFloat && isfinite(real(z))
+        n, d = signed(widen(numerator(x))), signed(widen(denominator(x)))
+        n = negate ? -n : n
+        ratio(n) = oftype(real(z), n)/oftype(real(z), d)
+        minus = reverse ? Complex(ratio(d-n), -imag(z)) : Complex(ratio(n-d), imag(z))
+        return minus, Complex(ratio(n+d), imag(z))
+    end
+    return (reverse ? 1-z : z-1), z+1
+end
+
+asin(z::Complex) = _asin(real(z), _trig_input(z))
+function _asin(x, z, negate=false)
     zr, zi = reim(z)
     if isinf(zr) && isinf(zi)
         return Complex(copysign(oftype(zr,pi)/4, zr),zi)
     elseif isnan(zi) && isinf(zr)
         return Complex(zi, oftype(zr, Inf))
     end
+    minus, plus = _branch_offsets(x, z, true, negate)
     ξ = zr == 0       ? zr :
         !isfinite(zr) ? oftype(zr,pi)/2 * sign(zr) :
-        atan(zr, real(sqrt(1-z)*sqrt(1+z)))
-    η = asinh(copysign(imag(sqrt(conj(1-z))*sqrt(1+z)), imag(z)))
+        atan(zr, real(_step_sqrt(minus)*_step_sqrt(plus)))
+    η = asinh(copysign(imag(_step_sqrt(conj(minus))*_step_sqrt(plus)), imag(z)))
     Complex(ξ,η)
 end
 
@@ -994,14 +1095,14 @@ function acos(z::Complex)
     elseif zr==-Inf && zi===-0.0
         return Complex(oftype(zi,pi), -zr)
     end
-    ξ = 2*atan(real(sqrt(1-z)), real(sqrt(1+z)))
-    η = asinh(imag(sqrt(conj(1+z))*sqrt(1-z)))
+    ξ = 2*atan(real(_step_sqrt(1-z)), real(_step_sqrt(1+z)))
+    η = asinh(imag(_step_sqrt(conj(1+z))*_step_sqrt(1-z)))
     if isinf(zr) && isinf(zi) ξ -= oftype(η,pi)/4 * sign(zr) end
     Complex(ξ,η)
 end
 
 function atan(z::Complex)
-    z = float(z)
+    z = _trig_input(z)
     w = atanh(Complex(-imag(z),real(z)))
     Complex(imag(w),-real(w))
 end
@@ -1013,9 +1114,19 @@ function sinh(z::Complex)
 end
 
 function cosh(z::Complex)
-    z = float(z)
-    zr, zi = reim(z)
-    cos(Complex(zi,-zr))
+    y = imag(z)
+    zr, zi = reim(_trig_input(z))
+    w = cos(Complex(zi,-zr))
+    # Once the hyperbolic factors overflow, only the quadrant matters.
+    # Rounding a large integer angle can change both signs. That includes
+    # the sign of a zero.
+    if y isa Union{Int64,UInt64,Int128,UInt128,BigInt} && y != zi &&
+            (iszero(zr) || isinf(real(w)) && isinf(imag(w)))
+        s, c = sincos(BigFloat(y; precision=max(128, ndigits(y, base=2))))
+        iszero(zr) && return Complex(real(w), flipsign(copysign(imag(w), s), zr))
+        return Complex(copysign(real(w), c), flipsign(copysign(imag(w), s), zr))
+    end
+    return w
 end
 
 function tanh(z::Complex{T}) where T
@@ -1041,13 +1152,15 @@ function tanh(z::Complex{T}) where T
 end
 
 function asinh(z::Complex)
-    z = float(z)
-    w = asin(Complex(-imag(z),real(z)))
+    y = _trig_input(z)
+    w = Complex(-imag(y),real(y))
+    w = _is_builtin_number(z) ? _asin(imag(z), w, true) : asin(w)
     Complex(imag(w),-real(w))
 end
 
 function acosh(z::Complex)
-    z = float(z)
+    x = real(z)
+    z = _trig_input(z)
     zr, zi = reim(z)
     if isnan(zr) || isnan(zi)
         if isinf(zr) || isinf(zi)
@@ -1058,8 +1171,9 @@ function acosh(z::Complex)
     elseif zr==-Inf && zi===-0.0 #Edge case is wrong - WHY?
         return Complex(oftype(zr,Inf), oftype(zi, -pi))
     end
-    ξ = asinh(real(sqrt(conj(z-1))*sqrt(z+1)))
-    η = 2*atan(imag(sqrt(z-1)),real(sqrt(z+1)))
+    minus, plus = _branch_offsets(x, z, false)
+    ξ = asinh(real(_step_sqrt(conj(minus))*_step_sqrt(plus)))
+    η = 2*atan(imag(_step_sqrt(minus)),real(_step_sqrt(plus)))
     if isinf(zr) && isinf(zi)
         η -= oftype(η,pi)/4 * sign(zi) * sign(zr)
     end
@@ -1185,3 +1299,6 @@ end
 eps(z::Complex{<:AbstractFloat}) = hypot(eps(real(z)), eps(imag(z)))
 
 eps(::Type{Complex{T}}) where {T<:AbstractFloat} = sqrt(2*one(T))*eps(T)
+
+_in_set(x::Complex, r::AbstractRange{<:Real}) =
+    isequal(imag(x), 0) && _in_set(real(x), r)

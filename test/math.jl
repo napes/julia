@@ -806,6 +806,27 @@ end
     end
 end
 
+@testset "cosc of large numbers" begin
+    for T in (Float32, Float64), x in (T(1e18), T(1e25), T(1e38), prevfloat(T(Inf)), prevfloat(T(Inf), 3))
+        @test cosc(x) ≈ inv(x)
+        @test cosc(-x) ≈ -inv(x)
+    end
+    @test cosc(1e200) == 1e-200
+    @test cosc(big(2.0)^(2^61)) == big(2.0)^-(2^61)
+end
+
+@testset "acsch and asech of numbers with an infinite reciprocal" begin
+    for T in (Float16, Float32, Float64), x in (nextfloat(zero(T)), nextfloat(zero(T), 3), floatmin(T)/4, floatmin(T)/2, floatmin(T))
+        @test acsch(x) ≈ acsch(big(x)) rtol=2eps(T)
+        @test acsch(-x) === -acsch(x)
+        @test asech(x) ≈ asech(big(x)) rtol=2eps(T)
+        @test_throws DomainError asech(-x)
+    end
+    @test acsch(0.0) === Inf
+    @test acsch(-0.0) === -Inf
+    @test asech(0.0) === Inf
+end
+
 @testset "Irrational args to sinpi/cospi/tanpi/sinc/cosc" begin
     for x in (pi, ℯ, Base.MathConstants.golden)
         for (sinpi, cospi) in ((sinpi, cospi), (x->sincospi(x)[1], x->sincospi(x)[2]))
@@ -1456,6 +1477,22 @@ end
     end
 end
 
+struct RootComponent <: Real
+    n::Int
+end
+Base.sqrt(z::Complex{RootComponent}) = sqrt(complex(real(z).n, imag(z).n))
+
+@testset "fourthroot of a complex number needs only sqrt" begin
+    for n in (1, 16, 81)
+        @test Base.Math.fourthroot(complex(RootComponent(n), RootComponent(0))) == n^0.25
+    end
+    # Julia's own numbers are rounded once, also in abstract storage
+    for T in (Float16, Float32), x in (0.7, 3, 0.3), y in (-0.0, 0.5)
+        z = Complex{Real}(T(x), T(y))
+        @test Base.Math.fourthroot(z) === fourthroot(Complex{T}(z))
+    end
+end
+
 @testset "fourthroot" begin
     for T in (Float32, Float64)
         @test fourthroot(zero(T)) === zero(T)
@@ -1470,6 +1507,15 @@ end
             @test fourthroot(T(x)) ≈ by rtol=eps(T)
         end
     end
+    # Float16 is computed in Float32, ComplexF16 in Float64, and rounded only once
+    xs = reinterpret.(Float16, 0x0000:0x7bff) # the finite Float16 that aren't negative
+    @test all(x -> fourthroot(x) === Float16(fourthroot(Float64(x))), xs)
+    z = ComplexF16(1, 3)
+    @test fourthroot(z) === ComplexF16(fourthroot(ComplexF64(z)))
+    @test sqrt(z) === ComplexF16(sqrt(ComplexF64(z)))
+    # Float32 gives the middle of two Float16 here
+    @test sqrt(ComplexF16(1.0, 0.304)) === ComplexF16(1.011, 0.1503)
+    @test fourthroot(ComplexF16(0.0, 0.6157)) === ComplexF16(0.8184, 0.339)
 end
 
 @testset "hypot" begin
@@ -1682,6 +1728,10 @@ end
     # two cases where we have observed > 1 ULP in the past
     @test 0.0013653274095082324^-97.60372292227069 == 4.088393948750035e279
     @test 8.758520413376658e-5^70.55863059215994 == 5.052076767078296e-287
+    # integer exponents that aren't a `Float64`
+    @test 0.9999999999999999^(-2342203962275300887) == 8.562107073404395e112
+    @test 0.9999999999999999^(-583745553084558599) == 1.3998887257693706e28
+    @test (-0.9999999999999999)^(-583745553084558599) == -1.3998887257693706e28
 
     # exponents 1 and 2 give the same result as a literal exponent
     for x in (2.2375022193600617e-154, -2.1095373229726e-154, 1.7900017754880494e-153,
@@ -1705,12 +1755,24 @@ end
     @test abs(E ^ (Z^62-1) * E ^ (-Z^62+1) - 1) <= eps(1.0)
     n, x = -1065564664, 0.9999997040311492
     @test abs(x^n - Float64(big(x)^n)) / eps(x^n) == 0 # ULPs
+    # power by squaring is compensated, so its result is rounded only once
+    @testset "$x^$n" for x in (0.7, 1.1, 1.9, 10.0), n in (-68, -7, 7, 30, 68, 200)
+        @test x^n == Float64(big(x)^n)
+    end
     @test E ^ (big(2)^100 + 1) == 0
     @test E ^ 6705320061009595392 == nextfloat(0.0)
     n = Int64(1024 / log2(E))
     @test E^n == Inf
     @test E^float(n) == Inf
 
+    # also just above the smallest normal number, where the compensation is subnormal
+    let x = 33 * 0x1p-65, y = 9 * 0x1p201, z = 1.0259183686335539e6
+        @test x^17 === ldexp(Float64(Int128(33)^17), -65*17)
+        @test (-x)^17 === -x^17
+        @test y^-5 === ldexp(1.0/59049, -1005)
+        @test z^-51 === Float64(big(z)^-51) === 2.711732880259691e-307
+        @test floatmin(Float64) === 0x1p-511^2 === 0x1p-73^14
+    end
     # integer power of a negative Float16/Float32 base must keep its sign when the
     # exponent bypasses `pow_by_squaring` (|n| outside -2^12:3*2^13); the sign `s`
     # used to be computed and then dropped.
@@ -1971,4 +2033,15 @@ end
 
 @testset "Docstrings" begin
     @test isempty(Docs.undocumented_names(MathConstants))
+end
+
+@testset "a reciprocal beside a branch point does not depend on the precision of BigFloat" begin
+    # crutcher/verne#4115
+    for T in (Int64, Int128), f in (acot, asec, acsc, acoth, asech, acsch), s in (1, -1), o in (1, -1)
+        d = T(1) << 54
+        a = complex(s * (d + o) // d)
+        for p in (16, 53, 1000)
+            @test isequal(setprecision(() -> f(a), BigFloat, p), f(a))
+        end
+    end
 end

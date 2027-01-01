@@ -869,6 +869,30 @@ end
     @test isequal(atan(complex( NaN, NaN)),complex( NaN, NaN))
 end
 
+# Complex functions can use a component's arithmetic without a float conversion.
+struct TrigReal <: Real
+    x::Float64
+end
+Base.:-(a::TrigReal) = TrigReal(-a.x)
+Base.:*(a::TrigReal, b::TrigReal) = TrigReal(a.x * b.x)
+Base.exp(a::TrigReal) = TrigReal(exp(a.x))
+Base.sincos(a::TrigReal) = TrigReal.(sincos(a.x))
+for f in (:tanh, :atanh, :cos, :asin, :acos, :acosh, :inv)
+    @eval function Base.$f(z::Complex{TrigReal})
+        w = $f(complex(real(z).x, imag(z).x))
+        return complex(TrigReal(real(w)), TrigReal(imag(w)))
+    end
+end
+
+@testset "complex functions without float conversion" begin
+    z = complex(TrigReal(0.5), TrigReal(0.25))
+    for f in (cis, tan, atan, cosh, asinh, asec, acsc, acot, asech, acsch, acoth)
+        w = f(z)
+        @test w isa Complex{TrigReal}
+        @test complex(real(w).x, imag(w).x) === f(0.5 + 0.25im)
+    end
+end
+
 # Numbers without a signed zero, unsigned ones, and ones where adding 1 overflows
 @testset "functions of $(Complex{T}) match those of its float, issue #46250" for T in
         (Bool, Int8, Int, UInt8, UInt, Rational{Int})
@@ -1114,6 +1138,48 @@ end
             "     1.0 + 2.0e-15im"], "\n")
 end
 
+struct DividendScale <: Real
+    n::Float64
+end
+Base.promote_rule(::Type{DividendScale}, ::Type{Float64}) = Float64
+Base.:*(x::DividendScale, z::Complex) = x.n * z
+let z = complex(nextfloat(0.0))
+    @test isequal(DividendScale(0.5) / z, 0.5 * inv(z))
+end
+
+struct ReciprocalOnly <: Real end
+Base.inv(::Complex{ReciprocalOnly}) = complex(2.0, 1.0)
+@test asec(complex(ReciprocalOnly(), ReciprocalOnly())) == acos(complex(2.0, 1.0))
+
+struct AngleComponent <: Real
+    n::Float64
+end
+Base.sincos(x::AngleComponent) = sincos(x.n)
+Base.exp(x::AngleComponent) = exp(x.n)
+Base.:-(x::AngleComponent) = AngleComponent(-x.n)
+for f in (:tanh, :atanh, :cos, :asin)
+    @eval Base.$f(z::Complex{AngleComponent}) = $f(complex(real(z).n, imag(z).n))
+end
+for f in (cis, tan, atan, cosh, asinh)
+    @test f(complex(AngleComponent(2), AngleComponent(1))) == f(complex(2.0, 1.0))
+end
+
+# Complex division is that of 1.14.0-rc2, to the last digit (crutcher/verne#4122)
+@testset "a real number divided by a very small complex one" begin
+    c = 11 * nextfloat(Float16(0))
+    @test Float16(11/128) / complex(c, c) === ComplexF16(Inf, -Inf)
+    u = nextfloat(0.0)
+    @test 40eps() / complex(3u, u) === complex(Inf, -Inf)
+    @test complex(u) / complex(u) === complex(1.0, 0.0)
+end
+@testset "the sign of zero in a quotient of complex integers" for T in (Int8, Int64)
+    # crutcher/verne#4242
+    z = complex(typemin(T), T(1))
+    @test z / z === complex(1.0, 0.0)
+    y = complex(typemin(T) + T(1), T(1))
+    @test y / y === complex(1.0, -0.0)
+end
+
 @testset "corner cases of division, issue #22983" begin
     # These results abide by ISO/IEC 10967-3:2006(E) and
     # mathematical definition of division of complex numbers.
@@ -1172,6 +1238,42 @@ end
         @test isequal(complex(T(NaN)) / complex(T(-Inf), T(Inf)), complex(T(NaN), T(NaN)))
     end
 end
+
+struct NarrowUInt <: Unsigned
+    x::UInt8
+    NarrowUInt(x::UInt8) = new(x)
+end
+Base.:-(u::NarrowUInt) = NarrowUInt(-u.x)
+Base.:/(u::NarrowUInt, v::Float64) = u.x / v
+
+@testset "unsigned component without a zero constructor" begin
+    z = complex(NarrowUInt(0x01), NarrowUInt(0x00))
+    @test 2.0 \ z === complex(0.5, -0.0)
+end
+
+@testset "zero signs in unsigned complex left division" for T in (UInt8, UInt16, UInt32, UInt64, UInt128)
+    z = complex(one(T))
+    @test z \ 2 === complex(2.0, 0.0)
+    @test z \ complex(-0.0, 0.0) === complex(-0.0, -0.0)
+    @test complex(1.0, 0.0) \ z === complex(1.0, -0.0)
+end
+
+
+@testset "round the components of integer left division separately" begin
+    x = complex(Int8(127))
+    y = complex(typemax(UInt32), UInt32(1))
+    @test x \ y === complex(4294967295 / 127, 1 / 127)
+    z = complex(0x01, 0x06)
+    @test z \ z == 1
+    t = complex(typemax(UInt64), UInt64(1))
+    @test t \ t == 1
+end
+
+struct LeftScale <: Real
+    n::Int
+end
+Base.:\(x::LeftScale, z::Complex) = x.n \ z
+@test LeftScale(2) \ complex(1, 2) == 0.5 + 1.0im
 
 @testset "left division of unsigned complex numbers by $T" for T in (UInt8, UInt, UInt128)
     a, b = Complex{T}(3, 1), Complex{T}(1, 2)
@@ -1300,6 +1402,32 @@ end
     end
 end
 
+@testset "$f of a rational complex number" for f in (asec, acsc, acot, asech, acsch, acoth)
+    x = Rational{Int}[-1//0, -3, -1, -1//3, 0, 1//3, 1, 3, typemax(Int), 1//0]
+    for z in complex.(x, permutedims(x))
+        if isfinite(z) && !iszero(z)
+            ref = f(Complex{BigFloat}(z))
+            @test real(f(z)) ≈ Float64(real(ref)) rtol=4eps()
+            @test imag(f(z)) ≈ Float64(imag(ref)) rtol=4eps()
+        else
+            @test isequal(f(z), f(float(z)))
+        end
+    end
+    # A zero imaginary part is taken to be above a branch cut on the real axis
+    for x in (-3//1, -1//3, 1//3, 3//1)
+        @test f(complex(x)) ≈ f(complex(float(x), 1e-12))
+    end
+end
+
+@testset "a rational reciprocal is exact" begin
+    z = complex(1//3, 1//2)
+    @test real(acsc(z)) === 0.513771006499446
+    for f in (asec, acsc, acot, asech, acsch, acoth)
+        w = f(z)
+        @test w ≈ ComplexF64(f(Complex{BigFloat}(z))) rtol=2eps()
+    end
+end
+
 # real(C) with C a Complex Unionall
 @test real(Complex{<:AbstractFloat}) == AbstractFloat
 
@@ -1319,5 +1447,201 @@ end
 @testset "issue #55266" begin
     for T in (Float16, Float32, Float64)
         @test isapprox(atanh(1+im*floatmin(T)), Complex{T}(atanh(1+im*big(floatmin(T)))))
+    end
+end
+
+@testset "rational arguments near the inverse function branch points" begin
+    for k in (-1, 1), s in (-1, 1), f in (asin, acosh)
+        z = complex(s * ((2^54+k)//2^54))
+        ref = f(Complex{BigFloat}(z))
+        @test real(f(z)) ≈ Float64(real(ref)) rtol=1e-14
+        @test imag(f(z)) ≈ Float64(imag(ref)) rtol=1e-14
+    end
+end
+
+@testset "rational offsets survive inversion on the cut" begin
+    for i in 2:101
+        w = asech(complex(i//101))
+        ref = Float64(acosh(BigFloat(101) / i))
+        @test abs(real(w) - ref) <= 8eps(ref)
+        @test isequal(imag(w), -0.0)
+    end
+    for k in (-1,1), s in (-1,1), f in (asec,acsc,asech,acoth)
+        z = complex(s*((2^54+k)//2^54))
+        ref = f(Complex{BigFloat}(z))
+        @test real(f(z)) ≈ Float64(real(ref)) rtol=1e-14
+        @test imag(f(z)) ≈ Float64(imag(ref)) rtol=1e-14
+    end
+end
+
+@testset "unit offsets breaking a tie between floats" begin
+    for T in (Int64, UInt64, Int128, UInt128)
+        z = complex((one(T)<<53) + one(T), one(T))
+        @test imag(acosh(z)) === prevfloat(0x1p-53)
+    end
+end
+
+@testset "complex functions convert the parts of a rational" begin
+    x = 18014398509481979//27021597764222977
+    zs = (complex(x, 18014398509481987//18014398509481985),
+          complex(36028797018963969//18014398509481991, 1//2),
+          complex(9007199254740993//9007199254740994, 1//2),
+          complex(Int128(5)^50//Int128(3)^79, -Int128(7)^40//Int128(3)^70),
+          complex(big(3)^190//big(7)^115, big(1)//3))
+    for z in zs
+        w = complex(float(real(z)), float(imag(z)))
+        @test isequal(float(z), w)
+        for f in (log, log2, log10, log1p, expm1, exp, exp2, exp10, sqrt, cis, sin, cos, tan,
+                  sinh, cosh, tanh, acos, atan, atanh, abs, angle)
+            @test isequal(f(z), f(w))
+        end
+        # asin, asinh and acosh also use the exact distances from 1 and -1
+        for f in (asin, asinh, acosh, asec, acsc, acot, asech, acsch, acoth)
+            @test f(z) ≈ f(w) rtol=1e-14
+        end
+    end
+    # A wide conversion doesn't show in the type
+    for T in (Float32, Float64)
+        @test Complex{T}(zs[1]) === complex(T(real(zs[1])), T(imag(zs[1])))
+    end
+end
+
+@testset "result types of complex functions with abstract storage" begin
+    for f in (acot, acsch), z in (Complex{Rational}(2//1, 0//1), Complex{Real}(2//1, 0//1))
+        @test f(z) === f(complex(2.0, 0.0))
+    end
+    # A function keeps the type that it has always given for parts of two types
+    for (a, b) in ((1//3, 0.5f0), (0.5f0, 1//3), (2, 0.5f0)), f in (sinh, cosh, tan, atan, acosh, asinh, acsch, asec, acoth)
+        @test f(Complex{Real}(a, b)) isa ComplexF32
+    end
+    @test abs(Complex{Real}(1//3, 0.5f0)) isa Float32
+    @test exp(Complex{Real}(1//3, 0.5f0)) isa ComplexF64
+    for (a, b) in ((0.5f0, 1), (1//3, 0.5f0), (0.5f0, 0.25)), f in (asin, cis)
+        z = Complex{Real}(a, b)
+        @test typeof(f(z)) === (f === asin && b === 1 ? ComplexF32 : ComplexF64)
+    end
+    @test sinpi(Complex{Real}(big(-5)//1, 0.0)) isa ComplexF64
+    z = Complex{Real}(1, 1//3)
+    @test z / z == 1
+    # A zero takes its sign from the exact angle
+    for y in (UInt128(2249159722795195999638146429829886), big(2249159722795195999638146429829886))
+        w = cosh(complex(zero(y), y))
+        @test iszero(imag(w)) && signbit(imag(w)) == signbit(sin(BigFloat(y)))
+    end
+end
+
+@testset "a wide rational beside a float" begin
+    # The rational is converted, as `promote` does it
+    z = complex(36028797018963969//18014398509481991, 9007199254740995//9007199254740994)
+    r = 18014398509481979//27021597764222977
+    conv(T, q::Rational) = T(q)
+    conv(T, q::Complex) = complex(conv(T, real(q)), conv(T, imag(q)))
+    for (q, y) in ((z, 0.75), (z, 1.5 + 0.25im), (r, 1.5 + 0.25im), (z, 0.75f0), (r, 1.5f0 - 3.0f0im))
+        c = conv(typeof(real(y)), q)
+        for op in (+, -, *, /, \)
+            @test op(q, y) === op(c, y)
+            @test op(y, q) === op(y, c)
+        end
+    end
+    @test z / 1.0 === float(z)
+    # Between rationals division stays exact
+    @test z / complex(3//1) === complex(real(z)/3, imag(z)/3)
+    # rc2's results for abstract storage
+    R = Complex{Real}
+    @test R(0f0, -17768759//5954194) / R(1.7f0, 0) === 0.0f0 - 1.7554368f0im
+    @test R(1.7f0, 0) \ R(0f0, -17768759//5954194) === 0.0f0 - 1.7554368f0im
+    @test R(70000009//30000011, -0f0) / R(0, -15121879//20891815) === complex(-0.0f0, 3.2236443f0)
+    @test R(-0f0, 1//1) \ R(-44000125//18999677, 0//1) === 0.0f0 + 2.3158355f0im
+    @test abs2(R(1f0, -1910338//1527933)) === 2.5631902f0
+    @test sinc(R(0.0, 1//3)) === complex(1.1930576509621944, -0.0)
+    @test asinh(R(2.0, -5//7)) === asinh(complex(2.0, -5/7))
+end
+
+@testset "Rational offsets inside the real interval" begin
+    @test asinh(complex(1, 2//3)) ≈ complex(0.9614136876893831, 0.4609275385529272) rtol=2eps()
+    @test real(asin(complex(6//7))) === 1.029696800837751
+    @test real(asin(complex(-6//7))) === -1.029696800837751
+    setprecision(256) do
+        for (x, f, ref) in ((big(1)//3, asin, asin), (big(1)//3, acosh, acos), (2//3, acosh, acos))
+            expected = setprecision(512) do
+                ref(BigFloat(x))
+            end
+            value = f === asin ? real(f(complex(x))) : imag(f(complex(x)))
+            @test value == (x isa Rational{BigInt} ? BigFloat(expected) : Float64(expected))
+        end
+    end
+end
+
+@testset "The quadrant of a large integer angle in cosh" begin
+    z = complex(typemin(Int128), typemax(Int128))
+    @test cosh(z) === complex(Inf, Inf)
+end
+
+@testset "cis at zero angle gives both parts the current precision" begin
+    for p in (64, 193), q in (64, 193), x in (0.0, -0.0), y in (1.0, -1.0, -1e30)
+        z = complex(BigFloat(x; precision=p), BigFloat(y; precision=p))
+        w = setprecision(() -> cis(z), BigFloat, q)
+        @test precision.(reim(w)) == (q, q)
+        @test iszero(imag(w)) && signbit(imag(w)) == signbit(x)
+    end
+end
+
+@testset "Integer cis at zero angle has a zero imaginary part" begin
+    for T in (Int16, Int32, Int64, Int128)
+        @test imag(cis(complex(zero(T), typemin(T)))) === 0.0
+    end
+end
+
+@testset "abstract storage with a Float16 or Float32" begin
+    once(f, z, T) = (w = setprecision(() -> f(Complex{BigFloat}(z)), BigFloat, 600); Complex{T}(T(real(w)), T(imag(w))))
+    R = Complex{Real}
+    for z in (R(Float16(0.75), -5//7), R(Float16(0.75), 1//3), R(Float16(0.5), Float16(2.0)), R(Float16(0.5), 2),
+              R(0.8f0, 10000000//7000003), R(Float16(1.5), 0.3f0))
+        T = promote_type(typeof(real(z)), typeof(imag(z)))
+        for f in (asin, acosh, asinh, atan, sinh, cosh, tan, cot, acot, asech, asind, atand, acotd, sign, inv, z -> 3/z)
+            @test f(z) isa Complex{T}
+            @test f(z) ≈ once(f, z, T) rtol=T === Float16 ? 4eps(T) : 1f-4
+        end
+    end
+    # A real divisor leaves the parts separate
+    r = 100000007//30000011
+    for x in (NaN32, Inf32)
+        @test imag(r \ R(x, -42000119//7999864)) === imag(R(x, -42000119//7999864) / r) === -1.5750318f0
+    end
+    # Here every function has converted the parts first
+    @test acos(R(Float16(0.5), 1//3)) isa ComplexF64
+    @test acos(R(Float16(0.5), Float16(0.75))) === once(acos, ComplexF16(0.5, 0.75), Float16)
+    @test asin(R(1//3, 0.5f0)) isa ComplexF64
+    @test rad2deg(R(1//3, 0.5f0)) isa ComplexF64
+    # An exact zero leaves the sign to the plain method
+    @test tan(R(Float16(1), 0)) === ComplexF16(tan(1.0), -0.0)
+end
+
+@testset "division of a wide rational with an exact zero" begin
+    R = Complex{Real}
+    s = -44000125//18999677
+    for z in (0, 0//1)
+        @test R(Float16(2.5), 70000009//30000011) \ R(s, z) === ComplexF16(-0.4951, 0.4622)
+        # The plain method chooses the sign of a zero in the result
+        @test imag(R(Float16(0.5), z) / R(s, 0//1)) === Float16(-0.0)
+        @test imag(R(s, 0//1) / R(Float16(0.5), z)) === Float16(0.0)
+    end
+end
+
+# provisional: follows the repaired x^n (crutcher/verne#917, #3886); 1.12 to 1.14.0-rc2 differ in the last digit
+@testset "powers with a whole real part in the exponent" begin
+    # The values of 1.10.11 and 1.11.9
+    for (z, w, p) in ((5.0 + 0.0371im, 5.0 + 0.0371im, 3109.9391807027346 + 302.0188507293914im),
+                      (11.0 - 0.7142857142857143im, 11.0 - 0.7142857142857143im, -2.1068002763035434e11 - 1.825644803123725e11im),
+                      (-11.0 + 0.75im, -11.0 + 0.75im, 2.8268856479707946e-13 - 1.903383396266546e-13im),
+                      (100.0, 100.0 + 0.5im, -6.682015101903131e199 + 7.4398033695749305e199im),
+                      (3.7, 7.0 + 0.3im, 8771.285453421156 + 3631.1381761856123im))
+        @test z^w === p
+    end
+end
+
+@testset "inferred type of a left division of abstract numbers" begin
+    @testset for T in (Real, Integer, Int, Bool, UInt8, Union{Int,Float64}), S in (Complex, Complex{Int}, Complex{UInt8})
+        @test Base.promote_op(\, T, S) <: Complex
     end
 end

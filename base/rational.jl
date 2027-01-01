@@ -215,10 +215,28 @@ Float16(x::Rational{<:Union{Int128,UInt128}}) =
 Float32(x::Rational{<:Union{Int128,UInt128}}) =
     Float32(Float64(x)) # UInt128 overflows Float32, include Int128 for consistency
 
+# Align high bits before comparing. Neither shift can lose a bit.
+# One unit of the scaled quotient is one ulp, even for subnormals.
+function _ratio_shift(::Type{T}, n, d, e = top_set_bit(n) - top_set_bit(d)) where {T<:IEEEFloat}
+    e -= (n << max(-e, 0)) < (d << max(e, 0))
+    return significand_bits(T) - max(e, exponent_min(T))
+end
+
+# `d` isn't zero, and the numbers made here are not seen outside.
+@assume_effects :foldable :nothrow @noinline function _big_significand(n, d, shift)
+    return Int64(div(BigInt(n) << max(shift, 0), BigInt(d) << max(-shift, 0), RoundNearest))
+end
+
 function Rational{T}(x::AbstractFloat) where T<:Integer
+    # Converting back to a float can hide integer overflow at typemax(T).
+    if T <: BitSigned && x isa Union{IEEEFloat,BigFloat} && isinteger(x)
+        typemin(T) <= x <= typemax(T) || throw(InexactError(:Rational, Rational{T}, x))
+        return unsafe_rational(T(x), one(T))::Rational{T}
+    end
     r = rationalize(T, x, tol=0)
     x == convert(typeof(x), r) || throw(InexactError(:Rational, Rational{T}, x))
-    r
+    # Arithmetic on other integer types can promote the numerator or denominator.
+    return T <: BitInteger ? r::Rational{T} : r
 end
 Rational(x::Float64) = Rational{Int64}(x)
 Rational(x::Float32) = Rational{Int}(x)
@@ -254,10 +272,45 @@ BigInt
 ```
 """
 function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
+    r = _rationalize(T, x, tol)
+    T <: Union{BitInteger,BigInt} && x isa IEEEFloat && _is_builtin_real(tol) && isfinite(x) && isfinite(tol) || return r
+    _within(r, x, tol) && return r
+    # Rounding in the steps has lost the tolerance. Take the simplest number within it, if it fits.
+    ex, et = Rational{BigInt}(x), Rational{BigInt}(tol)
+    s = _simplest_between(ex - et, ex + et)
+    hastypemax(T) && !(typemin(T) <= s.num <= typemax(T) && s.den <= typemax(T)) && return r
+    return unsafe_rational(T(s.num), T(s.den))
+end
+
+# abs(r - x) <= tol, in Float64 where that decides it
+function _within(r::Rational, x::IEEEFloat, tol::Real)
+    n, d = Float64(r.num), Float64(r.den)
+    max(abs(n), d) <= maxintfloat(Float64) && !iszero(tol) &&
+        abs(fma(Float64(x), d, -n)) < 0.999 * (Float64(tol) * d) && return true
+    x == r && return true
+    return abs(Rational{BigInt}(r) - Rational{BigInt}(x)) <= tol
+end
+
+# the number with the smallest denominator in lo..hi
+function _simplest_between(lo::Rational, hi::Rational)
+    hi < 0 && return -_simplest_between(-hi, -lo)
+    n = lo <= 0 ? big(0) : cld(lo.num, lo.den)
+    n <= hi && return unsafe_rational(n, big(1))
+    n -= 1
+    return n + inv(_simplest_between(inv(hi - n), inv(lo - n)))
+end
+
+function _rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
     tol < 0 && throw(ArgumentError("Tolerance can not be negative. tol=$tol"))
     T<:Unsigned && x < 0 && __throw_negate_unsigned()
     isnan(x) && return T(x)//one(T)
     isinf(x) && return unsafe_rational(x < 0 ? -one(T) : one(T), zero(T))
+    # The continued fraction starts with abs(x), which has no positive
+    # representative in T for the smallest signed integer.
+    if T <: BitSigned && x isa Union{IEEEFloat,BigFloat} && _is_builtin_real(tol) &&
+            x == typemin(T) && tol < 1
+        return unsafe_rational(typemin(T), one(T))
+    end
 
     p,  q  = (x < 0 ? -one(T) : one(T)), zero(T)
     pp, qq = zero(T), one(T)
@@ -280,7 +333,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
             q, qq = nq, q
         catch e
             isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-            (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+            (a ≤ 2 || isinf(a) || ((-p == p) && (p < 0))) && return p // q
             # find best semiconvergent that fits in T
             ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
             ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
@@ -310,7 +363,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
         return np // nq
     catch e
         isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-        (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+        (a ≤ 2 || isinf(a) || ((-p == p) && (p < 0))) && return p // q
         ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
         ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
         ia = min(ia_p, ia_q)
@@ -410,7 +463,21 @@ function -(x::Rational{T}) where T<:Unsigned
     x
 end
 
--%(x::Rational) = unsafe_rational(-%(x.num), x.den)
+function -%(x::Rational)
+    if x.num isa BitUnsigned && typeof(x.num) === typeof(x.den)
+        return -%(unsafe_rational(x.num, x.den))
+    end
+    return unsafe_rational(-%(x.num), x.den)
+end
+# Wrapping an unsigned numerator can introduce a common factor.
+function -%(x::Rational{<:BitUnsigned})
+    n = -%(x.num)
+    # Wrapping preserves parity, so a power-of-two denominator stays coprime.
+    ispow2(x.den) && return unsafe_rational(n, x.den)
+    g = gcd(n, x.den)
+    isone(g) && return unsafe_rational(n, x.den)
+    return unsafe_rational(div(n, g), div(x.den, g))
+end
 
 function +(x::Rational, y::Rational)
     xp, _ = promote(x, y)::NTuple{2,Rational}
@@ -559,6 +626,10 @@ for rel in (:<,:<=,:cmp)
                 return ($rel)(xs,ys)
             elseif xs == 0
                 # both are zero or ±Inf
+                if $(rel === :cmp) && _is_builtin_real(x) && _is_builtin_real(y) &&
+                        iszero(xn) && iszero(yn)
+                    return cmp(signbit(y), signbit(x))
+                end
                 return ($rel)(xn,yn)
             end
 
@@ -630,7 +701,7 @@ function ^(x::Rational, n::Integer)
 end
 
 ^(x::Number, y::Rational) = x^(y.num/y.den)
-^(x::T, y::Rational) where {T<:AbstractFloat} = x^convert(T,y)
+^(x::T, y::Rational) where {T<:AbstractFloat} = x^convert(T, y)
 ^(z::Complex{T}, p::Rational) where {T<:Real} = z^convert(typeof(one(T)^p), p)
 
 ^(z::Complex{<:Rational}, n::Bool) = n ? z : one(z) # to resolve ambiguity
@@ -644,8 +715,11 @@ isone(x::Rational) = isone(numerator(x)) & isone(denominator(x))
 function lerpi(j::Integer, d::Integer, a::Rational, b::Rational)
     ((d-j)*a)/d + (j*b)/d
 end
+lerpi(j::Integer, d::Integer, a::T, b::T) where {T<:Complex{<:Rational}} =
+    T(lerpi(j, d, real(a), real(b)), lerpi(j, d, imag(a), imag(b)))
 
 float(::Type{Rational{T}}) where {T<:Integer} = float(T)
+_slice_length(r::StepRange{<:Rational}) = length(r)
 
 function gcd(x::Rational, y::Rational)
     if isinf(x) != isinf(y)
@@ -659,6 +733,41 @@ function lcm(x::Rational, y::Rational)
     end
     return unsafe_rational(lcm(x.num, y.num), gcd(x.den, y.den))
 end
+# Reduced fractions stay reduced when the numerator uses one operation
+# and the denominator the other. Delay overflow on each side separately.
+function _reduce_fractions(f, ::Type{T}, xs) where {T<:BitInteger}
+    infinite = isinf(first(xs))
+    all(x -> isinf(x) == infinite, xs) ||
+        throw(ArgumentError("$f is not defined between infinite and finite numbers"))
+    nums = (numerator(x) for x in xs)
+    dens = (denominator(x) for x in xs)
+    if f === gcd
+        return unsafe_rational(_gcd_magnitudes(T, nums), _lcm_magnitudes(T, dens))
+    end
+    return unsafe_rational(_lcm_magnitudes(T, nums), _gcd_magnitudes(T, dens))
+end
+
+for op in (:gcd, :lcm)
+    @eval begin
+        function $op(a::Rational{T}, b::Rational{T}, c::Rational{T}, xs::Rational{T}...) where {T<:BitInteger}
+            if isempty(xs)
+                isinf(a) == isinf(b) == isinf(c) ||
+                    throw(ArgumentError($(string(op)) * " is not defined between infinite and finite numbers"))
+                denop = $op === gcd ? lcm : gcd
+                return unsafe_rational($op(a.num, b.num, c.num), denop(a.den, b.den, c.den))
+            end
+            return _reduce_fractions($op, T, (a,b,c,xs...))
+        end
+        function $op(xs::Array{Rational{T}}) where {T<:BitInteger}
+            if isempty(xs)
+                $op === gcd && return zero(eltype(xs))
+                throw(ArgumentError("lcm has no identity for $(eltype(xs))"))
+            end
+            return _reduce_fractions($op, T, xs)
+        end
+    end
+end
+
 function gcdx(x::Rational, y::Rational)
     c = gcd(x, y)
     if iszero(c.num)
@@ -667,10 +776,38 @@ function gcdx(x::Rational, y::Rational)
         a = ifelse(iszero(x.den), one(c.den), c.den)
         b = ifelse(iszero(y.den), one(c.den), c.den)
     else
-        idiv(x, c) = div(x.num, c.num) * div(c.den, x.den)
-        _, a, b = gcdx(idiv(x, c), idiv(y, c))
+        # Only fixed-width products can wrap. Other integer types need
+        # not implement checked multiplication.
+        factors(x, c) = (div(x.num, c.num), div(c.den, x.den))
+        p, q = factors(x, c), factors(y, c)
+        if x isa Rational{<:BitInteger} && y isa Rational{<:BitInteger}
+            T = typeof(c.num)
+            T <: Unsigned && (x.num < 0 || y.num < 0) && return (c, _wide_gcdx(T, p, q)...)
+            m, m_overflows = mul_with_overflow(promote(p...)...)
+            n, n_overflows = mul_with_overflow(promote(q...)...)
+            (m_overflows | n_overflows) && return (c, _wide_gcdx(promote_typeof(m, n), p, q)...)
+        else
+            m, n = *(p...), *(q...)
+        end
+        _, a, b = gcdx(m, n)
     end
     c, a, b
+end
+
+# The coefficients can fit when the scaled fractions don't.
+@noinline function _wide_gcdx(::Type{T}, p, q) where {T<:BitInteger}
+    W = T <: BitSigned ? widen(T) : BigInt # the coefficients can be negative
+    m, n = W(p[1]) * W(p[2]), W(q[1]) * W(q[2])
+    d, a, b = gcdx(m, n)
+    if T <: Unsigned && signbit(m) != signbit(n) && !iszero(m) && !iszero(n)
+        # Increase both coefficients until neither is negative.
+        u, v = abs(div(n, d)), abs(div(m, d))
+        k = max(cld(-a, u), cld(-b, v), 0)
+        a, b = a + k*u, b + k*v
+    end
+    typemin(T) <= a <= typemax(T) && typemin(T) <= b <= typemax(T) ||
+        throw(OverflowError("gcdx coefficients overflow the result type"))
+    return a % T, b % T
 end
 
 ## streamlined hashing for smallish rational types ##
@@ -708,7 +845,8 @@ function length(r::AbstractUnitRange{T}) where T<:Rational
     @inline
     f = first(r)
     l = last(r)
-    return div(l.num - f.num + f.den, f.den)
+    # The parts are divided one by one: their difference need not fit in T.
+    return fld(l.num, f.den) - fld(f.num, f.den) + one(f.den)
 end
 function checked_length(r::AbstractUnitRange{T}) where T<:Rational
     f = first(r)
@@ -716,5 +854,5 @@ function checked_length(r::AbstractUnitRange{T}) where T<:Rational
     if isempty(r)
         return f.num - f.num
     end
-    return div(checked_add(checked_sub(l.num, f.num), f.den), f.den)
+    return checked_add(checked_sub(fld(l.num, f.den), fld(f.num, f.den)), one(f.den))
 end

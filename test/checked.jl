@@ -389,3 +389,49 @@ end
 @testset "Docstrings" begin
     @test isempty(Docs.undocumented_names(Base.Checked))
 end
+
+@testset "checked arithmetic preserves modular conversions and numeric hashes" begin
+    code = """
+        Base.Experimental.@make_all_arithmetic_checked
+        for i in -128:127
+            @assert hash(Int128(i)) == hash(i)
+            i < 0 || @assert hash(UInt128(i)) == hash(i)
+            for T in (UInt8, UInt64, UInt128, Int8, Int128)
+                @assert big(i) % T === i % T
+            end
+        end
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no --threads=1 -e $code`)
+end
+
+@testset "checked arithmetic for 128-bit products" begin
+    a = Int128(1) << 63
+    b = UInt128(1) << 64
+    @test Base.mul_with_overflow(-a, -a) === (Int128(1) << 126, false)
+    @test Base.mul_with_overflow(-a, 2a) === (typemin(Int128), false)
+    @test Base.mul_with_overflow(-a, -2a) === (typemin(Int128), true)
+    @test Base.mul_with_overflow(typemin(Int128), Int128(-1)) === (typemin(Int128), true)
+    @test Base.mul_with_overflow(b - 1, b + 1) === (typemax(UInt128), false)
+    @test Base.mul_with_overflow(b, b) === (zero(UInt128), true)
+
+    # The macro overwrites Base methods, so run it in a separate process.
+    code = """
+        Base.Experimental.@make_all_arithmetic_checked
+        a = Int128(1) << 63
+        b = UInt128(1) << 64
+        @assert -a * -a === Int128(1) << 126
+        @assert -a * (a << 1) === typemin(Int128)
+        @assert (b - 1) * (b + 1) === typemax(UInt128)
+        for T in (Int128, UInt128)
+            @assert T(3) * T(4) == T(12)
+            @assert typemax(T) *% T(2) == (-2 % T)
+            try
+                typemax(T) * T(2)
+                error("expected overflow")
+            catch e
+                @assert e isa OverflowError
+            end
+        end
+        """
+    @test success(`$(Base.julia_cmd()) --startup-file=no --threads=1 -e $code`)
+end

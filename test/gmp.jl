@@ -208,6 +208,24 @@ end
     @test BigInt(5) << -1 == 2
     @test BigInt(-5) >> -3 == -40
     @test BigInt(-5) << -1 == -3
+    # counts that don't fit in a machine word
+    @testset "count $c" for c in Any[big(typemax(Int)) + 1, Int128(typemax(Int)) + 1, UInt128(typemax(UInt)), UInt128(typemax(UInt)) + 1,
+                                     typemax(Int128), typemax(UInt128), big(2)^200, typemax(Int), typemax(UInt), UInt128(typemax(Int)) + 1]
+        for x in (big(5), big(0), big(-1), -big(2)^100)
+            @test (x >>> c)::BigInt == (x >> c)::BigInt == (x < 0 ? -1 : 0)
+            c isa Signed && @test (x << -c)::BigInt == (x < 0 ? -1 : 0)
+        end
+        @test big(0) << c == 0
+        if c > typemax(UInt)
+            @test_throws OutOfMemoryError big(1) << c
+            @test_throws OutOfMemoryError big(-1) << c
+            if c isa Signed
+                @test_throws OutOfMemoryError big(1) >> -c
+                @test_throws OutOfMemoryError big(1) >>> -c
+                @test big(0) >> -c == big(0) >>> -c == 0
+            end
+        end
+    end
 end
 @testset "boolean ops" begin
     @test ~BigInt(123) == -124
@@ -917,6 +935,24 @@ end
     end
     @test tryparse(BigInt, "0x") === nothing
     @test_throws ArgumentError("premature end of integer: \"0x\"") parse(BigInt, "0x")
+    # GMP by itself would read these as numbers (#44570)
+    for s in ("--5", "+-5", "- -5", "0x-5", "1 2", "1\n2", "0x 5", "5\0")
+        @test tryparse(BigInt, s) === nothing
+        @test_throws ArgumentError("invalid BigInt: $(repr(s))") parse(BigInt, s)
+    end
+    @test parse(BigInt, " - 5 ") == -5
+    # GMP by itself doesn't skip these after the digits
+    for w in ("\u85", "\ua0", "\u2003", "\ua0 ", " \ua0", "\t\u3000\n"), T in (Int, BigInt)
+        for (s, n) in ("12" => 12, "-0x1f" => -31, "0" => 0)
+            @test tryparse(T, w * s) == tryparse(T, s * w) == tryparse(T, w * s * w) == n
+        end
+        @test tryparse(T, "1" * w * "2") === nothing
+        @test tryparse(T, w) === nothing
+    end
+    for s in ("12\u200b", "12\xa0", "\xa012", "1\xa02", "1\x852", "12\x85")
+        @test tryparse(Int, s) === tryparse(BigInt, s) === nothing
+    end
+    @test_throws ArgumentError("invalid BigInt: \"1\ua02\"") parse(BigInt, "1\ua02")
 end
 
 @testset "misc BigInt methods" begin
@@ -946,8 +982,15 @@ end
     @test cmp(big(1), NaN) == -1
     @test !(NaN <= big(1)) && !(NaN < big(1)) && !(big(1) <= NaN)
     # cmp should follow the total order of `isless`, which puts -0.0 before 0
-    @test isless(-0.0, big(0))
-    @test_broken cmp(-0.0, big(0)) == -1
+    for x in (-0.0, -0.0f0, Float16(-0.0))
+        y = big(0)
+        @test isless(x, y)
+        @test cmp(x, y) == -1
+        @test cmp(y, x) == 1
+        @test cmp(-x, y) == cmp(y, -x) == 0
+        @test x == y && y == x && x <= y && y <= x
+        @test !(x < y) && !(y < x)
+    end
 end
 
 if Base.GMP.Limb === UInt64 === UInt

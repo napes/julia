@@ -327,10 +327,17 @@ function tryparse_internal(::Type{BigInt}, s::AbstractString, startpos::Int, end
         return nothing
     end
     z = BigInt()
-    if Base.containsnul(bstr)
-        err = -1 # embedded NUL char (not handled correctly by GMP)
+    # GMP reads a `-` of its own, skips whitespace between digits and stops at a NUL, so
+    # reject those here. All digits are printable ASCII. For some C libraries a byte that
+    # isn't ASCII can be whitespace too.
+    e = Base.skipspace_back(bstr, i, ncodeunits(bstr))
+    digits = view(codeunits(bstr), i:e)
+    if codeunit(bstr, i) == UInt8('-') || count(b -> (b <= UInt8(' ')) | (b >= 0x80), digits) != 0
+        err = -1
     else
-        err = GC.@preserve bstr MPZ.set_str!(z, pointer(bstr)+(i-firstindex(bstr)), base)
+        # GMP itself skips whitespace after the digits only if it is ASCII
+        text = isascii(view(codeunits(bstr), e+1:ncodeunits(bstr))) ? bstr : String(codeunits(bstr)[1:e])
+        err = GC.@preserve text MPZ.set_str!(z, pointer(text)+(i-firstindex(text)), base)
     end
     if err != 0
         raise && throw(ArgumentError("invalid BigInt: $(repr(bstr))"))
@@ -375,15 +382,18 @@ end
 
 rem(x::BigInt, ::Type{Bool}) = !iszero(x) & unsafe_load(x.d) % Bool # never unsafe here
 
+# The sign of a modular conversion acts on the low bits, even in checked mode.
+_signed_residue(u, size) = ifelse(size < 0, -%(u), u)
+
 rem(x::BigInt, ::Type{T}) where T<:Union{SLimbMax,ULimbMax} =
-    iszero(x) ? zero(T) : flipsign(unsafe_load(x.d) % T, x.size)
+    iszero(x) ? zero(T) : _signed_residue(unsafe_load(x.d) % T, x.size)
 
 function rem(x::BigInt, ::Type{T}) where T<:Union{Base.BitUnsigned,Base.BitSigned}
     u = zero(T)
     for l = 1:min(abs(x.size), cld(sizeof(T), sizeof(Limb)))
         u += (unsafe_load(x.d, l) % T) << ((sizeof(Limb)<<3)*(l-1))
     end
-    flipsign(u, x.size)
+    _signed_residue(u, x.size)
 end
 
 rem(x::Integer, ::Type{BigInt}) = BigInt(x)
@@ -582,6 +592,9 @@ end
 <<(x::BigInt, c::UInt) = c == 0 ? x : MPZ.mul_2exp(x, c)
 >>(x::BigInt, c::UInt) = c == 0 ? x : MPZ.fdiv_q_2exp(x, c)
 >>>(x::BigInt, c::UInt) = x >> c
+# a `BigInt` has no left end: no bit is lost there, and no zero comes in
+Base._shift_far_left(x::BigInt, n) = iszero(x) ? zero(x) << n : throw(OutOfMemoryError())
+Base._shift_far_right_unsigned(x::BigInt) = signbit(x) ? BigInt(-1) : zero(x)
 
 function trailing_zeros(x::BigInt)
     c = MPZ.scan1(x, 0)
@@ -641,7 +654,12 @@ cmp(x::BigInt, y::CulongMax) = sign(MPZ.cmp_ui(x, y))
 cmp(x::BigInt, y::Integer) = cmp(x, big(y))
 cmp(x::Integer, y::BigInt) = -cmp(y, x)
 
-cmp(x::BigInt, y::CdoubleMax) = isnan(y) ? -1 : sign(MPZ.cmp_d(x, y))
+function cmp(x::BigInt, y::CdoubleMax)
+    isnan(y) && return -1
+    # GMP compares zeros numerically. The total order puts -0.0 before integer zero.
+    c = sign(MPZ.cmp_d(x, y))
+    return iszero(c) && iszero(y) && signbit(y) ? 1 : c
+end
 cmp(x::CdoubleMax, y::BigInt) = -cmp(y, x)
 
 function isqrt(x::BigInt)
@@ -743,22 +761,22 @@ binomial(n::BigInt, k::Culong) = MPZ.bin_ui(n, k)
 ==(x::BigInt, y::BigInt) = cmp(x,y) == 0
 ==(x::BigInt, i::Integer) = cmp(x,i) == 0
 ==(i::Integer, x::BigInt) = cmp(x,i) == 0
-==(x::BigInt, f::CdoubleMax) = isnan(f) ? false : cmp(x,f) == 0
-==(f::CdoubleMax, x::BigInt) = isnan(f) ? false : cmp(x,f) == 0
+==(x::BigInt, f::CdoubleMax) = !isnan(f) && MPZ.cmp_d(x,f) == 0
+==(f::CdoubleMax, x::BigInt) = x == f
 iszero(x::BigInt) = x.size == 0
 isone(x::BigInt) = x == Culong(1)
 
 <=(x::BigInt, y::BigInt) = cmp(x,y) <= 0
 <=(x::BigInt, i::Integer) = cmp(x,i) <= 0
 <=(i::Integer, x::BigInt) = cmp(x,i) >= 0
-<=(x::BigInt, f::CdoubleMax) = isnan(f) ? false : cmp(x,f) <= 0
-<=(f::CdoubleMax, x::BigInt) = isnan(f) ? false : cmp(x,f) >= 0
+<=(x::BigInt, f::CdoubleMax) = !isnan(f) && MPZ.cmp_d(x,f) <= 0
+<=(f::CdoubleMax, x::BigInt) = !isnan(f) && MPZ.cmp_d(x,f) >= 0
 
 <(x::BigInt, y::BigInt) = cmp(x,y) < 0
 <(x::BigInt, i::Integer) = cmp(x,i) < 0
 <(i::Integer, x::BigInt) = cmp(x,i) > 0
-<(x::BigInt, f::CdoubleMax) = isnan(f) ? false : cmp(x,f) < 0
-<(f::CdoubleMax, x::BigInt) = isnan(f) ? false : cmp(x,f) > 0
+<(x::BigInt, f::CdoubleMax) = !isnan(f) && MPZ.cmp_d(x,f) < 0
+<(f::CdoubleMax, x::BigInt) = !isnan(f) && MPZ.cmp_d(x,f) > 0
 isnegative(x::BigInt) = x.size < 0
 ispositive(x::BigInt) = x.size > 0
 
@@ -962,6 +980,23 @@ if Limb === UInt64 === UInt
             return hash_bytes(limb_view, h, HASH_SECRET)
         end
     end
+end
+
+# An intermediate BigFloat can hide a difference below its precision.
+function (::Type{T})(x::Rational{BigInt}) where {T<:IEEEFloat}
+    (iszero(x.num) || iszero(x.den)) && return T(x.num) / T(x.den)
+    # 2^(e-1) < abs(x) < 2^(e+1). Check for certain overflow or rounding
+    # to zero before copying or shifting either operand.
+    en, ed = exponent(x.num), exponent(x.den)
+    # One division suffices when both integers convert exactly.
+    max(en, ed) < precision(T) && return T(x.num) / T(x.den)
+    e = en - ed
+    e > exponent_max(T) + 1 && return flipsign(T(Inf), x.num)
+    e < Base.exponent_min(T) - precision(T) && return flipsign(zero(T), x.num)
+    n, d = abs(x.num), x.den
+    shift = Base._ratio_shift(T, n, d, e)
+    m = Base._big_significand(n, d, shift)
+    return flipsign(ldexp(T(m), -shift), x.num)
 end
 
 module MPQ

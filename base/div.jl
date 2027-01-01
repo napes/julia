@@ -104,6 +104,10 @@ without any intermediate rounding.
   ``[0, |y|)`` otherwise. The result may not be exact if `x` and `y` have the same sign, and
   `abs(x) < abs(y)`. See also [`RoundFromZero`](@ref).
 
+If `x` or `y` is an unsigned fixed-width integer, the remainder can still be negative with a rounding
+mode other than `RoundToZero` and `RoundDown`. In these modes it has the signed type of the common
+width wherever it can be negative, and an `InexactError` is thrown if it doesn't fit.
+
 !!! compat "Julia 1.9"
     `RoundFromZero` requires at least Julia 1.9.
 
@@ -126,14 +130,75 @@ rem(x, y, r::RoundingMode)
 # TODO: Make these primitive and have the two-argument version call these
 rem(x, y, ::RoundingMode{:ToZero}) = rem(x, y)
 rem(x, y, ::RoundingMode{:Down}) = mod(x, y)
-rem(x, y, ::RoundingMode{:Up}) = mod(x, -y)
+function rem(x, y, r::RoundingMode{:Up})
+    # Outside Base's numeric types the only operations needed are - and mod.
+    _is_builtin_integer(y) && _is_builtin_real(x) || return mod(x, -y)
+    # Negation can wrap for unsigned divisors and signed minima.
+    x isa AbstractFloat && return rem(promote(x, y)..., r)
+    if x isa BitSigned && typeof(x) === typeof(y)
+        # Correct a truncated remainder only when it has the divisor’s sign.
+        m = rem(x, y)
+        return m - ifelse(!signbit(m ⊻ y) & !iszero(m), y, zero(y))
+    end
+    # Negating a Bool gives an Int. Keep that widening when it provides
+    # a signed result for a fraction with a narrow unsigned numerator.
+    if x isa Rational && y isa Bool && promote_typeof(x, -y) <: Rational{<:Signed}
+        return mod(x, -y)
+    end
+    # For a reduced fraction only an integer can be an exact multiple. Check
+    # before promotion can reject a negative numerator or the negated divisor.
+    if x isa Rational && promote_typeof(x, y) <: Rational{<:Unsigned} &&
+            isinteger(x) && iszero(rem(numerator(x), y))
+        return zero(promote_typeof(x, y))
+    end
+    if y isa Signed && !(x isa Signed)
+        # the common type of `x` and `y` can be unsigned
+        z = -y
+        z == y || return mod(x, z)
+        # A minimum signed divisor has no opposite at its own width.
+        # The denominator times its magnitude fits in twice the common width.
+        if x isa Rational{<:BitInteger} && y isa BitSigned && !iszero(y)
+            if x isa Rational{Int128}
+                # The modulus may need the sign bit, or even exceed UInt128.
+                # In the latter case a negative input would need a positive
+                # numerator of at least 2^127. The fraction stays reduced.
+                a, b = numerator(x), denominator(x)
+                m, overflow = mul_with_overflow(unsigned(b), UInt128(uabs(y)))
+                if overflow
+                    a < 0 && throw(InexactError(:rem, Int128, (x, y)))
+                    return x
+                end
+                t = rem(uabs(a), m)
+                return unsafe_rational(Int128(a < 0 && !iszero(t) ? m - t : t), b)
+            end
+            W = widen(signed(promote_typeof(numerator(x), y)))
+            return convert(promote_typeof(x, y), mod(x, -W(y)))
+        end
+    end
+    x isa Integer || return rem(promote(x, y)..., r)
+    x, y = _promote_if_signed(x, y)
+    m = mod(x, y)
+    return m - (iszero(m) ? zero(y) : y)
+end
 rem(x, y, r::RoundingMode{:Nearest}) = x - y * div(x, y, r)
 rem(x::Integer, y::Integer, r::RoundingMode{:Nearest}) = divrem(x, y, r)[2]
 function rem(x::Integer, y::Integer, rnd::Union{typeof(RoundNearestTiesAway),
                                                 typeof(RoundNearestTiesUp)})
     divrem(x, y, rnd)[2]
 end
+# The parser calls ndigits before BigInt is defined.
+_is_builtin_integer(x) = x isa Union{BitInteger,Bool} || x isa BigInt
+_is_builtin_real(x) = _is_builtin_real_type(typeof(x))
+_is_builtin_real_type(T) = T <: Union{BitInteger,Bool,IEEEFloat,Rational{<:BitInteger}} ||
+    T <: Union{BigInt,BigFloat,Rational{BigInt},Rational{Bool}} || T <: MathConstants._KnownIrrational
+
+# `mod` of a signed and a narrower unsigned integer is unsigned. That can't represent a negative
+# remainder, but their common type can.
+_promote_if_signed(x, y) = (x, y)
+_promote_if_signed(x::Signed, y::BitUnsigned) =
+    _is_builtin_integer(x) && promote_typeof(x, y) <: Signed ? promote(x, y) : (x, y)
 function rem(x, y, ::typeof(RoundFromZero))
+    x, y = _promote_if_signed(x, y)
     signbit(x) == signbit(y) ? rem(x, y, RoundUp) : rem(x, y, RoundDown)
 end
 function rem(x::AbstractFloat, y::AbstractFloat, rnd::Union{typeof(RoundNearestTiesAway),
@@ -244,6 +309,20 @@ julia> cld.(-5:5, 3)'
 """
 cld(a, b) = div(a, b, RoundUp)
 
+# Keep the promoted operation when both operands fit, including when the
+# signed type is wider. Otherwise the operands have opposite signs, so
+# adding y to the truncated remainder gives mod1 even for exact multiples.
+_unsigned_promotion_fails(s, u) = promote_typeof(s, u) <: Unsigned && s < 0
+
+function mod1(x::BitSigned, y::BitUnsigned)
+    _unsigned_promotion_fails(x, y) && return y +% rem(x, y)
+    return mod1(promote(x, y)...)
+end
+function mod1(x::BitUnsigned, y::BitSigned)
+    _unsigned_promotion_fails(y, x) && return y + signed(rem(x, y))
+    return mod1(promote(x, y)...)
+end
+
 """
     fld1(a, b)
 
@@ -260,6 +339,10 @@ fld1(a, b) = cld(a, b)
 The quotient and remainder from Euclidean division.
 Equivalent to `(div(x, y, r), rem(x, y, r))`. Equivalently, with the default
 value of `r`, this call is equivalent to `(x ÷ y, x % y)`.
+
+For unsigned fixed-width integers the remainder can have a signed type, as described for
+[`rem`](@ref). An `InexactError` is thrown if it doesn't fit, even if the quotient does.
+[`div`](@ref) gives the quotient alone.
 
 See also [`fldmod`](@ref), [`cldmod1`](@ref), [`div`](@ref), [`rem`](@ref).
 
@@ -286,12 +369,24 @@ function divrem(a, b, r::RoundingMode)
         (div(a, b, r), rem(a, b, r))
     end
 end
+# With unlike signs, the general method for `RoundFromZero` would promote a negative remainder to
+# unsigned. The other modes are handled in the method below.
+divrem(a::BitSigned, b::BitUnsigned, r::typeof(RoundFromZero)) = (div(a, b, r), rem(a, b, r))
+divrem(a::BitUnsigned, b::BitSigned, r::typeof(RoundFromZero)) = (div(a, b, r), rem(a, b, r))
 # avoids calling rem for Integers-Integers (all modes),
 # a - d * b not precise for Floats - AbstractFloat, AbstractIrrational.
 # Rationals are still slower
 function divrem(a::Integer, b::Integer, r::Union{typeof(RoundUp),
                                                 typeof(RoundDown),
                                                 typeof(RoundToZero)})
+    # `fldmod(a, b)` is documented as `(fld(a, b), mod(a, b))`. Provisional, crutcher/verne#2851
+    r === RoundDown && a isa BitUnsigned && b isa BitSigned && return (fld(a, b), mod(a, b))
+    if r !== RoundDown && (a isa BitSigned && b isa BitUnsigned || a isa BitUnsigned && b isa BitSigned)
+        # With unlike signs, reconstructing a remainder by subtraction can promote
+        # a negative result to unsigned. Use the operation with the right sign.
+        r === RoundToZero && return divrem(a, b)
+        return (div(a, b, r), rem(a, b, r))
+    end
     if r === RoundToZero
         # For compat. Remove in 2.0.
         d = div(a, b)
@@ -378,6 +473,54 @@ function divrem(x, y, ::typeof(RoundFromZero))
     signbit(x) == signbit(y) ? divrem(x, y, RoundUp) : divrem(x, y, RoundDown)
 end
 
+# With these rounding modes the remainder can be negative although an argument is unsigned. It is
+# given in the signed type of the common width, or it is an error, and it never wraps around.
+#
+# This is provisional, crutcher/verne#2851. Triage proposed it on 23 October 2025 for
+# `rem(x, y::Unsigned, RoundUp)` (JuliaLang/julia#39318): "Return an object of type
+# `mod(x, -signed(y))` or error." A comment there of 9 November 2025 says that `RoundNearest`,
+# `RoundFromZero` and `divrem` have the same problem. Nothing is decided for them. The help of
+# `rem` promises an exact result in the interval for `RoundNearest`, so they are treated alike.
+# JuliaLang/julia#62283 is open and would let the remainder wrap around instead. If Julia decides
+# so, revert the commit that added this comment. It has everything that belongs to the choice.
+#
+# A negative quotient of an unsigned `x` still wraps around. Triage wants that documented and not
+# changed (JuliaLang/julia#57855). JuliaLang/julia#63557 writes it into the help of `div`: "the
+# result has the signedness of `x`". `div(x, y, RoundToZero)` below follows it for a signed `x`.
+const _BitIntOrBool = Union{Bool,BitInteger}
+_signed_common(x, y) = typeof(signed(zero(promote_typeof(x, y))))
+# `-d` or `d` as a signed integer
+function _signed_rem(::Type{S}, neg::Bool, d::Unsigned, x, y) where {S<:BitSigned}
+    d <= (neg ? unsigned(typemin(S)) : unsigned(typemax(S))) || throw(InexactError(:rem, S, x, y))
+    return neg ? -%(d % S) : d % S
+end
+function rem(x::_BitIntOrBool, y::BitUnsigned, ::typeof(RoundUp))
+    m = unsigned(mod(x, y)) % typeof(y)
+    return _signed_rem(_signed_common(x, y), true, iszero(m) ? m : y - m, x, y)
+end
+function rem(x::_BitIntOrBool, y::BitUnsigned, ::typeof(RoundFromZero))
+    signbit(x) || return rem(x, y, RoundUp)
+    # This one isn't negative. It is `mod`, and may need all bits of `y`.
+    m = mod(x, y)
+    return sizeof(x) > sizeof(y) ? signed(m) : m
+end
+divrem(x::_BitIntOrBool, y::BitUnsigned, r::typeof(RoundUp)) = (div(x, y, r), rem(x, y, r))
+divrem(x::_BitIntOrBool, y::BitUnsigned, r::typeof(RoundFromZero)) = (div(x, y, r), rem(x, y, r))
+# The remainder to the nearest quotient is at most half of `y` and always fits.
+function _rem_nearest(x, y, rnd)
+    a, b = promote(uabs(x), uabs(y))
+    q, m = divrem(a, b)
+    h = b - m # compare `m` with `h` and not with half of `b`
+    away = m > h || m == h && (rnd === RoundNearest ? isodd(q) :
+        rnd === RoundNearestTiesAway || signbit(x) == signbit(y))
+    return _signed_rem(_signed_common(x, y), signbit(x) ⊻ away, away ? h : m, x, y)
+end
+for rnd in (RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp),
+    (X, Y) in ((_BitIntOrBool, BitUnsigned), (BitUnsigned, BitSigned))
+    @eval divrem(x::$X, y::$Y, r::$(typeof(rnd))) =
+        (invoke(divrem, Tuple{Integer,Integer,$(typeof(rnd))}, x, y, r)[1], _rem_nearest(x, y, r))
+end
+
 """
     fldmod(x, y)
 
@@ -421,6 +564,8 @@ end
 # For bootstrapping purposes, we define div for integers directly. Provide the
 # generic signature also
 div(a::T, b::T, ::typeof(RoundToZero)) where {T<:Union{BitSigned, BitUnsigned}} = div(a, b)
+# As without a mode, where the quotient has the sign of `x`. Provisional, crutcher/verne#2851
+div(x::BitSigned, y::BitUnsigned, ::typeof(RoundToZero)) = div(x, y)
 div(a::Bool, b::Bool, r::RoundingMode) = div(a, b)
 # Prevent ambiguities
 for rm in (RoundUp, RoundDown, RoundToZero, RoundFromZero)

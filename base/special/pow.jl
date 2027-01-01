@@ -79,8 +79,24 @@ end
     else
         n2 = n64 % 1024
         y = float(n64 - n2)
-        return pow_body(x, y) * copysign(pow_body(x, n2), s)
+        return pow_body(x, y) * copysign(_pow_rest(x, n2), s)
     end
+end
+
+# The second factor of a power whose exponent isn't a `Float64`. The product is rounded once
+# more, so a better last step here than `muladd` only changes which of the results are right.
+@noinline function _pow_rest(x::Float64, n::Int64)
+    n == 3 && return x*x*x
+    xnlo = 0.0
+    if n < 0
+        rx = inv(x)
+        n == -2 && return rx*rx
+        isfinite(x) && (xnlo = -fma(x, rx, -1.) * rx)
+        x = rx
+        n = -n
+    end
+    x, y, err = _pow_parts(x, xnlo, n)
+    return ifelse(isfinite(x) & isfinite(err) & !iszero(err), muladd(x, y, err), x*y)
 end
 
 # @constprop aggressive to help the compiler see the switch between the integer and float
@@ -123,10 +139,8 @@ end
 
 # compensated power by squaring
 # this method is only reliable for -2^20 < n < 2^20 (cf. #53881 #53886)
-@assume_effects :terminates_locally @noinline function pow_body(x::Float64, n::Integer)
-    y = 1.0
+@noinline function pow_body(x::Float64, n::Integer)
     xnlo = 0.0
-    ynlo = 0.0
     n == 3 && return x*x*x # keep compatibility with literal_pow
     if n < 0
         rx = inv(x)
@@ -135,6 +149,44 @@ end
         x = rx
         n = -n
     end
+    x0 = x
+    x, y, err = _pow_parts(x, xnlo, n)
+    # x*y when err is zero, to keep the sign of a zero result
+    # `fma` and not `muladd`, which may round twice, and so lose what `err` is kept for
+    z = ifelse(isfinite(x) & isfinite(err) & !iszero(err), fma(x, y, err), x*y)
+    # `err` itself is rounded where it is subnormal
+    floatmin(Float64) <= abs(z) < 0x1p-960 && return _pow_small(x0, xnlo, n, z)
+    return z
+end
+
+# x^n for a small normal result z, which is scaled by 2^64 until the end
+@assume_effects :terminates_locally @noinline function _pow_small(x::Float64, xnlo::Float64, n::Integer, z::Float64)
+    n < 2 && return z
+    y = 1.0
+    ynlo = 0.0
+    while n > 1
+        if n&1 > 0
+            err = muladd(y, xnlo, x*ynlo)
+            y, ynlo = two_mul(x,y)
+            ynlo += err
+        end
+        if n <= 3 # the last square
+            x *= 0x1p32
+            xnlo *= 0x1p32
+        end
+        err = x*2*xnlo
+        x, xnlo = two_mul(x, x)
+        xnlo += err
+        n >>>= 1
+    end
+    err = muladd(y, xnlo, x*ynlo)
+    return ifelse(isfinite(x) & isfinite(err), fma(x, y, err), z*0x1p64) * 0x1p-64
+end
+
+# (x + xnlo)^n is about x*y + err for the results x, y and err
+@assume_effects :terminates_locally @inline function _pow_parts(x::Float64, xnlo::Float64, n::Integer)
+    y = 1.0
+    ynlo = 0.0
     while n > 1
         if n&1 > 0
             err = muladd(y, xnlo, x*ynlo)
@@ -146,7 +198,5 @@ end
         xnlo += err
         n >>>= 1
     end
-    err = muladd(y, xnlo, x*ynlo)
-    # x*y when err is zero, to keep the sign of a zero result
-    return ifelse(isfinite(x) & isfinite(err) & !iszero(err), muladd(x, y, err), x*y)
+    return x, y, muladd(y, xnlo, x*ynlo)
 end

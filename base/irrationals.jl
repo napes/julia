@@ -58,7 +58,7 @@ end
 
 AbstractFloat(x::AbstractIrrational) = Float64(x)::Float64
 Float16(x::AbstractIrrational) = Float16(Float32(x)::Float32)
-Complex{T}(x::AbstractIrrational) where {T<:Real} = Complex{T}(T(x))
+Complex{T}(x::AbstractIrrational) where {T<:Real} = Complex{T}(T(x))::Complex{T}
 
 function _irrational_to_rational_at_current_precision(::Type{T}, x::AbstractIrrational) where {T <: Integer}
     bx = BigFloat(x)
@@ -94,7 +94,10 @@ function _irrational_to_rational(::Type{T}, x::AbstractIrrational) where {T <: I
     end
     setrounding(f, BigFloat, RoundNearest)
 end
-Rational{T}(x::AbstractIrrational) where {T<:Integer} = _irrational_to_rational(T, x)
+function Rational{T}(x::AbstractIrrational) where {T<:Integer}
+    r = _irrational_to_rational(T, x)
+    return T <: BitInteger ? r::Rational{T} : r
+end
 _throw_argument_error_irrational_to_rational_bigint() = throw(ArgumentError("Cannot convert an AbstractIrrational to a Rational{BigInt}: use rationalize(BigInt, x) instead"))
 Rational{BigInt}(::AbstractIrrational) = _throw_argument_error_irrational_to_rational_bigint()
 
@@ -141,14 +144,40 @@ end
 <=(x::AbstractFloat, y::AbstractIrrational) = x < y
 
 # Irrational vs Rational
+# Only built-in constants have a foldable comparison at a fixed precision.
+# A user-defined irrational can lie arbitrarily close to a rational. Keep
+# any additional precision the caller requested for those constants.
+_irrational_precision(::AbstractIrrational) = max(512, precision(BigFloat))
 function _rationalize_irrational(::Type{T}, x::AbstractIrrational, tol::Real) where {T<:Integer}
     return rationalize(T, big(x), tol=tol)
+end
+# Neighbors in `Rational{Int128}` can be closer than `2^-253`, which is more
+# than the 256 bits of the default precision tell apart.
+function _rationalize_irrational(::Type{T}, x::AbstractIrrational, tol::Real) where {T<:BitInteger}
+    # A high precision tolerance can put a candidate just outside the bound.
+    # Keep its bits, with room for the products of two 128-bit denominators.
+    # A rational tolerance with denominator d can resolve gaps of order 1/d².
+    bits = if tol isa BigFloat
+        precision(tol)
+    elseif tol isa Rational{BigInt}
+        2 * ndigits(denominator(tol); base=2)
+    else
+        0
+    end
+    return setprecision(BigFloat, max(_irrational_precision(x), bits + 256)) do
+        rationalize(T, BigFloat(x)::BigFloat, tol=tol)
+    end
 end
 function rationalize(::Type{T}, x::AbstractIrrational; tol::Real=0) where {T<:Integer}
     return _rationalize_irrational(T, x, tol)
 end
 function _lessrational(rx::Rational, x::AbstractIrrational)
     return rx < big(x)
+end
+function _lessrational(rx::Rational{<:BitInteger}, x::AbstractIrrational)
+    return setprecision(BigFloat, _irrational_precision(x)) do
+        rx < BigFloat(x)::BigFloat
+    end
 end
 function lessrational(rx::Rational, x::AbstractIrrational)
     return _lessrational(rx, x)
@@ -184,16 +213,6 @@ end
 
 <=(x::AbstractIrrational, y::Rational) = x < y
 <=(x::Rational, y::AbstractIrrational) = x < y
-
-cmp(::Irrational{s}, ::Irrational{s}) where {s} = 0
-cmp(x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(x::Real, y::AbstractIrrational) = x < y ? -1 : 1
-
-cmp(<, ::Irrational{s}, ::Irrational{s}) where {s} = 0
-cmp(<, x::AbstractIrrational, y::AbstractIrrational) = x < y ? -1 : 1
-cmp(<, x::AbstractIrrational, y::Real) = x < y ? -1 : 1
-cmp(<, x::Real, y::AbstractIrrational) = x < y ? -1 : 1
 
 isfinite(::AbstractIrrational) = true
 isinteger(::AbstractIrrational) = false

@@ -8,6 +8,11 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
 ⟷(a::T, b::T) where T <: BigInt = a == b
 
 @testset "gcd/lcm" begin
+    # The termination assertion belongs to the helper, even for zero and typemin.
+    @test_throws OverflowError Base._gcd(Int8(0), typemin(Int8))
+    @test Base._gcd(Int64(1), Int64(0)) === Int64(1)
+    @test Base._gcd(UInt8(7), UInt8(0)) === UInt8(7)
+    @test Base._gcd(typemin(Int8), Int8(1)) === Int8(1)
     # All Integer data types take different code paths -- test all
     for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128, BigInt)
         @test gcd(T(3)) ⟷ T(3)
@@ -158,13 +163,112 @@ is_effect_free(args...) = Core.Compiler.is_effect_free(Base.infer_effects(args..
     @test gcd(typemax(UInt), -16) == 1
     @test gcd(typemax(UInt), BigInt(1236189723689716298376189726398761298361892)) == 1
 
+    # one signed and one unsigned argument, which is not narrower: |typemin| fits into the result
+    for (S, U) in ((Int8, UInt8), (Int8, UInt16), (Int32, UInt32), (Int64, UInt64), (Int64, UInt128), (Int128, UInt128))
+        m, n = typemin(S), U(typemax(S)) + U(1)
+        for (x, y) in ((m, U(12)), (U(12), m))
+            @test gcd(x, y) === U(4)
+        end
+        for (x, y) in ((m, U(4)), (U(4), m), (m, n), (n, m))
+            @test lcm(x, y) === n
+        end
+        @test gcd(m, U(0)) === gcd(U(0), m) === n
+        @test lcm(m, U(0)) === lcm(U(0), m) === U(0)
+        for y in (U(0), U(3), U(12), n, typemax(U))
+            d, u, v = gcdx(m, y)
+            @test d === gcd(m, y)
+            @test u * (m % U) + v * y == d # modulo 2^k
+            @test gcdx(y, m) === (d, v, u)
+        end
+    end
+
     @testset "effects" begin
         @test is_effect_free(gcd, Tuple{Int,Int})
         @test is_effect_free(lcm, Tuple{Int,Int})
+        for f in (gcd, lcm)
+            @test Core.Compiler.is_foldable(Base.infer_effects(f, (Int16,Int8,Int8)))
+        end
     end
 end
 
+@testset "gcd may shrink after the signed minimum" begin
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        m, z, u = typemin(T), zero(T), one(T)
+        for xs in ((u,m,z), (m,z,u), (z,m,u), (m,m,T(6)), (m,m,z,z,T(4)))
+            expected = T(foldl(gcd, big.(xs)))
+            @test gcd(xs...) === expected
+            @test gcd(collect(xs)) === expected
+        end
+        @test gcd(T[m, T(2)]) === T(2)
+        @test_throws OverflowError gcd(m,z,m)
+        @test_throws OverflowError gcd(T[m,z,m])
+    end
+    @test gcd(Int16(1), typemin(Int8), Int8(0)) === Int16(1)
+    @test gcd(UInt8(0), typemin(Int8), Int8(0)) === UInt8(128)
+end
+
+@testset "a zero anywhere makes the lcm zero" begin
+    for T in Base.BitInteger_types
+        m, z, u = typemax(T), zero(T), one(T)
+        for xs in ((z,m,T(2)), (m,T(2),z), (m,T(2),u,z), (z,typemin(T),u), (u,typemin(T),z))
+            @test lcm(xs...) === z
+            @test lcm(collect(xs)) === z
+        end
+        @test_throws OverflowError lcm(m,T(2),u)
+        @test_throws OverflowError lcm(T[m,T(2),u])
+    end
+    @test lcm(Int16(1), Int8(126), Int8(127)) === Int16(16002)
+    @test lcm(UInt8(1), typemin(Int8), Int8(1)) === UInt8(128)
+end
+
+# The gcd is already one. A separate width scan would read a second element.
+struct TailInteger <: Integer end
+Base.zero(::Type{Union{TailInteger,BigInt}}) = 0
+struct ShortGCD <: AbstractVector{Union{TailInteger,BigInt}}
+    reads::Vector{Int}
+end
+Base.size(::ShortGCD) = (2,)
+function Base.iterate(xs::ShortGCD, i::Int=1)
+    push!(xs.reads, i)
+    return i == 1 ? (big(1), 2) : i == 2 ? (TailInteger(), 3) : nothing
+end
+let xs = ShortGCD(Int[])
+    @test gcd(xs) == 1
+    @test xs.reads == [1]
+end
+
+struct ReductionPair{T} <: AbstractVector{T}
+    a::T
+    b::T
+end
+Base.size(::ReductionPair) = (2,)
+Base.reduce(::typeof(lcm), xs::ReductionPair) = lcm(xs.a, xs.b)
+Base.reduce(::typeof(gcd), xs::ReductionPair; init) = gcd(init, gcd(xs.a, xs.b))
+@test lcm(ReductionPair{Integer}(4, 6)) == 12
+@test lcm(ReductionPair(4, 6)) == 12
+@test lcm(ReductionPair(2//3, 4//5)) == 4//1
+@test gcd(ReductionPair(2//3, 4//5)) == 2//15
+
 @testset "gcd/lcm for arrays" begin
+    for T in (Bool, BigInt, Int8)
+        for args in ((one(T), typemin(Int8), typemin(Int8)), (zero(T), Int8(127), Int8(2)))
+            f = isone(first(args)) ? gcd : lcm
+            @test f(args...) == f(Integer[args...]) == first(args)
+        end
+    end
+    for f in (gcd, lcm), T in (Integer, Signed)
+        @test f(T[big(-2)]) == f(big(-2)) == 2
+    end
+    @test gcd(Integer[typemin(Int8)]) === 128
+    @test gcd(Signed[typemin(Int8), Int8(0)]) === 128
+    @test gcd(Integer[typemin(Int),1]) == 1
+    @test gcd(Integer[1:1024...]) === 1
+    @test gcd(Integer[6, 10, 3, big(4)]) === 1 # stop before promoting to BigInt
+    @test gcd(Integer[typemin(Int), false, Int8(6)]) === 2
+    @test gcd(Integer[typemin(Int), big(0)]) == -big(typemin(Int))
+    @test gcd(Union{Int8,BigInt}[Int8(2), big(4)]) == 2
+    @test_throws OverflowError gcd(Integer[typemin(Int), 0])
+    @test lcm(Integer[typemax(Int),2,0]) == 0
     for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128, BigInt)
         @test gcd(T[]) ⟷ T(0)
         @test gcd(T[3, 5]) ⟷ T(1)
@@ -205,7 +309,26 @@ end
 
 ⟷(a::Tuple{T, T, T}, b::Tuple{T, T, T}) where T <: Union{Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128} = a === b
 ⟷(a::Tuple{T, T, T}, b::Tuple{T, T, T}) where T <: BigInt = a == b
+@testset "gcd of a union with BigInt keeps the type of its elements" begin
+    a = Union{Int,BigInt}[1, big(6)]
+    @test gcd(a) === gcd(view(a, :)) === 1
+    @test gcd(Union{Int,BigInt}[]) === 0
+    @test gcd(Union{Int,BigInt}[4, 6]) === 2
+    @test gcd(Union{Int,BigInt}[4, big(6)])::BigInt == 2
+    @test gcd(Union{Int,BigInt}[typemin(Int)])::BigInt == big(2)^(Sys.WORD_SIZE - 1)
+    @test gcd(Union{Int8,BigInt}[Int8(4), big(6)])::BigInt == 2
+end
+
 @testset "gcdx" begin
+    for a in (Int8(-2), 0x02)
+        d, u, v, w = gcdx(a//one(a), 0x03//0x01, Int16(87)//Int16(1))
+        @test Int(a)*Int(u) + 3Int(v) + 87Int(w) == d == 1
+    end
+    for c in (Int16(87), UInt16(87), big(87))
+        d, u, v, w = gcdx(0x02, 0x03, c)
+        total = 2Int(u) + 3Int(v) + Int(c)*Int(w)
+        @test (d isa Unsigned ? total % typeof(d) : total) == d == 1
+    end
     for T in (Int8, Int16, Int32, Int64, Int128, BigInt)
         @test gcdx(T(5), T(12)) ⟷ (T(1), T(5), T(-2))
         @test gcdx(T(5), T(-12)) ⟷ (T(1), T(5), T(2))
@@ -260,8 +383,49 @@ end
 
     @test gcdx(Int16(-32768), Int8(-128)) === (Int16(128), Int16(0), Int16(-1))
     @test gcdx(Int8(-128), UInt16(256)) === (0x0080, 0xffff, 0x0000)
+
+    # The divisor of the first two has no signed value, but that of all has one
+    @test gcdx(typemin(Int), 0, 1) === (1, 0, 0, 1)
+    @test gcdx(Int8(-128), Int8(0), Int8(0), Int8(3)) === (Int8(1), Int8(1), Int8(0), Int8(0), Int8(43))
+    @test gcdx(typemin(Int), 0, big(3)) == (1, 1, 0, 3074457345618258603) || Int === Int32
+    @testset "gcdx of typemin and zeros in $T" for T in (Int8, Int16, Int32, Int64, Int128)
+        for a in (typemin(T), T(0)), b in (typemin(T), T(0)), c in (typemin(T), T(-3), T(0), T(1), T(12), typemax(T)), cs in ((), (T(6),), (T(0),))
+            args = (a, b, c, cs...)
+            if gcd(big.(args)...) > typemax(T)
+                @test_throws DomainError gcdx(args...)
+            else
+                d, us... = gcdx(args...)
+                @test d === gcd(args...)
+                @test sum(big.(us) .* args) == d
+            end
+        end
+    end
     @test gcd(Int8(-128), UInt16(256)) === 0x0080
 end
+
+struct MagnitudeOnly <: Signed
+    n::Int
+end
+Base.promote_rule(::Type{MagnitudeOnly}, ::Type{UInt}) = UInt
+Base.convert(::Type{UInt}, x::MagnitudeOnly) = UInt(x.n)
+Base.abs(x::MagnitudeOnly) = MagnitudeOnly(abs(x.n))
+@test lcm(UInt(6), MagnitudeOnly(-4)) === UInt(12)
+
+struct LeadingInteger <: Integer
+    n::Int
+end
+Base.gcd(a::LeadingInteger, b::Real, c::Real...) = gcd(a.n, b, c...)
+Base.lcm(a::LeadingInteger, b::Real, c::Real...) = lcm(a.n, b, c...)
+@test gcd(LeadingInteger(6), 9, 12) == 3
+@test lcm(LeadingInteger(6), 9, 12) == 36
+
+mutable struct PairInteger <: Integer
+    n::Int
+end
+Base.promote_rule(::Type{PairInteger}, ::Type{Int}) = Int
+Base.convert(::Type{Int}, x::PairInteger) = x.n
+@test gcd(big(24), PairInteger(8), 6) == 2
+@test lcm(big(24), PairInteger(8), 6) == 24
 
 @testset "gcd/lcm/gcdx for custom types" begin
     struct MyRational <: Real
@@ -399,7 +563,35 @@ end
     @test powermod(0, 10, -5) === 0
 end
 
+struct PowerMask <: Unsigned
+    n::UInt
+end
+PowerMask(x::PowerMask) = x
+Base.promote_rule(::Type{PowerMask}, ::Type{Int}) = UInt
+Base.convert(::Type{UInt}, x::PowerMask) = x.n
+Base.:-(x::PowerMask, y::PowerMask) = x.n - y.n
+Base.:(<<)(x::PowerMask, y::Int) = PowerMask(x.n << y)
+@test nextpow(2, PowerMask(5)).n == 8
+
+struct PowerTarget <: Real
+    n::Int
+    calls::Vector{Symbol}
+end
+Base.:<(n::Int, x::PowerTarget) = (push!(x.calls, :lt); n < x.n)
+Base.:<=(n::Int, x::PowerTarget) = (push!(x.calls, :le); n <= x.n)
+Base.:<(x::PowerTarget, n::Int) = (push!(x.calls, :revlt); x.n < n)
+Base.:<=(x::PowerTarget, n::Int) = (push!(x.calls, :revle); x.n <= n)
+Base.log(a::Int, x::PowerTarget) = log(a, x.n)
+let x = PowerTarget(7, Symbol[])
+    @test nextpow(3, x) == 9
+    @test x.calls == [:revle, :revle, :lt, :revle, :revle]
+    empty!(x.calls)
+    @test prevpow(3, x) == 3
+    @test x.calls == [:revlt, :lt, :le, :le]
+end
+
 @testset "nextpow/prevpow" begin
+    @test nextpow(2, true) === prevpow(2, true) === true
     fs = (prevpow, nextpow)
     types = (Int8, BigInt, BigFloat)
     for f ∈ fs, P ∈ types, R ∈ types, p ∈ 1:20, r ∈ 2:5
@@ -417,6 +609,10 @@ end
     @test prevpow(2, 3) == 2
     @test prevpow(2, 4) == 4
     @test prevpow(2, 5) == 4
+    @test prevpow(Int64(8), typemax(Int64)) === Int64(8)^20
+    for a in (UInt128(1) << 64) .+ UInt128[0, 1, 4096]
+        @test prevpow(a, typemax(UInt128)) === a
+    end
     @test prevpow(Int64(10), Int64(1234567890123456789)) === Int64(1000000000000000000)
     @test prevpow(10, 101.0) === 100
     @test prevpow(10.0, 101) === 100.0
@@ -429,6 +625,29 @@ end
 
     # "result is beyond the range of type of the base"
     @test_throws OverflowError nextpow(Int8(3), 82)
+    @test_throws OverflowError nextpow(Int8(7), Int8(127))
+    @test_throws OverflowError nextpow(Int8(17), 18)
+    @test nextpow(Int8(17), big(18)) == big(289)
+    @test_throws OverflowError nextpow(Int32(10), Int32(1000000001))
+    @test_throws OverflowError nextpow(Int64(7), Int64(7)^22 + 1)
+    for T in (Int8, UInt8, Int64, UInt64), a in T(3):T(20)
+        p = a # the greatest power of `a` in `T`
+        while p <= div(typemax(T), a)
+            p *= a
+        end
+        @test nextpow(a, p) === p
+        @test_throws OverflowError nextpow(a, p + one(T))
+        @test_throws OverflowError nextpow(a, typemax(T))
+    end
+
+    # "result is beyond the range of the type of the argument"
+    @test nextpow(2, Int8(64)) === Int8(64)
+    @test nextpow(2, 0x80) === 0x80
+    @test nextpow(2, big(2)^64 + 1) == big(2)^65
+    @test_throws OverflowError nextpow(2, Int8(65))
+    @test_throws OverflowError nextpow(2, 0x81)
+    @test_throws OverflowError nextpow(2, 2^(Sys.WORD_SIZE - 2) + 1)
+    @test_throws OverflowError nextpow(2, typemax(UInt))
 end
 
 @testset "ndigits/ndigits0z" begin
@@ -565,6 +784,55 @@ end
     end
 end
 
+struct SignedDigit <: Integer
+    n::Int
+    SignedDigit(n::Int) = new(n)
+end
+Base.convert(::Type{SignedDigit}, n::Int) = SignedDigit(n)
+@test map(x -> x.n, digits(SignedDigit, 8; base=-3)) == [2, 1, 1]
+@test digits(Union{Int,Int16}, 8; base=-3) == [2, 1, 1]
+
+struct DigitInput <: Integer
+    n::Int
+end
+Base.promote_rule(::Type{DigitInput}, ::Type{Int}) = Int
+Base.convert(::Type{Int}, x::DigitInput) = x.n
+@test digits(DigitInput(8); base=-3) == [2, 1, 1]
+
+@testset "minimum signed and wide positive bases" begin
+    @test digits(1; base=typemin(Int8)) == Int8[1]
+    @test ndigits(0xff; base=typemin(Int8)) == 3
+    @test digits(0xff; base=typemin(Int8)) == Int8[127, 127, 1]
+    for T in (Int8, Int, Int128)
+        b = typemin(T)
+        @test digits(-1; base=b) == T[typemax(T), 1]
+        @test digits(b; base=b) == T[0, 1]
+    end
+    @test_throws ArgumentError digits(Int8, 1; base=typemin(Int16))
+    @test (@inferred ndigits(1; base=UInt(1) << (Sys.WORD_SIZE - 1))) == 1
+    for b in (UInt64(1) << 63, typemax(UInt64), Int128(1) << 77, big(10)^21)
+        n = typemax(UInt128)
+        d = digits(n; base=b)
+        @test length(d) == ndigits(n; base=b)
+        @test !iszero(last(d))
+        @test all(x -> 0 <= x < b, d)
+        @test evalpoly(big(b), big.(d)) == n
+    end
+end
+
+@testset "negative bases with a custom signed integer" begin
+    struct SignedDigits <: Signed
+        value::Int
+    end
+    Base.Int(x::SignedDigits) = x.value
+    Base.UInt(x::SignedDigits) = UInt(x.value)
+    Base.promote_rule(::Type{SignedDigits}, ::Type{T}) where {T<:Integer} = promote_type(Int, T)
+
+    # Dividing by the unsigned magnitude would try to convert the input to UInt.
+    @test digits(SignedDigits(-10); base=-2) == [0, 1, 0, 1]
+    @test digits!(zeros(Int, 3), SignedDigits(-7); base=-2) == [1, 0, 0]
+end
+
 @testset "digits/base" begin
     @test digits(5, base = 3) == [2, 1]
     @test digits(5, pad = 3) == [5, 0, 0]
@@ -668,6 +936,14 @@ end
     @test factorial(Int8(3)) === 6
     @test_throws DomainError factorial(-3)
     @test_throws DomainError factorial(Int8(-3))
+end
+
+# provisional, crutcher/verne#3167
+@testset "gcd and lcm throw only if the answer itself doesn't fit" begin
+    @test lcm(0, typemin(Int), 1) == lcm(typemin(Int), 0) == 0
+    @test gcd(1, typemin(Int), 0) == gcd(typemin(Int), 0, 1) == 1
+    @test_throws OverflowError gcd(typemin(Int), 0)
+    @test_throws OverflowError lcm(typemin(Int), 1)
 end
 
 @testset "isqrt" begin
@@ -873,6 +1149,23 @@ end
             @test n ^ 3 === n * n * n
             @test n ^ -1 ≈ inv(n)
             @test n ^ -2 ≈ inv(n) * inv(n)
+        end
+    end
+end
+
+@testset "integer powers at low ambient precision" begin
+    setprecision(4) do
+        for a in (3, 8, 17), k in (16, 21, 99)
+            p = big(a)^k
+            @test prevpow(a, p - 1) == p ÷ a
+            @test prevpow(a, p) == nextpow(a, p) == p
+            @test nextpow(a, p + 1) == p*a
+        end
+        @test prevpow(8, BigFloat(2)^63) == big(2)^63
+        for a in (big(3), big(2)^129 + 1)
+            p = a^21
+            @test prevpow(a, p - 1) == a^20
+            @test nextpow(a, (p + 1)//1) == a^22
         end
     end
 end

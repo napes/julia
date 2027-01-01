@@ -196,29 +196,26 @@ function mul_with_overflow(x::T, y::T) where T<:BrokenUnsignedIntMul
     r % T, f
 end
 end
+# Two 64-bit factors always fit in a 128-bit product of the same signedness.
+# Keep division off this common path.
+function _mul_overflows(x::T, y::T) where T<:Union{Int128,UInt128}
+    @noinline
+    # A negative product has one more representable magnitude. Use unsigned
+    # magnitudes so typemin(Int128) and a divisor of -1 need no special cases.
+    limit = unsigned(typemax(T)) + UInt128((x ⊻ y) < 0)
+    !iszero(y) && Base.uabs(x) > div(limit, Base.uabs(y))
+end
 if Int128 <: BrokenSignedIntMul
-    # Avoid BigInt
     function mul_with_overflow(x::T, y::T) where T<:Int128
-        f = if y > 0
-            # x * y > typemax(T)
-            # x * y < typemin(T)
-            x > fld(typemax(T), y) || x < cld(typemin(T), y)
-        elseif y < 0
-            # x * y > typemax(T)
-            # x * y < typemin(T)
-            # y == -1 can overflow fld
-            x < cld(typemax(T), y) || y != -1 && x > fld(typemin(T), y)
-        else
-            false
-        end
-        x *% y, f
+        @inline
+        small = (x == x % Int64) & (y == y % Int64)
+        x *% y, !small && _mul_overflows(x, y)
     end
 end
 if UInt128 <: BrokenUnsignedIntMul
-    # Avoid BigInt
     function mul_with_overflow(x::T, y::T) where T<:UInt128
-        # x * y > typemax(T)
-        x *% y, y > 0 && x > fld(typemax(T), y)
+        @inline
+        x *% y, (x | y) > typemax(UInt64) && _mul_overflows(x, y)
     end
 end
 

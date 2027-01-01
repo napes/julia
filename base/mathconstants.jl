@@ -19,20 +19,27 @@ Base.@irrational catalan  catalan
 const _KnownIrrational = Union{
     typeof(π), typeof(ℯ), typeof(γ), typeof(φ), typeof(catalan)
 }
+Base._irrational_precision(::_KnownIrrational) = 512
 
 function Rational{BigInt}(::_KnownIrrational)
     Base._throw_argument_error_irrational_to_rational_bigint()
 end
-Base.@assume_effects :foldable function Rational{T}(x::_KnownIrrational) where {T<:Integer}
+Base.@assume_effects :foldable function Rational{T}(x::_KnownIrrational) where {T<:Base.BitInteger} # others run their own methods
     Base._irrational_to_rational(T, x)
 end
 Base.@assume_effects :foldable function (::Type{T})(x::_KnownIrrational, r::RoundingMode) where {T<:Union{Float32,Float64}}
     Base._irrational_to_float(T, x, r)
 end
-Base.@assume_effects :foldable function Base.rationalize(::Type{T}, x::_KnownIrrational; tol::Real=0) where {T<:Integer}
+# For other integer types the result depends on the current precision of `BigFloat`
+# and a tolerance can be mutable, or have methods of the program
+const _FoldableTolerance = Union{Base.BitInteger, Bool, Base.IEEEFloat, Rational{<:Base.BitInteger}, Rational{Bool}, _KnownIrrational}
+function Base.rationalize(::Type{T}, x::_KnownIrrational; tol::Real=0) where {T<:Base.BitInteger}
+    tol isa _FoldableTolerance ? _rationalize(T, x, tol) : Base._rationalize_irrational(T, x, tol)
+end
+Base.@assume_effects :foldable function _rationalize(::Type{T}, x::_KnownIrrational, tol::_FoldableTolerance) where {T<:Base.BitInteger}
     Base._rationalize_irrational(T, x, tol)
 end
-Base.@assume_effects :foldable function Base.lessrational(rx::Rational, x::_KnownIrrational)
+Base.@assume_effects :foldable function Base.lessrational(rx::Rational{<:Base.BitInteger}, x::_KnownIrrational)
     Base._lessrational(rx, x)
 end
 

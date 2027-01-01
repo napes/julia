@@ -1254,7 +1254,10 @@ See also [`sinc`](@ref).
 cosc(x::Number) = _cosc(float(x))
 function _cosc_generic(x)
     pi_x = pi * x
-    (pi_x*cospi(x)-sinpi(x))/(pi_x*x)
+    d = pi_x * x
+    # All numbers that large are even, or 1/x is all that is left of the sum.
+    x isa Real && isinf(d) && return cospi(x)/x
+    (pi_x*cospi(x)-sinpi(x))/d
 end
 function _cosc(x::Number)
     # naive cosc formula is susceptible to catastrophic
@@ -1432,6 +1435,27 @@ for (finv, f, finvh, fh, finvd, fd, fn) in ((:sec, :cos, :sech, :cosh, :secd, :c
     end
 end
 
+# The reciprocal is below the real axis, but an exact zero has no sign.
+_inverse_reciprocal(f, y) = _below_axis(f, y isa Complex{Base.BigInt} ? inv(float(y)) : inv(y))
+_inverse_reciprocal(f, y::Complex{<:Union{Bool,Base.BitInteger}}) = f(inv(float(y)))
+_below_axis(f, w) = isreal(w) && !iszero(w) && !(imag(w) isa AbstractFloat) ? conj(f(w)) : f(w)
+function _inverse_reciprocal(f, y::Complex{Rational{T}}) where {T<:Base.BitInteger}
+    # The float reciprocal has the signs of zeros.
+    (iszero(y) || !isfinite(y)) && return f(inv(float(y)))
+    # A number beside a branch point must not round onto it, whatever precision
+    # the program has set. 256 bits hold the distance for every machine integer.
+    isreal(y) && abs(float(real(y))) == 1 && abs(real(y)) != 1 &&
+        return setprecision(() -> ComplexF64(f(inv(Complex{Base.BigFloat}(y)))), Base.BigFloat, 256)
+    # Neither a sum of two squares of such small numbers nor its quotients overflow.
+    small(x) = Base.uabs(numerator(x)) <= 4096 && denominator(x) <= 4096
+    T <: Union{Int64,Int128} && small(real(y)) && small(imag(y)) && return _below_axis(f, inv(y))
+    w = inv(big(y))
+    fits(x) = typemin(T) <= numerator(x) <= typemax(T) && denominator(x) <= typemax(T)
+    T <: Signed && fits(real(w)) && fits(imag(w)) && return _below_axis(f, Complex{Rational{T}}(w))
+    p = convert(ComplexF64, w)
+    return f(isreal(w) ? conj(p) : p)
+end
+
 for (tfa, tfainv, hfa, hfainv, fn) in ((:asec, :acos, :asech, :acosh, "secant"),
                                        (:acsc, :asin, :acsch, :asinh, "cosecant"),
                                        (:acot, :atan, :acoth, :atanh, "cotangent"))
@@ -1448,9 +1472,18 @@ for (tfa, tfainv, hfa, hfainv, fn) in ((:asec, :acos, :asech, :acosh, "secant"),
 
         Compute the inverse hyperbolic $($fn) of `x`.
         """ ($hfa)(y::Number) = ($hfainv)(inv(y))
+        # The sign of a zero in `inv(y)` selects the side of a branch cut, but `inv` is
+        # exact for rational components and gives a zero without a sign.
+        ($tfa)(y::Complex) = _inverse_reciprocal($tfainv, y)
+        ($hfa)(y::Complex) = _inverse_reciprocal($hfainv, y)
     end
 end
 
+# The reciprocal of the smallest numbers is infinite, but its logarithm isn't.
+acsch(y::Union{Float32,Float64}) = (x = inv(y); isinf(x) && !iszero(y) ? copysign(log(oftype(y, 2)) - log(abs(y)), y) : asinh(x))
+asech(y::Union{Float32,Float64}) = (x = inv(y); isinf(x) && y > 0 ? log(oftype(y, 2)) - log(y) : acosh(x))
+acsch(y::Float16) = isinf(inv(y)) ? Float16(acsch(Float32(y))) : asinh(inv(y))
+asech(y::Float16) = isinf(inv(y)) && y > 0 ? Float16(asech(Float32(y))) : acosh(inv(y))
 
 # multiply in extended precision
 function deg2rad_ext(x::Float64)

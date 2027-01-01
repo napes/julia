@@ -613,9 +613,36 @@ end
     @test cmp(big(NaN), NaN) == 0
     @test cmp(NaN32, big(NaN)) == 0
     # cmp should follow the total order of `isless`, which puts -0.0 before 0
-    @test isless(big(-0.0), 0) && isless(big(-0.0), 0.0)
-    @test_broken cmp(big(-0.0), 0) == -1
-    @test_broken cmp(big(-0.0), 0.0) == -1
+    for y in (0, 0x00, big(0), Int128(0), false, 0.0, 0.0f0, Float16(0))
+        x = big(-0.0)
+        @test isless(x, y)
+        @test cmp(x, y) == -1
+        @test cmp(y, x) == 1
+        @test cmp(-x, y) == cmp(y, -x) == 0
+        @test x == y && y == x && x <= y && y <= x
+        @test !(x < y) && !(y < x)
+        if y isa AbstractFloat
+            @test cmp(x, -y) == cmp(-y, x) == 0
+            @test cmp(-x, -y) == 1
+            @test cmp(-y, -x) == -1
+        end
+    end
+end
+@testset "integer with a custom BigFloat comparison" begin
+    struct CmpInteger <: Integer
+        n::Int
+    end
+    Base.cmp(x::BigFloat, y::CmpInteger) = cmp(x, y.n)
+
+    for x in BigFloat[-Inf, -1, -0.0, 0, 1, Inf, NaN], n in -1:1
+        y = CmpInteger(n)
+        @test cmp(x, y) == cmp(x, n)
+        @test cmp(y, x) == cmp(n, x)
+        for op in (==, <, <=)
+            @test op(x, y) == op(x, n)
+            @test op(y, x) == op(n, x)
+        end
+    end
 end
 @testset "signbit" begin
     @test signbit(BigFloat(-1.0)) == 1
@@ -758,6 +785,16 @@ end
     x = eps(BigFloat)
     @test BigFloat(1) + x == BigFloat(1) + prevfloat(x)
     @test eps(BigFloat) == eps(BigFloat(1))
+    @testset "of a number with its own precision" for p in (1, 2, 10, 53, 256, 300)
+        for v in (1, 1.5, -3, 1e-30, 1e30)
+            y = BigFloat(v; precision=p)
+            @test eps(y) == max(y - prevfloat(y), nextfloat(y) - y)
+        end
+        @test eps(BigFloat(0; precision=p)) == nextfloat(big(0.0))
+        @test isnan(eps(BigFloat(Inf; precision=p)))
+        @test isnan(eps(BigFloat(NaN; precision=p)))
+    end
+    @test rationalize(BigFloat(1//3; precision=20)) == 1//3
 end
 @testset "floatmin/floatmax" begin
     x = floatmin(BigFloat)
@@ -1323,4 +1360,12 @@ end
     @test MPFR._prettify_bigfloat("3e+00") == "3.0"
     @test MPFR._prettify_bigfloat("-3e+10") == "-3.0e10"
     @test MPFR._string(big(3.0), 0) == "3.0"
+end
+
+@testset "float of a ratio with a large numerator" begin
+    setprecision(256) do
+        q = ((big(1)<<256)+1)//7
+        @test BigFloat(q) == BigFloat(BigFloat(numerator(q); precision=600)/7)
+        @test float(q) == numerator(q)/denominator(q)
+    end
 end

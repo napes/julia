@@ -74,7 +74,7 @@ julia> evalpoly(2, (1, 2, 3))
 """
 function evalpoly(x, p::Tuple)
     if @generated
-        N = length(p.parameters::Core.SimpleVector)
+        N = length(getfield(p, :parameters)::Core.SimpleVector)
         ex = :(p[end])
         for i in N-1:-1:1
             ex = :(muladd(x, $ex, p[$i]))
@@ -99,7 +99,7 @@ end
 
 function evalpoly(z::Complex, p::Tuple)
     if @generated
-        N = length(p.parameters)
+        N = length(getfield(p, :parameters))
         a = :(p[end])
         b = :(p[end-1])
         as = []
@@ -703,6 +703,12 @@ Return the fourth root of `x`.
 See also [`cbrt`](@ref), [`sqrt`](@ref).
 """
 fourthroot(x::Number) = sqrt(sqrt(x))
+function fourthroot(z::Complex)
+    # Other number types need only a square root.
+    Base._is_builtin_real(real(z)) && Base._is_builtin_real(imag(z)) || return sqrt(sqrt(z))
+    w = float(z)
+    return typeof(w) === typeof(z) ? sqrt(sqrt(z)) : fourthroot(w)
+end
 
 """
     hypot(x, y)
@@ -1330,9 +1336,14 @@ for func in (:sin,:cos,:tan,:asin,:acos,:atan,:cosh,:tanh,:asinh,:acosh,
         $func(a::ComplexF16) = ComplexF16($func(ComplexF32(a)))
     end
 end
+fourthroot(a::Float16) = Float16(fourthroot(Float32(a)))
 
 for func in (:exp,:exp2,:exp10,:sinh)
      @eval $func(a::ComplexF16) = ComplexF16($func(ComplexF32(a)))
+end
+# The rounding to Float32 can move a root to the middle of two Float16.
+for func in (:sqrt,:fourthroot)
+     @eval $func(a::ComplexF16) = ComplexF16($func(ComplexF64(a)))
 end
 
 

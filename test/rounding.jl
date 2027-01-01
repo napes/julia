@@ -325,6 +325,24 @@ end
         @test 0.0 == ceil(x, digits=-1000)
     end
 end
+@testset "signed positions and extreme digit counts" begin
+    @test (@inferred round(123.456; sigdigits=UInt(2))) === 120.0
+    @test round(3.0; sigdigits=UInt128(1), base=2) === 4.0
+    @test round(0.125; sigdigits=typemax(Int), base=2) === 0.125
+    @test round(0.125; sigdigits=typemax(UInt128), base=2) === 0.125
+    @test round(3.0; sigdigits=typemin(Int), base=2) === 0.0
+    @test round(1.0; digits=typemin(Int8), base=2) === 0.0
+    @test ceil(1.0; digits=typemin(Int8), base=2) === 0x1p128
+    @test round(-1.0, RoundFromZero; digits=typemin(Int), base=2) === -Inf
+    for T in (Float16, Float32, Float64)
+        x = nextfloat(zero(T))
+        @test ceil(x; digits=-1, base=2) === T(2)
+        @test floor(-x; digits=-1, base=2) === T(-2)
+        @test round(x, RoundFromZero; digits=-1, base=2) === T(2)
+        @test ceil(-x; digits=-1, base=2) === -zero(T)
+        @test round(-zero(T), RoundFromZero; digits=-1, base=2) === -zero(T)
+    end
+end
 @testset "rounding in other bases" begin
     @test round(pi, digits = 2, base = 2) ≈ 3.25
     @test round(pi, digits = 3, base = 2) ≈ 3.125

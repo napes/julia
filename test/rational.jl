@@ -31,6 +31,9 @@ using Base.MathConstants
     @test +%(1//2, 1//3) == 5//6
     @test +%(typemax(Int)//1, 1//1) == typemin(Int)//1
     @test -%(typemin(Int)//1) == typemin(Int)//1
+    @test -%(0x01//0x03) === 0x55//0x01
+    @test -%(0x01//0x04) === 0xff//0x04
+    @test -%(0x01//0x00) === 0x01//0x00
     @test_throws OverflowError (1//2)^63
     @test inv((1+typemin(Int))//typemax(Int)) == -1
     @test_throws OverflowError inv(typemin(Int)//typemax(Int))
@@ -377,6 +380,12 @@ end
         @test read(io2, typeof(rational2)) == rational2
     end
 end
+struct WrappingWord <: Unsigned
+    n::UInt8
+end
+Base.:(-%)(x::WrappingWord) = WrappingWord(-%(x.n))
+@test numerator(-%(Rational(WrappingWord(2)))).n === 0xfe
+
 @testset "abs overflow for Rational" begin
     @test_throws OverflowError abs(typemin(Int) // 1)
 end
@@ -436,12 +445,7 @@ end
     @test_throws ArgumentError parse(Rational{Int}, "-100   -10")
     @test_throws ArgumentError parse(Rational{Int}, "100 -10" )
     @test_throws ArgumentError parse(Rational{Int}, "100   -10")
-    try  # issue 44570
-       parse(Rational{BigInt}, "100 10")
-       @test_broken false
-    catch
-       @test_broken true
-    end
+    @test_throws ArgumentError parse(Rational{BigInt}, "100 10") # issue 44570
 
     # A few tests for other Integer types
     @test parse(Rational{Bool}, "true") == true // true
@@ -686,12 +690,32 @@ end
    @test -Rational(false) == 0//1
 end
 
+struct ExactInteger <: Signed
+    n::BigInt
+end
+Base.iszero(w::ExactInteger) = iszero(w.n)
+Base.:(==)(w::ExactInteger, n::Int) = w.n == n
+Base.div(w::ExactInteger, v::ExactInteger) = ExactInteger(div(w.n, v.n))
+Base.:*(w::ExactInteger, v::ExactInteger) = ExactInteger(w.n * v.n)
+Base.gcd(w::ExactInteger, v::ExactInteger) = ExactInteger(gcd(w.n, v.n))
+Base.lcm(w::ExactInteger, v::ExactInteger) = ExactInteger(lcm(w.n, v.n))
+Base.gcdx(w::ExactInteger, v::ExactInteger) = ExactInteger.(gcdx(w.n, v.n))
+let x = Rational(ExactInteger(2)), y = Rational(ExactInteger(3))
+    d, a, b = gcdx(x, y)
+    @test d.num.n == 1
+    @test 2a.n + 3b.n == 1
+end
+
 # issue #27039
 @testset "gcd, lcm, gcdx for Rational" begin
     # TODO: Test gcd, lcm, gcdx for Rational{BigInt}.
     for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128)
         a = T(6) // T(35)
         b = T(10) // T(21)
+        large = typemax(T) // one(T)
+        fraction = T(2) // T(3)
+        @test_throws OverflowError gcdx(large, fraction)
+        @test_throws OverflowError gcdx(fraction, large)
         @test gcd(a, b) === T(2)//T(105)
         @test gcd(b, a) === T(2)//T(105)
         @test lcm(a, b) === T(30)//T(7)
@@ -770,7 +794,30 @@ end
     end
 end
 
+@testset "gcdx of fractions throws only if a coefficient doesn't fit" begin
+    @test gcdx(2, 1//(1 << 62)) === (1//(1 << 62), 0, 1)
+    @test gcdx(Int8(1)//Int8(2), Int8(64)//Int8(1)) === (Int8(1)//Int8(2), Int8(1), Int8(0))
+    @test gcdx(3037000500//3037000499, 3037000501//3037000500) === (1//9223372033963249500, 1, -1)
+    @test gcdx(Int128(2), Int128(1)//(Int128(1) << 126)) === (Int128(1)//(Int128(1) << 126), Int128(0), Int128(1))
+    @test_throws OverflowError gcdx(Int8(19)//Int8(11), Int8(24)//Int8(7))
+    @test_throws OverflowError gcdx(Int8(24)//Int8(7), Int8(19)//Int8(11))
+    # signed beside unsigned
+    @test gcdx(-1//1, UInt64(1)//UInt64(1)) === (UInt64(1)//UInt64(1), UInt64(0), UInt64(1))
+    @test gcdx(typemax(Int)//2, 0x01//0x40) === (1//64, UInt64(0), UInt64(1))
+    xs = [Rational{Int8}(n, d) for n in Int8[1, 2, 3, 11, 64, 126, 127], d in Int8[1, 2, 5, 11, 64, 127]]
+    ys = [Rational{UInt64}(n, d) for n in UInt64[1, 4, 5, typemax(UInt64)], d in UInt64[1, 2, 0x8000000000000000]]
+    for x in [xs; -xs], y in [vec(xs); vec(ys)]
+        r = try gcdx(x, y) catch e; e isa OverflowError || rethrow(); continue end
+        d, a, b = r
+        @test big(d) == gcd(big(x), big(y))
+        (typeof(d) === Rational{Int8} || x < 0) && @test big(x)*a + big(y)*b == d
+    end
+end
+
 @testset "gcdx for 1 and 3+ arguments" begin
+    xs = Int8.((4,126,127))
+    @test_throws OverflowError gcdx(xs...)
+    @test_throws OverflowError gcdx((xs .// Int8(1))...)
     # one-argument
     @test gcdx(7) == (7, 1)
     @test gcdx(-7) == (7, -1)
@@ -903,12 +950,41 @@ end
     end
 end
 
+struct DecomposedFloat <: AbstractFloat
+    x::Float64
+end
+Base.decompose(x::DecomposedFloat) = Base.decompose(x.x)
+Base.isnan(x::DecomposedFloat) = isnan(x.x)
+@test cmp(DecomposedFloat(0.0), 0//1) == cmp(0//1, DecomposedFloat(0.0)) == 0
+
 @testset "Float-Rational comparison" begin
     @test Float16(6.0e-8) == big(1//16777216) == 1//16777216
     @test Float16(6.0e-8) == 1//16777216
     @test 1.0 != big(1//0)
     @test Inf == big(1//0)
 end
+
+struct ExactRatioInput <: AbstractFloat
+    n::Int8
+end
+Base.rationalize(::Type{Int8}, x::ExactRatioInput; tol) = x.n // Int8(1)
+Base.convert(::Type{ExactRatioInput}, q::Rational{Int8}) = ExactRatioInput(q.num)
+Base.:(==)(x::ExactRatioInput, y::ExactRatioInput) = x.n == y.n
+@test Rational{Int8}(ExactRatioInput(2)) === Int8(2) // Int8(1)
+
+struct FractionInput <: AbstractFloat
+    f::Float64
+end
+Base.isnan(x::FractionInput) = isnan(x.f)
+Base.:<(x::FractionInput, n::Int) = x.f < n
+Base.:<(x::FractionInput, y::FractionInput) = x.f < y.f
+Base.:+(x::FractionInput, y::FractionInput) = FractionInput(x.f + y.f)
+Base.:-(x::FractionInput, y::FractionInput) = FractionInput(x.f - y.f)
+Base.trunc(x::FractionInput) = FractionInput(trunc(x.f))
+Base.abs(x::FractionInput) = FractionInput(abs(x.f))
+Base.cld(x::FractionInput, y::FractionInput) = FractionInput(cld(x.f, y.f))
+Base.Int8(x::FractionInput) = Int8(x.f)
+@test rationalize(Int8, FractionInput(2.0), 0) == 2//1
 
 @testset "rationalize fallback result (#61296) " begin
     @test Rational{Int128}(pi) == 135383245921877291206888365157940675591//43093825600584903152997992180848828034
@@ -953,11 +1029,227 @@ end
     @test rationalize(Int64, big(r)) == r
 end
 
+@testset "Rational{T}(x) names itself in an InexactError" begin
+    for F in (Float16, Float32, Float64, BigFloat), x in (128.0, -129.0)
+        err = try Rational{Int8}(F(x)) catch e; e end
+        @test err isa InexactError && err.func === :Rational && err.args == (Rational{Int8}, x)
+        @test Rational{Int8}(F(-128)) === Int8(-128)//Int8(1)
+    end
+end
+
+@testset "rationalize stays within its tolerance (issues 49803, 49848 and 61138)" begin
+    exact(x) = Rational{BigInt}(x)
+    @test rationalize(0.96975, tol=0.001) == 32//33
+    @test rationalize(0.985375, tol=0.001) == 64//65
+    for n in (816, 17651, 838336199, 9007199254740990)
+        @test rationalize(1/n, tol=eps(1/n)/2) == 1//n
+        @test rationalize(-1/n, tol=eps(1/n)/2) == -1//n
+    end
+    for x in (1e-20, 1.2345e-20, 5e-324, floatmin(), 1.0842021724855047e-19, 3.645174f-33, 2.938736f-39, 1f-45, Float16(0.000488))
+        @test rationalize(BigInt, x, tol=0) == exact(x)
+        @test rationalize(BigInt, -x, tol=0) == -exact(x)
+        for tol in (eps(x), eps(x)/2, 1e-3*x, 1e-40)
+            @test abs(rationalize(BigInt, x; tol) - exact(x)) <= tol
+        end
+    end
+    @test rationalize(Int128, 1.2345e-20, tol=0) isa Rational{Int128}
+    # what doesn't fit is still approximated
+    @test rationalize(Int64, 1e-20, tol=0) == 0//1
+    @test rationalize(Int8, 1000.0) == 1//0
+    @test @inferred(rationalize(Int8, 0.1, 0.001)) === Rational{Int8}(1, 10)
+end
+
 @testset "rationalize(Union{}, x) throws MethodError" begin
     # `Type{Union{}}` dispatches to its own method, which throws, instead of matching `Type{T}` methods
     for x in (1.5, 3//2, 1, pi, 1.5 + 2.5im)
         @test_throws MethodError(rationalize, (Union{}, x)) rationalize(Union{}, x)
         @test_throws MethodError(rationalize, (Union{}, x)) rationalize(Union{}, x; tol = 0.1)
         @test which(rationalize, (Type{Union{}}, typeof(x))).sig == Tuple{typeof(rationalize), Type{Union{}}, Vararg}
+    end
+end
+
+@testset "rational reductions with large intermediate results" begin
+    @test gcd(1//1,typemin(Int),0) === 1//1
+    @test lcm(0//1,typemin(Int),1) === 0//1
+    for (f,xs) in ((gcd, [1,typemin(Int),0]), (lcm, [0,typemax(Int),2]))
+        for i in 1:3
+            q = circshift(xs,i) .// 1
+            @test f(q...) == f(q) == f(big.(q)...)
+        end
+        @test_throws ArgumentError f(0//1,1//0,1//1)
+        @test f(1//0,-1//0,1//0) == 1//0
+        @test f([1//0,1//0]) == 1//0
+    end
+end
+
+@testset "length of a unit range of fractions with large parts" begin
+    for T in (Int8, Int16, Int64, Int128)
+        x = one(T)//(typemax(T) ÷ T(2) + one(T))
+        for y in (x, -x, -one(x) - x)
+            r = y:y+one(T)
+            @test length(r) === Base.checked_length(r) === T(2)
+            @test collect(r) == [y, y + 1]
+        end
+        @test length(x:x-one(T)) === Base.checked_length(x:x-one(T)) === T(0)
+    end
+    r = -5//3:16//3
+    @test length(r) === Base.checked_length(r) === 8
+    @test_throws OverflowError Base.checked_length(typemin(Int)+1//1:typemax(Int)//1)
+end
+
+@testset "round once regardless of rational storage" begin
+    for T in (Float16, Float32, Float64)
+        for d in (big(1) << 300,), s in (-1, 1), k in -1:1
+            q = s*(d + (d >> precision(T)) + k)//d
+            expected = s * (k > 0 ? nextfloat(one(T)) : one(T))
+            @test T(q) === expected
+        end
+        for k in (1, 3)
+            n = (Int128(1) << precision(T)) + k
+            @test T(n//Int128(1)) === T(n)
+        end
+        for d in (typemax(UInt128), UInt128(1)<<127)
+            @test T((d-1)//d) === one(T)
+        end
+    end
+    q = ((Int64(1)<<53)+1)//7
+    @test Float64(Rational{Integer}(q)) === Float64(q)
+    @test float(Rational{Integer}(q)) === float(q)
+    z = ((big(1)<<precision(BigFloat))+1)//7
+    @test BigFloat(Rational{Integer}(z)) == BigFloat(z)
+    @test Float64(typemin(Int128)//Int128(7)) === -ldexp(1/7,127)
+    @test Float16(Int128(1)//(Int128(1)<<25)) === Float16(0)
+    @test Float16(Int128(1)//((Int128(1)<<25)-1)) === nextfloat(Float16(0))
+    @test Float16(4095//4094) === Float16(1)
+    @test -%(Rational{Integer}(0x01//0x03)) === 0x55//0x01
+end
+
+@testset "extreme exponents in Rational{BigInt} conversion" begin
+    d = big(1) << 1_000_000
+    for T in (Float16, Float32, Float64), s in (-1, 1)
+        for (x, y) in ((s//d, zero(T)), (s*d//1, T(Inf)))
+            @test T(x) === flipsign(y, s)
+            # Even a single copy of d would exceed this budget.
+            @test @allocated(T(x)) < 10_000
+        end
+        # Cross the boundary where converting each integer can lose a bit.
+        p = big(1) << precision(T)
+        for n in (p - 1, p + 1)
+            @test T((s*n)//5) === T(BigFloat(s*n)/5)
+        end
+        # The adjacent exponent differences still allow finite nonzero results.
+        h = precision(T) - Base.exponent_min(T)
+        @test T(3s//(big(1) << (h + 1))) === flipsign(nextfloat(zero(T)), s)
+        @test isfinite(T((big(s) << (Base.exponent_max(T) + 2))//3))
+    end
+end
+
+@testset "signed boundary in floating rational conversion" begin
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        x = Float64(typemin(T))
+        expected = typemin(T) // one(T)
+        @test @inferred(Rational{T}(x)) === expected
+        @test @inferred(rationalize(T, x; tol=0)) === expected
+        @test rationalize(T, x; tol=0.25) === expected
+        @test abs(big(rationalize(T, x; tol=1)) - BigInt(x)) <= 1
+        @test_throws InexactError Rational{T}(-x)
+        @test_throws ArgumentError rationalize(T, x; tol=-1)
+    end
+    @test Rational(-2.0^63) === typemin(Int64)//Int64(1)
+end
+
+@testset "a function that converts a rational uses the value of the division" begin
+    q = 18014398509481979//27021597764222977
+    x = Float64(q)
+    @test x === 18014398509481979 / 27021597764222977
+    @test LinRange(q, 3.5, 5) === LinRange(x, 3.5, 5)
+    @test LinRange(-1.5, q, 5) === LinRange(-1.5, x, 5)
+    @test LinRange{Float64}(q, 3.5, 5) === LinRange(x, 3.5, 5)
+    @test cumsum!(zeros(1, 2), [q 1//3]; dims=2) == [x x+1/3]
+    @test cumsum!(zeros(ComplexF64, 1, 2), [q 1//3]*im; dims=2) == [x x+1/3]*im
+    @test accumulate!(+, zeros(1, 2), [q 1//3]; dims=2, init=0//1) == [x x+1/3]
+    @test accumulate!((a, b) -> b, zeros(1, 2), [1//3 q]; dims=2) == [1/3 x]
+    @test minimum!([0.0], [q, 3//4]) == minimum!([0.0], [3//4, q]) == [x]
+    @test maximum!([0.0], [q, 1//3]) == maximum!([0.0], [1//3, q]) == [x]
+    @test Base.extrema!([(0.0, 0.0)], [q]) == [(x, x)]
+    @test Base.extrema!([(0.0, 0.0)], [q, 1//3]) == [(1/3, x)]
+    @test minimum!(Union{Missing,Float64}[0.0], Union{Missing,Rational{Int}}[q, 3//4]) == [x]
+    @test minimum!(Real[0], [q, 3//4])[1] === q
+    # Of equal elements the first is found
+    p, r = 9007199254741005//7, 9007199254740999//7
+    @test findmin!(zeros(2, 1), fill(CartesianIndex(0, 0), 2, 1), [p p; p p])[2] == [CartesianIndex(1, 1); CartesianIndex(2, 1);;]
+    @test findmax!(zeros(2, 1), fill(CartesianIndex(0, 0), 2, 1), [r r; r r])[2] == [CartesianIndex(1, 1); CartesianIndex(2, 1);;]
+end
+
+# Draws its elements from a stream as they are read
+struct StreamHalves{T} <: AbstractVector{T}
+    io::IOBuffer
+    n::Int
+end
+Base.size(x::StreamHalves) = (x.n,)
+Base.IndexStyle(::Type{<:StreamHalves}) = IndexLinear()
+Base.getindex(x::StreamHalves{T}, ::Int) where {T} = T(Int(read(x.io, UInt8)) // 2)
+
+@testset "float of an array reads each element once" begin
+    for T in (Rational{Int}, Complex{Rational{Int}}, Rational{BigInt})
+        x = StreamHalves{T}(IOBuffer(UInt8[1, 3, 5, 7]), 2)
+        y = float(x)
+        @test y == [0.5, 1.5]
+        @test y isa Vector{typeof(float(zero(T)))}
+        @test bytesavailable(x.io) == 2
+        @test float(view(x, 1:2)) == [2.5, 3.5]
+    end
+end
+
+@testset "a rational has one value in each float type, that of the division" begin
+    for (a, b) in ((40923441, 64000220), (-176606677335583433, 387), (-23264, 9793170304958623),
+                   (typemax(Int64), 3), (Int128(118461834465484), Int128(419191834601069463080511993)),
+                   (UInt64(2)^63 + 1, UInt64(7)), (1, 3))
+        q = a//b
+        x = Float64(numerator(q)) / Float64(denominator(q))
+        @test float(q) === AbstractFloat(q) === float(Rational{Integer}(a, b)) === x
+        @test AbstractFloat(Rational{Integer}(q)) === x
+        for v in (float([q]), float(view([q, q], 2:2)), float([q q]')[1:1], Vector{Float64}([q]),
+                  float.(Union{Missing,typeof(q)}[missing, q])[2:2], [1.0, q][2:2], collect(Float64, (q,)))
+            @test v[1] === x
+        end
+        @test float(big(q)) == BigFloat(q)
+        @test float(complex(q, q)) === ComplexF64(q, q) === complex(x, x)
+        for T in (Float16, Float32, Float64)
+            # A narrow float is made from a wider one if the parts are 128 bits wide
+            S = sizeof(a) == 16 ? Float64 : T === Float16 ? Float32 : T
+            @test T(q) === convert(T, q) === T[q][1] === T(S(numerator(q)) / S(denominator(q)))
+        end
+        for T in (Float32, Float64), y in (T(1.0414389), T(-3.3e5)), op in (*, /, \, +, -)
+            t = T(q)
+            @test op(q, y) === op(t, y)
+            @test op(y, q) === op(y, t)
+            @test op.([q], y)[1] === op(t, y)
+            @test op(q, complex(y, y)) === op(t, complex(y, y))
+            # The conjugate of an unsigned rational is an error
+            op === (\) && a isa Unsigned ||
+                @test op(complex(q, q), complex(y, y)) === op(complex(t, t), complex(y, y))
+        end
+        y = 1.0414389f0
+        t = Float32(q)
+        @test promote(q, y) === (t, y)
+        @test promote(y, q, 2) === (y, t, 2.0f0)
+        @test promote(y, 1, 2, q, y) === (y, 1.0f0, 2.0f0, t, y)
+        @test muladd(q, y, y) === muladd(t, y, y)
+        @test y^q === y^t
+    end
+    # Neither way overflows on a large fraction
+    @test (typemax(UInt128)//1) * 1.0f0 === Float32(typemax(UInt128))
+    @test (100000//99999) * Float16(1) === Float16(1)
+end
+
+@testset "conversion of what an unset element can hold" begin
+    @testset for T in (Int32, Int64, Int128), (n, d) in ((5, -7), (typemax(T), -3), (typemin(T), typemin(T)), (typemax(T), 0), (typemin(T), 0), (0, 0))
+        q = Base.unsafe_rational(T, T(n), T(d))
+        @testset for F in (Float16, Float32, Float64)
+            @test F(q) isa F
+            @test copyto!(zeros(F, 2), [1//2, q])[1] === F(0.5)
+            @test Complex{F}(Complex(q, q)) isa Complex{F}
+        end
     end
 end

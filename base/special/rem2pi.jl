@@ -130,7 +130,14 @@ function rem2pi(x::Float64, ::RoundingMode{:Up})
     end
 end
 
-rem2pi(x::Float32, r::RoundingMode) = Float32(rem2pi(Float64(x), r))
+function rem2pi(x::Float32, r::RoundingMode)
+    y = Float32(rem2pi(Float64(x), r))
+    # The nearest Float32 to π lies outside the promised interval.
+    bound = r === RoundNearest ? Float32(π, RoundDown) : 2Float32(π, RoundDown)
+    r === RoundDown && return ifelse(y > bound, bound, y)
+    r === RoundUp && return ifelse(y < -bound, -bound, y)
+    return ifelse(abs(y) > bound, copysign(bound, y), y)
+end
 rem2pi(x::Float16, r::RoundingMode) = Float16(rem2pi(Float64(x), r))
 rem2pi(x::Int32, r::RoundingMode) = rem2pi(Float64(x), r)
 

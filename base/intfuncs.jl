@@ -50,18 +50,7 @@ function gcd(a::T, b::T) where T<:Integer
     checked_abs(a)
 end
 
-function gcd(a::T, b::T) where T<:BitInteger
-    a == 0 && return Base.checked_abs(b)
-    b == 0 && return Base.checked_abs(a)
-    if a isa Signed && a == typemin(T)
-        if a == b
-            Base.__throw_gcd_overflow(a, b)
-        else
-            a, b = b, a
-        end
-    end
-    return _gcd(a, b)
-end
+gcd(a::T, b::T) where T<:BitInteger = _gcd(a, b)
 @noinline __throw_gcd_overflow(a, b) =
     throw(OverflowError(LazyString("gcd(", a, ", ", b, ") overflows")))
 
@@ -78,6 +67,15 @@ end
 # Unfortunately, we need to manually annotate this as `@assume_effects :terminates_locally` to work around #41694.
 # Since this is used in the Rational constructor, constant folding is something we do care about here.
 @assume_effects :terminates_locally function _gcd(ain::T, bin::T) where T<:BitInteger
+    ain == 0 && return Base.checked_abs(bin)
+    bin == 0 && return Base.checked_abs(ain)
+    if ain isa Signed && ain == typemin(T)
+        if ain == bin
+            Base.__throw_gcd_overflow(ain, bin)
+        else
+            ain, bin = bin, ain
+        end
+    end
     zb = trailing_zeros(bin)
     za = trailing_zeros(ain)
     a = abs(ain)
@@ -144,9 +142,11 @@ function lcm(a::T, b::T) where T<:Integer
 end
 
 function _promote_mixed_signs(a::Signed, b::Unsigned)
-    # handle the case a == typemin(typeof(a)) if R != typeof(a)
+    # handle the case a == typemin(typeof(a)): with an unsigned `R`, `abs` may return a negative
+    # number, which has the bits of the right one
     R = promote_typeof(a, b)
-    promote(abs(a % signed(R)), b)
+    m = abs(a % signed(R))
+    return promote(_is_builtin_integer(a) && _is_builtin_integer(b) ? m % R : m, b)
 end
 
 gcd(a::Integer) = checked_abs(a)
@@ -154,17 +154,124 @@ gcd(a::Rational) = checked_abs(a.num) // a.den
 lcm(a::Union{Integer,Rational}) = gcd(a)
 gcd(a::Unsigned, b::Signed) = gcd(b, a)
 gcd(a::Signed, b::Unsigned) = gcd(_promote_mixed_signs(a, b)...)
-lcm(a::Unsigned, b::Signed) = lcm(promote(a, abs(b))...)
+lcm(a::Unsigned, b::Signed) = a isa BitUnsigned && b isa BitSigned ?
+    lcm(b, a) : lcm(promote(a, abs(b))...)
 lcm(a::Signed, b::Unsigned) = lcm(_promote_mixed_signs(a, b)...)
 gcd(a::Real, b::Real) = gcd(promote(a,b)...)
 lcm(a::Real, b::Real) = lcm(promote(a,b)...)
-gcd(a::Real, b::Real, c::Real...) = gcd(a, gcd(b, c...))
-lcm(a::Real, b::Real, c::Real...) = lcm(a, lcm(b, c...))
+for (op, magnitudes) in ((:gcd, :_gcd_magnitudes), (:lcm, :_lcm_magnitudes))
+    @eval function $op(a::Real, b::Real, c::Real...)
+        xs = (a,b,c...)
+        if !isempty(c) && all(_is_builtin_integer, xs)
+            T = promote_typeof(xs...)
+            if T <: BitInteger
+                return $magnitudes(T, xs)
+            elseif T === BigInt
+                return reduce($op, map(big, xs))
+            end
+        end
+        if !isempty(c) && all(x -> x isa Union{BitInteger,Rational{<:BitInteger}}, xs)
+            T = promote_typeof(xs...)
+            if T <: Rational{<:BitInteger}
+                return _reduce_fractions($op, typeof(numerator(one(T))), xs)
+            end
+        end
+        return $op(a, $op(b, c...))
+    end
+end
 gcd(a::T, b::T) where T<:Real = throw(MethodError(gcd, (a,b)))
 lcm(a::T, b::T) where T<:Real = throw(MethodError(lcm, (a,b)))
 
+# The magnitude of typemin(T) may be an intermediate gcd. Only the final
+# gcd must fit in T, so keep magnitudes unsigned throughout the reduction.
+function _gcd_magnitudes(::Type{T}, xs) where {T<:BitInteger}
+    U = unsigned(T)
+    g = zero(U)
+    for x in xs
+        g = gcd(g, U(uabs(x)))
+        isone(g) && return one(T)
+    end
+    g > typemax(T) && throw(OverflowError("gcd overflows the result type"))
+    return T(g)
+end
+
+# Keep the fixed-size reduction foldable and check only the final magnitude.
+function gcd(a::T, b::T, c::T) where {T<:BitInteger}
+    g = gcd(uabs(a), uabs(b))
+    isone(g) && return one(T)
+    g = gcd(g, uabs(c))
+    g > typemax(T) && throw(OverflowError("gcd overflows the result type"))
+    return T(g)
+end
+
+function gcd(a::BitInteger, b::BitInteger, c::BitInteger, xs::BitInteger...)
+    return _gcd_magnitudes(promote_typeof(a, b, c, xs...), (a, b, c, xs...))
+end
+
+# A nonzero lcm can only grow. Once it overflows, keep looking for a
+# zero, which makes the exact answer zero regardless of the prefix.
+function _lcm_magnitudes(::Type{T}, xs) where {T<:BitInteger}
+    U = unsigned(T)
+    l = one(U)
+    overflow = false
+    for x in xs
+        iszero(x) && return zero(T)
+        overflow && continue
+        b = U(uabs(x))
+        if isone(l)
+            l = b
+            continue
+        end
+        l, overflow = mul_with_overflow(l, div(b, gcd(l, b)))
+    end
+    (overflow || l > typemax(T)) && throw(OverflowError("lcm overflows the result type"))
+    return T(l)
+end
+
+# For a homogeneous triple, only a leading zero can rescue an overflowing pair.
+lcm(a::T, b::T, c::T) where {T<:BitInteger} = iszero(a) ? zero(T) : lcm(a, lcm(b,c))
+
+function lcm(a::BitInteger, b::BitInteger, c::BitInteger, xs::BitInteger...)
+    return _lcm_magnitudes(promote_typeof(a, b, c, xs...), (a, b, c, xs...))
+end
+
+# A wider argument can also make a narrow intermediate result representable.
+for (op, magnitudes) in ((:gcd, :_gcd_magnitudes), (:lcm, :_lcm_magnitudes))
+    # Reuse the foldable three-argument method at the common unsigned width.
+    @eval function $magnitudes(::Type{T}, xs::NTuple{3,Integer}) where {T<:BitInteger}
+        U = unsigned(T)
+        a, b, c = xs
+        x = $op(U(uabs(a)), U(uabs(b)), U(uabs(c)))
+        x > typemax(T) && throw(OverflowError($(string(op)) * " overflows the result type"))
+        return T(x)
+    end
+end
+
+function _magnitude_type(xs)
+    T = eltype(xs)
+    if !isconcretetype(T) && T <: Integer && !isempty(xs) &&
+            all(x -> x isa Union{BitInteger,Bool,BigInt}, xs)
+        return mapreduce(typeof, promote_type, xs)
+    end
+    return T
+end
+
 gcd(abc::AbstractArray{<:Real}) = reduce(gcd, abc; init=zero(eltype(abc)))
-function lcm(abc::AbstractArray{<:Real})
+function lcm(abc::Array{<:Real})
+    if !isconcretetype(eltype(abc)) && eltype(abc) <: Integer && !isempty(abc) && first(abc) isa BigInt
+        return length(abc) == 1 ? lcm(only(abc)) : foldl(lcm, abc)
+    end
+    T = _magnitude_type(abc)
+    if T === BigInt && eltype(abc) !== BigInt
+        return length(abc) == 1 ? lcm(only(abc)) : mapreduce(big, lcm, abc)
+    end
+    isconcretetype(T) && T <: BitInteger && return _lcm_magnitudes(T, abc)
+    return _lcm_reduce(abc)
+end
+
+# A custom array can provide reduce without providing scalar indexing.
+lcm(abc::AbstractArray{<:Real}) = _lcm_reduce(abc)
+function _lcm_reduce(abc)
     # Using reduce with init=one(eltype(abc)) is buggy for Rationals.
     l = length(abc)
     if l == 0
@@ -175,15 +282,28 @@ function lcm(abc::AbstractArray{<:Real})
     return reduce(lcm, abc)
 end
 
+# The only magnitude that can overflow the promoted type is abs(typemin).
+# Keep its bits until a later argument shrinks the gcd or widens the type.
+_gcd_step(a, b) = gcd(a, b)
+_gcd_step(a::BitInteger, b::Union{BitInteger,Bool}) = gcd(uabs(a), uabs(b)) % promote_typeof(a, b)
+
 function gcd(abc::AbstractArray{<:Integer})
-    a = zero(eltype(abc))
+    T = eltype(abc)
+    isconcretetype(T) && T <: BitInteger && return _gcd_magnitudes(T, abc)
+    # A union containing BigInt need not have a zero of its own. With Int it has.
+    big_union = abc isa Array && T isa Union && BigInt <: T
+    if big_union && !(Int <: T) && _magnitude_type(abc) === BigInt
+        T = BigInt
+    end
+    a = zero(T)
     for b in abc
-        a = gcd(a, b)
+        a = _gcd_step(a, b)
         if a == 1
             return a
         end
     end
-    return a
+    big_union && a isa BitSigned && a == typemin(a) && return -big(a)
+    return a isa BitSigned ? checked_abs(a) : a
 end
 
 _gcdx_update(s0::T, q::T, s1::T) where {T<:Unsigned} = s0 -% q *% s1
@@ -261,6 +381,9 @@ end
 gcdx(a::Real, b::Real) = gcdx(promote(a,b)...)
 gcdx(a::T, b::T) where T<:Real = throw(MethodError(gcdx, (a,b)))
 gcdx(a::Real) = (gcd(a), signbit(a) ? -one(a) : one(a))
+_gcdx_mul(a,b) = a*b
+_gcdx_mul(a::BitSigned, b::BitSigned) = checked_mul(a,b)
+
 function gcdx(a::Real, b::Real, cs::Real...)
     # a solution to the 3-arg `gcdx(a,b,c)` problem, `u*a + v*b + w*c = gcd(a,b,c)`, can be
     # obtained from the 2-arg problem in three steps:
@@ -268,14 +391,40 @@ function gcdx(a::Real, b::Real, cs::Real...)
     #   2. `gcdx(d′,c)`: solve `x*gcd(a,b) + yc = gcd(gcd(a,b),c) = gcd(a,b,c)` for `(x,y)`
     #   3. return `d = gcd(a,b,c)`, `u = i*x`, `v = j*x`, and `w = y`
     # the N-arg solution proceeds similarly by recursion
-    d, i, j = gcdx(a, b)
+    # A coefficient computed modulo a narrow width cannot be widened later.
+    if a isa BitInteger && b isa BitInteger && all(x -> x isa Union{BitInteger,BigInt}, cs)
+        T = promote_typeof(a, b, cs...)
+        if T !== promote_typeof(a, b)
+            a = a isa Signed ? signed(T)(a) : T(a)
+            b = b isa Signed ? signed(T)(b) : T(b)
+        end
+    elseif all(x -> x isa BitInteger || (x isa Rational && x.num isa BitInteger), (a, b, cs...))
+        R = promote_typeof(a, b, cs...)
+        if R <: Rational && (typeof(numerator(one(R))) <: BitSigned ||
+                             all(x -> numerator(x) isa Unsigned, (a, b, cs...)))
+            a, b = R(a), R(b)
+        end
+    end
+    a′, b′ = a isa BitSigned && b isa BitSigned ? promote(a, b) : (a, b)
+    if !isempty(cs) && a′ isa BitSigned && b′ isa BitSigned && (iszero(a′) || a′ == typemin(a′)) &&
+            (iszero(b′) || b′ == typemin(b′)) && !(iszero(a′) && iszero(b′))
+        # The divisor of the first two is `-typemin`, which has no signed value. Up to the sign
+        # it is one of them, and the other arguments decide if the result has a value.
+        d, i, j = typemin(a′), oftype(a′, iszero(b′)), oftype(a′, !iszero(b′))
+    else
+        d, i, j = gcdx(a, b)
+    end
     d′, x, ys... = gcdx(d, cs...)
-    return d′, i*x, j*x, ys...
+    return d′, _gcdx_mul(i,x), _gcdx_mul(j,x), ys...
 end
 
 function gcdx(a::Signed, b::Unsigned)
     R = promote_typeof(a, b)
-    d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
+    if _is_builtin_integer(a) && _is_builtin_integer(b)
+        d, u, v = gcdx(_promote_mixed_signs(a, b)...)
+    else
+        d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
+    end
     flip_typemin = isnegative(a) & (R <: Signed)
     d, flipsign(u, a -% oftype(a, flip_typemin)), v
 end
@@ -586,6 +735,8 @@ end
 # optimization: promote the modulus m to BigInt only once (cf. widemul in generic powermod above)
 powermod(x::Integer, p::Integer, m::Union{Int128,UInt128}) = oftype(m, powermod(x, p, big(m)))
 
+_nextpow2(x::Bool) = x
+_prevpow2(x::Bool) = x
 _nextpow2(x::Unsigned) = oneunit(x)<<(top_set_bit(x-oneunit(x)))
 _nextpow2(x::Integer) = reinterpret(typeof(x),x < 0 ? -_nextpow2(unsigned(-x)) : _nextpow2(unsigned(x)))
 _prevpow2(x::Unsigned) = one(x) << unsigned(top_set_bit(x)-1)
@@ -623,6 +774,28 @@ ispow2(x::Number) = isreal(x) && ispow2(real(x))
 
 ispow2(x::Integer) = x > 0 && count_ones(x) == 1
 
+_needs_big_power(a, x) = (a isa BitInteger || a isa BigInt) &&
+    ((a isa BigInt && x isa BitInteger) || (x isa Union{BigInt,BigFloat,Rational{BigInt}} && isfinite(x)))
+
+function _big_power_below(a, x)
+    y = floor(BigInt, x)
+    if a <= typemax(UInt128)
+        # A machine base keeps ndigits independent of BigFloat precision.
+        return big(a)^(ndigits(y, base=UInt128(a)) - 1)
+    end
+    # For larger bases, bracket the exponent by bit lengths, then bisect.
+    lo, hi = 0, div(top_set_bit(y) - 1, top_set_bit(a) - 1) + 1
+    while hi - lo > 1
+        mid = lo + div(hi - lo, 2)
+        if a^mid <= y
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    return a^lo
+end
+
 """
     nextpow(a, x)
 
@@ -651,10 +824,32 @@ function nextpow(a::Real, x::Real)
     # Special case fast path for x::Integer, a == 2.
     # This is a very common case. Constant prop will make sure that a call site
     # specified as `nextpow(2, x)` will get this special case inlined.
-    a == 2 && isa(x, Integer) && return _nextpow2(x)
+    if a == 2 && isa(x, Integer)
+        p = _nextpow2(x)
+        # The next power has one set bit. A lost bit gives zero or the sign bit.
+        x isa BitInteger && _is_builtin_real(a) && p <= 0 &&
+            throw(OverflowError("result is beyond the range of the type of the argument"))
+        return p
+    end
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     x <= 1 && return one(a)
+    if _needs_big_power(a, x)
+        p = _big_power_below(a, x)
+        return p < x ? p*a : p
+    end
     n = ceil(Integer,log(a, x))
+    if a isa BitInteger && n isa BitInteger && _is_builtin_real(x)
+        x > typemax(a) &&
+            throw(DomainError(x,"argument is beyond the range of type of the base"))
+        # A wrapped power can exceed both the preceding power and x. Check
+        # the products themselves, including the correction for a rounded log.
+        p = checked_pow(a, max(0, n-1))
+        # A positive power at least doubles or checked multiplication throws.
+        @assume_effects :terminates_locally while p < x
+            p = checked_mul(p, a)
+        end
+        return p
+    end
     # round-off error of log can go either direction, so need some checks
     p = a^(n-1)
     hastypemax(typeof(p)) && x > typemax(p) &&
@@ -696,7 +891,28 @@ function prevpow(a::T, x::Real) where T <: Real
     # See comment in nextpow() for a == special case.
     a == 2 && isa(x, Integer) && return _prevpow2(x)
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
+    # The ambient BigFloat precision can lose many whole exponents.
+    if _needs_big_power(a, x)
+        return _big_power_below(a, x)
+    end
     n = floor(Integer,log(a, x))
+    if a isa BitInteger && n isa BitInteger && _is_builtin_real(x)
+        x > typemax(a) &&
+            throw(DomainError(x,"argument is beyond the range of type of the base"))
+        if x isa BitInteger && ispow2(a)
+            bits = trailing_zeros(a)
+            return one(a) << (div(top_set_bit(x)-1, bits) * bits)
+        end
+        # The logarithm can round up to the exponent of an unrepresentable
+        # power. Start one power lower and check each correction.
+        p = a^max(0, n-1)
+        # Every accepted correction increases a bounded machine integer.
+        @assume_effects :terminates_locally while true
+            q, overflow = mul_with_overflow(p, a)
+            (overflow || q <= p || q > x) && return p
+            p = q
+        end
+    end
     # round-off error of log can go either direction, so need some checks
     p = a^n
     hastypemax(typeof(p)) && x > typemax(p) &&
@@ -747,7 +963,8 @@ function ndigits0znb(x::Integer, b::Integer)
     d = 0
     if x isa Unsigned
         d += (x != 0)::Bool
-        x = -signed(fld(x, -b))
+        magnitude = x isa BitUnsigned && b isa BitSigned && b == typemin(b) ? uabs(b) : -b
+        x = -signed(fld(x, magnitude))
     end
     # precondition: b < -1 && !(typeof(x) <: Unsigned)
     while x != 0
@@ -765,6 +982,16 @@ function ndigits0zpb(x::Integer, b::Integer)
     @constprop :aggressive
     # precondition: b > 1
     x == 0 && return 0
+    if _is_builtin_integer(x) && _is_builtin_integer(b) && b > typemax(Int)
+        x = uabs(x)
+        # Count by division when even the first power does not fit in Int.
+        d = 1
+        while x >= b
+            x = div(x, b)
+            d += 1
+        end
+        return d
+    end
     b = Int(b)
     x = abs(x)
     if x isa Base.BitInteger
@@ -1247,9 +1474,18 @@ julia> digits!([2, 2, 2, 2, 2, 2], 10, base = 2)
 ```
 """
 function digits!(a::AbstractVector{T}, n::Integer; base::Integer = 10) where T<:Integer
-    2 <= abs(base) || throw(DomainError(base, "base must be ≥ 2 or ≤ -2"))
-    hastypemax(T) && abs(base) - 1 > typemax(T) &&
-        throw(ArgumentError(LazyString("type ", T, " too small for base ", base)))
+    minbase = base isa BitSigned && base == typemin(base) && _is_builtin_integer(n) &&
+        T <: Union{BitInteger,Bool,BigInt}
+    if minbase
+        magnitude = uabs(base)
+        2 <= magnitude || throw(DomainError(base, "base must be ≥ 2 or ≤ -2"))
+        hastypemax(T) && magnitude - 1 > typemax(T) &&
+            throw(ArgumentError(LazyString("type ", T, " too small for base ", base)))
+    else
+        2 <= abs(base) || throw(DomainError(base, "base must be ≥ 2 or ≤ -2"))
+        hastypemax(T) && abs(base) - 1 > typemax(T) &&
+            throw(ArgumentError(LazyString("type ", T, " too small for base ", base)))
+    end
     isempty(a) && return a
 
     if base > 0
@@ -1265,6 +1501,23 @@ function digits!(a::AbstractVector{T}, n::Integer; base::Integer = 10) where T<:
                 n, d = divrem(n, base)
                 a[i] = d
             end
+        end
+    elseif minbase
+        # Take the first digit separately so the quotient type is stable in the loop.
+        if n isa Unsigned
+            # Divide once so the quotient fits in its signed type.
+            n, d = fldmod(n, magnitude)
+            n = -signed(n)
+        else
+            # A signed input may not convert to the unsigned type of magnitude.
+            n, d = divrem(n, base, RoundUp)
+        end
+        a[firstindex(a)] = d
+        # Rounding the quotient up gives a nonnegative remainder for
+        # a negative base, without having to negate typemin.
+        for i in firstindex(a)+1:lastindex(a)
+            n, d = divrem(n, base, RoundUp)
+            a[i] = d
         end
     else
         # manually peel one loop iteration for type stability

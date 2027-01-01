@@ -231,7 +231,7 @@ function hash(x::Real, h::UInt)
                 # num*2^pow modulo 2^64. It is exact when the value fits in Int64 or UInt64.
                 if pow <= 64 - x_signbit - num_sig_dig
                     unum = (num >> num_z) % UInt64
-                    return hash(ifelse(den_signbit, -unum, unum) << Int(pow), h)
+                    return hash(ifelse(den_signbit, -%(unum), unum) << Int(pow), h)
                 end
             end # typemin(Int64) handled by Float64 case
             # 2^1024 is the maximum Float64 so if the power is greater, not a Float64

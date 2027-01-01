@@ -83,8 +83,8 @@ julia> supertype(Vector)
 DenseVector (alias for DenseArray{T, 1} where T)
 ```
 """
-supertype(T::DataType) = (@_total_meta; T.super)
-supertype(T::UnionAll) = (@_foldable_meta; UnionAll(T.var, supertype(T.body)))
+supertype(T::DataType) = (@_total_meta; getfield(T, :super))
+supertype(T::UnionAll) = (@_foldable_meta; UnionAll(getfield(T, :var), supertype(getfield(T, :body))))
 # `TypeEgal{T}` (instance `T` by egality) refines `Type{T}`, which sits directly below `AnyType`
 supertype(::TypeEq) = Core.AnyType
 supertype(T::Core.TypeEgal) = Type{type_parameter(T)}
@@ -691,11 +691,17 @@ julia> inv(A) * x
  -7.0
 ```
 """
-\(x,y) = adjoint(adjoint(y)/adjoint(x))
+\(x,y) = _ldiv(x, y)
+_ldiv(x, y) = adjoint(adjoint(y)/adjoint(x))
 
 # Core <<, >>, and >>> take either Int or UInt as second arg. Signed shift
 # counts can shift in either direction, and are translated here to unsigned
 # counts. Integer datatypes only need to implement the unsigned version.
+
+# What is left when the count doesn't fit in a machine word: `n` is the zero to shift by.
+# A number of fixed width has lost all its bits by then; `BigInt` has methods of its own.
+_shift_far_left(x::Integer, n) = zero(x) << n
+_shift_far_right_unsigned(x::Integer) = zero(x) >>> 0
 
 """
     <<(x, n)
@@ -720,7 +726,8 @@ See also [`>>`](@ref), [`>>>`](@ref), [`exp2`](@ref), [`ldexp`](@ref).
 function <<(x::Integer, c::Integer)
     @inline
     typemin(Int) <= c <= typemax(Int) && return x << (c % Int)
-    (x >= 0 || c >= 0) && return zero(x) << 0  # for type stability
+    c >= 0 && return _shift_far_left(x, 0)
+    x >= 0 && return zero(x) << 0  # for type stability
     oftype(x, -1)
 end
 function <<(x::Integer, c::Unsigned)
@@ -728,7 +735,7 @@ function <<(x::Integer, c::Unsigned)
     if c isa UInt
         throw(MethodError(<<, (x, c)))
     end
-    c <= typemax(UInt) ? x << (c % UInt) : zero(x) << UInt(0)
+    c <= typemax(UInt) ? x << (c % UInt) : _shift_far_left(x, UInt(0))
 end
 <<(x::Integer, c::Int) = c >= 0 ? x << unsigned(c) : x >> unsigned(-c)
 
@@ -768,7 +775,8 @@ function >>(x::Integer, c::Integer)
         throw(MethodError(>>, (x, c)))
     end
     typemin(Int) <= c <= typemax(Int) && return x >> (c % Int)
-    (x >= 0 || c < 0) && return zero(x) >> 0
+    c < 0 && return _shift_far_left(x, 0)
+    x >= 0 && return zero(x) >> 0
     oftype(x, -1)
 end
 >>(x::Integer, c::Int) = c >= 0 ? x >> unsigned(c) : x << unsigned(-c)
@@ -802,14 +810,15 @@ See also [`>>`](@ref), [`<<`](@ref).
 """
 function >>>(x::Integer, c::Integer)
     @inline
-    typemin(Int) <= c <= typemax(Int) ? x >>> (c % Int) : zero(x) >>> 0
+    typemin(Int) <= c <= typemax(Int) && return x >>> (c % Int)
+    c < 0 ? _shift_far_left(x, 0) : _shift_far_right_unsigned(x)
 end
 function >>>(x::Integer, c::Unsigned)
     @inline
     if c isa UInt
         throw(MethodError(>>>, (x, c)))
     end
-    c <= typemax(UInt) ? x >>> (c % UInt) : zero(x) >>> 0
+    c <= typemax(UInt) ? x >>> (c % UInt) : _shift_far_right_unsigned(x)
 end
 >>>(x::Integer, c::Int) = c >= 0 ? x >>> unsigned(c) : x << unsigned(-c)
 
@@ -935,6 +944,8 @@ Legacy spelling of `cldmod1(x, y)` for integers of the same type.
 See also [`cldmod1`](@ref).
 """
 fldmod1(x, y) = (fld1(x, y), mod1(x, y))
+# Preserve the promoted pair for the legacy mixed-type operation.
+fldmod1(x::BitUnsigned, y::BitSigned) = fldmod1(promote(x, y)...)
 
 """
     widen(x)

@@ -113,8 +113,95 @@ function _round_step(x, step, r::RoundingMode)
     return y
 end
 
+function _round_step_float(x, step, r::RoundingMode)
+    q = x / step
+    if iszero(q)
+        # The division can underflow even for a finite step. Directed
+        # rounding still needs the sign of the original nonzero input.
+        if !iszero(x) && (r === RoundFromZero || (r === RoundUp && x > 0) ||
+                          (r === RoundDown && x < 0))
+            return copysign(step, x)
+        end
+        return copysign(zero(x), x)
+    end
+    return round(q, r) * step
+end
+
+# `round(x, r; digits=n, base=b)`, with the exact value of the power b^|n|. Its rounded value has
+# other errors than in Julia 1.14.0-rc2, and there they often cancelled in the last step.
+@noinline function _round_digits_exact(x::Float64, r::RoundingMode, n::Int, b::Float64)
+    p, hi, lo = _round_power(b, abs(n))
+    if n >= 0 && !isfinite(p)
+        return _round_invstepsqrt(x, iseven(n) ? _round_power(b, n >> 1)[1] : b^(n / 2), r)
+    elseif iszero(lo)
+        return n >= 0 ? _round_invstep(x, p, r) : _round_step_float(x, p, r)
+    end
+    return n >= 0 ? _round_invstep(x, p, hi, lo, r) : _round_step_float(x, p, hi, lo, r)
+end
+
+# b^n as Julia 1.14.0-rc2 rounds it, and as a sum hi + lo that is exact to about 100 bits
+@inline function _round_power(b::Float64, n::Int)
+    x, y, err = Math._pow_parts(b, 0.0, n)
+    p, e = two_mul(x, y)
+    isfinite(p) && isfinite(err) || return p, p, 0.0
+    hi = fma(x, y, err)
+    return p + err, hi, (p - hi) + (e + err)
+end
+
+# The integer to which the quotient q + qlo is rounded, as a sum. With less than 50 bits before the
+# point it is that of the rounded quotient p, so `round(1.15e-25, digits=26)` is 1.2e-25, like
+# `round(1.15, digits=1)` is 1.2. With more, p is too coarse to decide.
+@inline function _round_quotient(p, q, qlo, r)
+    abs(q) < 0x1p49 && return round(p, r), 0.0
+    # a multiple of 4 between zero and q, so that the rest has the sign of q
+    m = 4 * trunc(q / 4) - copysign(4.0, q)
+    return m, round((q - m) + qlo, r)
+end
+
+# (m + mlo) / (hi + lo)
+@inline function _div_corrected(m, mlo, hi, lo)
+    y = m / hi
+    return y + (fma(-y, hi, m) + (mlo - y * lo)) / hi
+end
+
+function _round_invstep(x::Float64, invstep, hi, lo, r::RoundingMode)
+    q, qlo = two_mul(x, hi)
+    0x1p55 <= abs(q) && return x # more digits than x has
+    m, mlo = _round_quotient(x * invstep, q, muladd(x, lo, qlo), r)
+    y = m / hi
+    isfinite(y) || return x
+    iszero(m) && return y
+    if floatmin(Float64) <= abs(y) < 0x1p-900
+        # a correction by half a unit in the last place would be rounded itself here
+        return _div_corrected(m * 0x1p100, mlo * 0x1p100, hi, lo) * 0x1p-100
+    end
+    return _div_corrected(m, mlo, hi, lo)
+end
+
+function _round_step_float(x::Float64, step, hi, lo, r::RoundingMode)
+    q = x / hi
+    iszero(q) && return _round_step_float(x, hi, r)
+    0x1p55 <= abs(q) && return x
+    qlo = (fma(-q, hi, x) - q * lo) / hi
+    m, mlo = _round_quotient(x / step, q, qlo, r)
+    return iszero(m) ? m * hi : fma(m, hi, muladd(m, lo, mlo * hi))
+end
+
+# `y`, unless it overflowed: beside `floatmax` the last product can, while the rounded number still fits
+function _round_top(y, x, r::RoundingMode, digits, base)
+    (isfinite(y) || !isfinite(x) || digits >= 0) && return y
+    (r === RoundFromZero || r === (x > 0 ? RoundUp : RoundDown)) && return y
+    isfinite(oftype(x, base)^uabs(digits)) || return y
+    step = big(base)^uabs(digits)
+    return oftype(x, div(BigInt(x), step, r) * step)
+end
+
 function _round_digits(x, r::RoundingMode, digits::Integer, base)
     fx = float(x)
+    if fx isa Float64 && _is_builtin_integer(digits) && _is_builtin_integer(base) &&
+            _is_builtin_real(x) && (3 < digits <= 1024 || -1024 <= digits < -3)
+        return _round_top(_round_digits_exact(fx, r, Int(digits), Float64(base)), fx, r, digits, base)
+    end
     if digits >= 0
         invstep = oftype(fx, base)^digits
         if isfinite(invstep)
@@ -123,6 +210,9 @@ function _round_digits(x, r::RoundingMode, digits::Integer, base)
             invstepsqrt = oftype(fx, base)^oftype(fx, digits/2)
             return _round_invstepsqrt(fx, invstepsqrt, r)
         end
+    elseif _is_builtin_integer(digits) && _is_builtin_integer(base) && _is_builtin_real(x)
+        step = oftype(fx, base)^uabs(digits)
+        return _round_top(_round_step_float(fx, step, r), fx, r, digits, base)
     else
         step = oftype(fx, base)^-digits
         return _round_step(fx, step, r)
@@ -144,7 +234,13 @@ hidigit(x::Real, base) = hidigit(float(x), base)
 
 function _round_sigdigits(x, r::RoundingMode, sigdigits::Integer, base)
     h = hidigit(x, base)
-    _round_digits(x, r, sigdigits-h, base)
+    if !(_is_builtin_integer(sigdigits) && _is_builtin_integer(base) && _is_builtin_real(x))
+        return _round_digits(x, r, sigdigits-h, base)
+    end
+    # The position can be negative even for unsigned sigdigits. Keep the
+    # subtraction signed and wide enough for either extreme of Int.
+    digits = clamp(widen(clamp(sigdigits, Int)) - h, Int)
+    _round_digits(x, r, digits, base)
 end
 
 # C-style round

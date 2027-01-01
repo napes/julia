@@ -842,6 +842,11 @@ end
     @test  !isless(   0,-0.0)
 
     @test isless(-0.0, 0.0f0)
+    for a in (-0.0, -0.0f0), b in (0//1, big(0)//1, 0.0, 0)
+        @test cmp(a,b) == cmp(isless,a,b) == -cmp(b,a) == -1
+        @test a == b && a <= b && b <= a && !(a < b) && !(b < a)
+    end
+    @test isequal(sign(big(-0.0)), big(-0.0))
     @test cmp(isless, -0.0, 0.0f0) == -1
     @test cmp(isless, 0.0, -0.0f0) == 1
     @test cmp(isless, NaN, 1) == 1
@@ -1224,8 +1229,104 @@ end
     @test !(2646693125139304345//842468587426513207 > pi)
     @test 2646693125139304345//842468587426513207 != pi
 
+    # the current precision of `BigFloat` makes no difference, unless the integers have any size
+    for p in (2, 20, 256, 1000)
+        at(f, args...) = setprecision(() -> Base.invokelatest(f, args...), BigFloat, p)
+        @test at(rationalize, Int, pi) === 2646693125139304345//842468587426513207
+        @test at(<, 25//8, pi)
+        @test !at(<, 11//4, ℯ)
+        @test at(rationalize, Int128, pi) === 60728338969805745700507212595448411044//19330430665609526556707216376512714945
+    end
+    @test setprecision(() -> rationalize(BigInt, pi), BigFloat, 64) != rationalize(BigInt, pi)
+    # The tolerance, even when supplied at a different precision, separates
+    # the cases just below and above the error of 2//1.
+    setprecision(BigFloat, 1024) do
+        err = big(ℯ) - 2
+        delta = ldexp(big(1.0), -600)
+        for p in (32, 1024), F in (BigFloat, Rational{BigInt})
+            lo, hi = F(err - delta), F(err + delta)
+            setprecision(BigFloat, p) do
+                @test rationalize(Int, ℯ; tol=lo) === 3//1
+                @test rationalize(Int, ℯ; tol=hi) === 2//1
+                @test rationalize(UInt128, ℯ; tol=lo) === Rational{UInt128}(3)
+            end
+        end
+    end
+    @test Core.Compiler.is_foldable(Base.infer_effects(<, (Rational{Int}, typeof(pi))))
+    for tol in (0, 0x01, false, 0.1, 0.1f0, 1//10)
+        @test Core.Compiler.is_foldable(Base.infer_effects(tol -> rationalize(Int, pi; tol), (typeof(tol),)))
+    end
+    @test Base.infer_return_type(() -> Val(rationalize(Int, pi; tol=0.1))) === Val{16//5}
+
     @test sqrt(2) == 1.4142135623730951
 end
+
+# a tolerance is converted by its own type's method, which can have effects and read globals
+struct GlobalTolerance <: Real end
+const tolerance_calls = Ref(0)
+global_tolerance::Float64 = 0.1
+Base.:<(::GlobalTolerance, ::Int) = false
+Base.BigFloat(::GlobalTolerance; precision=256) = (tolerance_calls[] += 1; BigFloat(global_tolerance))
+tolerance_unused() = (rationalize(Int, pi; tol=GlobalTolerance()); nothing)
+tolerance_constant() = rationalize(Int, pi; tol=GlobalTolerance())
+tolerance_unused() # compiled, and perhaps evaluated by the compiler
+let n = tolerance_calls[]
+    tolerance_unused()
+    @test tolerance_calls[] == n + 1
+    @test tolerance_constant() === 16//5
+    global global_tolerance = 0.001
+    @test tolerance_constant() === 201//64
+end
+
+# and so is the numerator, for an integer type of the program's own
+struct CountedInteger <: Integer
+    n::Int8
+end
+const counted_calls = Ref(0)
+Base.rationalize(::Type{CountedInteger}, x::BigFloat; tol=0) =
+    (counted_calls[] += 1; Rational{CountedInteger}(rationalize(Int8, x; tol)))
+Base.BigFloat(q::Rational{CountedInteger}) = BigFloat(numerator(q).n // denominator(q).n)
+counted_unused() = (Rational{CountedInteger}(pi); nothing)
+counted_unused() # compiled, and perhaps evaluated by the compiler
+let n = counted_calls[]
+    counted_unused()
+    @test counted_calls[] == n + 1
+end
+@test Core.Compiler.is_foldable(Base.infer_effects(Rational{Int}, (typeof(pi),)))
+@test Base.infer_return_type(() -> Val(Rational{Int}(pi))) === Val{Rational{Int}(pi)}
+
+# an irrational type as packages define them, with two equal values
+struct TwoPi <: AbstractIrrational end
+Base.:(==)(::TwoPi, ::TwoPi) = true
+Base.:(<)(::TwoPi, ::TwoPi) = false
+
+Base.@irrational aboveone 1 + ldexp(big(π), -600)
+Base.@irrational belowone 1 - ldexp(big(π), -600)
+@testset "extra precision for user-defined irrational constants" begin
+    for p in (1024, 2048)
+        setprecision(BigFloat, p) do
+            for T in (Int8, Int, UInt128)
+                q = one(T) // one(T)
+                @test belowone < q < aboveone
+                @test !(aboveone < q) && !(q < belowone)
+                @test cmp(q, aboveone) == -1
+                @test cmp(q, belowone) == 1
+            end
+        end
+    end
+end
+@testset "cmp with irrationals" begin
+    for x in (π, ℯ), y in (NaN, NaN32, NaN16, big(NaN))
+        # NaN is neither less nor greater by `<`, and is the greatest by `isless`
+        @test cmp(x, y) == -1
+        @test cmp(y, x) == 1
+        @test cmp(<, x, y) == 0
+        @test cmp(<, y, x) == 0
+    end
+    @test cmp(TwoPi(), TwoPi()) == 0
+    @test cmp(<, TwoPi(), TwoPi()) == 0
+end
+
 Base.@irrational i46051 4863.185427757 1548big(pi)
 @testset "Irrational printing" begin
     @test sprint(show, "text/plain", π) == "π = 3.1415926535897..."
@@ -2220,6 +2321,14 @@ end
         @test nextpow(2, T(42)) === T(64)
         @test prevpow(2, T(42)) === T(32)
     end
+    for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128)
+        p = prevpow(2, typemax(T)) # the largest power of two
+        @test nextpow(2, p) === p
+        @test nextpow(2, p - one(T)) === p
+        @test_throws OverflowError nextpow(2, p + one(T))
+        @test_throws OverflowError nextpow(2, typemax(T))
+    end
+    @test nextprod((2, 5), typemax(Int) ÷ 2 + 2) > typemax(Int) ÷ 2 + 1 # did not end
     for T in (Float16, Float32, Float64)
         @test prevpow(2, prevfloat(T(1024.0))) == T(512.0)
         @test nextpow(2, nextfloat(T(1024.0))) == T(2048.0)
@@ -2248,7 +2357,44 @@ end
     @test_throws DomainError nextpow(2,0)
     @test_throws DomainError prevpow(2,0)
 end
+struct ProductFactor <: Integer
+    n::Int
+end
+Base.promote_rule(::Type{ProductFactor}, ::Type{Int}) = Int
+Base.convert(::Type{Int}, f::ProductFactor) = f.n
+
+struct MappedPrimes <: AbstractVector{Int} end
+Base.size(::MappedPrimes) = (1,)
+Base.map(f, ::MappedPrimes) = [f(2)]
+@test nextprod(MappedPrimes(), 7) == 8
+
+struct ProductTarget <: Real
+    v::Int
+end
+Base.:<(a::Int, b::ProductTarget) = a < b.v
+Base.:<=(a::ProductTarget, b::Int) = a.v <= b
+Base.log(a::Int, b::ProductTarget) = log(a, b.v)
+
+struct WideFactor <: Integer
+    n::Int128
+end
+Base.promote_rule(::Type{WideFactor}, ::Type{Int}) = Int128
+Base.promote_rule(::Type{WideFactor}, ::Type{Int128}) = Int128
+Base.convert(::Type{Int128}, x::WideFactor) = x.n
+
+@test nextprod((2,), ProductTarget(7)) == 8
+@test nextprod((WideFactor(2), 3), 5) == 6
+
 @testset "nextprod" begin
+    @test nextprod((ProductFactor(2),), 5) == 8
+    @test nextprod((ProductFactor(2), typemax(Int)), 5) == 8
+    @test nextprod((2, 3), Int8(65)) == 72
+    k = 2div(typemax(widen(Int)), 3) + 3
+    @test nextprod((2, k, 3), 5) == 6
+    @test nextprod((2, big(2)^200, 3), 5) == 6
+    @test nextprod((Int8(7), Int8(2)), 100) == 112
+    n = 1 << (Sys.WORD_SIZE - 2)
+    @test nextprod((2, 5), n+1) == minimum(big(2)^i * big(5)^j for i in 0:Sys.WORD_SIZE, j in 0:Sys.WORD_SIZE if big(2)^i * big(5)^j > n)
     @test_throws ArgumentError nextprod([2,3,5],Int128(typemax(Int))+1)
     @test nextprod([2,3,5],30) == nextprod((2,3,5),30) == 30
     @test nextprod([2,3,5],33) == 36
@@ -2791,6 +2937,113 @@ end
 
 @test !isempty(complex(1,2))
 
+struct ModFloat <: AbstractFloat
+    v::Float64
+end
+Base.mod(x::ModFloat, y::Int) = mod(x.v, y)
+
+struct ModDivisor <: Integer
+    n::Int
+end
+Base.:-(y::ModDivisor) = ModDivisor(-y.n)
+Base.mod(x::Int, y::ModDivisor) = mod(x, y.n)
+
+@test rem(ModFloat(5.0), 3, RoundUp) === -1.0
+@test rem(5, ModDivisor(3), RoundUp) === -1
+struct SignOnly <: Signed
+    n::Int
+end
+Base.signbit(x::SignOnly) = signbit(x.n)
+Base.mod(x::SignOnly, y::UInt8) = mod(x.n, y)
+Base.promote_rule(::Type{SignOnly}, ::Type{UInt8}) = Int
+@test rem(SignOnly(-4), UInt8(3), RoundFromZero) == 2
+
+
+@testset "rem by an integer with RoundUp and RoundFromZero" begin
+    # provisional, crutcher/verne#2851, after a proposal of triage on JuliaLang/julia#39318
+    @test rem(0x04, 0x03, RoundUp) === Int8(-2)
+    @test rem(0x04, 0x03, RoundFromZero) === Int8(-2)
+    @test rem(4, UInt(3), RoundUp) === -2
+    @test_throws InexactError rem(0x01, 0xff, RoundUp) # -254
+    @test_throws InexactError rem(0x01, 0xff, RoundFromZero)
+    @test rem(0xff, 0xff, RoundUp) === Int8(0)
+    @test rem(0x7f, 0xff, RoundUp) === typemin(Int8)
+    @test_throws DivideError rem(0x01, 0x00, RoundUp)
+    @test rem(4, 0x03, RoundUp) === rem(4, 0x03, RoundFromZero) === -2
+    @test @inferred(rem(-4, 0x03, RoundFromZero)) === 2
+    @test rem(-2, typemax(UInt), RoundFromZero) === typemax(UInt) - 2
+    @test rem(0x04, 3, RoundUp) === -2
+    @test rem(5, typemin(Int), RoundUp) === 5
+    @test rem(-5, typemin(Int), RoundUp) === typemax(Int) - 4
+    @test rem(typemin(Int), -1, RoundUp) === 0
+    @test rem(true, true, RoundUp) === 0
+    @test rem(4.0, 0x03, RoundUp) === -2.0
+    @test rem(4.0f0, 0x03, RoundFromZero) === -2.0f0
+    @test rem(4.0, typemin(Int), RoundUp) === 4.0
+    @test rem(big(4.0), 0x03, RoundUp) == -2
+    @test rem(4//3, 0x03, RoundUp) === -5//3
+    @test @inferred(rem(0//1, UInt(1), RoundUp)) === UInt(0)//UInt(1)
+    for T in (UInt8, UInt64, UInt128)
+        m = typemax(T)
+        z = zero(T)//one(T)
+        @test rem(m//one(T), m, RoundUp) === z
+        @test rem(m//one(T), true, RoundUp) === (sizeof(T) < sizeof(Int) ? 0//1 : z)
+        @test rem(m//one(T), T(3), RoundFromZero) === z
+        n = typemin(signed(T))
+        @test rem(n//one(n), unsigned(n), RoundUp) === z
+        @test_throws DivideError rem(z, zero(T), RoundUp)
+    end
+    for T in (UInt8, UInt16, UInt32, Int8, Int16, Int32)
+        sizeof(T) >= sizeof(Int) && continue
+        x = one(T) // T(2)
+        @test @inferred(rem(x, true, RoundUp)) === -1//2
+        @test rem(x, true, RoundFromZero) === -1//2
+        @test_throws DivideError rem(x, false, RoundUp)
+    end
+    @test rem(0//1, typemin(Int), RoundUp) === 0//1
+    @test rem(-1//1, typemin(Int), RoundUp) === typemax(Int)//1
+    @test rem(1//2, typemin(Int), RoundUp) === 1//2
+    @test rem(0x01//0x02, typemin(Int8), RoundUp) === 0x01//0x02
+    @test rem(-1//2, typemin(Int8), RoundFromZero) === 255//2
+    @test_throws InexactError rem(-1//2, typemin(Int), RoundUp)
+    let m = typemin(Int128), x = Int128(-1)//2
+        @test rem(x, typemin(Int), RoundUp) === (-Int128(typemin(Int))*2 - 1)//2
+        @test rem(m//1, m, RoundUp) === Int128(0)//1
+        @test rem(-x, m, RoundUp) === -x
+        @test_throws InexactError rem(x, m, RoundUp)
+        effects = Base.infer_effects(rem, (Rational{Int128}, Int, typeof(RoundUp)))
+        @test Core.Compiler.is_consistent(effects)
+        @test Core.Compiler.is_terminates(effects)
+    end
+    @test_throws DivideError rem(0//1, 0, RoundUp)
+    @test rem(pi, 0x03, RoundUp) === mod(Float64(pi), -3.0)
+    @test divrem(4.0, 0x03, RoundUp) === (2.0, -2.0)
+    @test_throws OverflowError rem(0x04//0x03, 0x03, RoundUp) # -5//3
+    @test rem(0x04//0x03, Int8(-3), RoundUp) === 0x04//0x03
+    @test rem(0x05//0x01, Int8(-3), RoundUp) === 0x02//0x01
+    for r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === (Int(x) - Int(y) * div(Int(x), Int(y), r)) % Int8
+                  for x in typemin(Int8):typemax(Int8), y in typemin(Int8):Int8(17):typemax(Int8) if !iszero(y))
+    end
+    # provisional, crutcher/verne#2851, after a proposal of triage on JuliaLang/julia#39318
+    @testset "$X and $Y, $r" for (X, Y) in ((UInt8, UInt8), (Int8, UInt8), (UInt8, Int8), (Bool, UInt8)),
+            r in (RoundUp, RoundFromZero, RoundNearest, RoundNearestTiesAway, RoundNearestTiesUp)
+        @test all(Iterators.product(typemin(X):typemax(X), typemin(Y):Y(5):typemax(Y))) do (x, y)
+            iszero(y) && return true
+            q = div(Int(x), Int(y), r)
+            m = Int(x) - Int(y) * q
+            if r === RoundFromZero && x < 0 && Y === UInt8 # not negative, as `mod`
+                return rem(x, y, r) === UInt8(m) && divrem(x, y, r) === (div(x, y, r), UInt8(m))
+            end
+            m in typemin(Int8):typemax(Int8) || return try rem(x, y, r); false; catch e; e isa InexactError; end
+            return rem(x, y, r) === Int8(m) && divrem(x, y, r) === (div(x, y, r), Int8(m)) && div(x, y, r) % Int8 == q % Int8
+        end
+    end
+    for r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === divrem(x, y, r)[2]
+                  for x in typemin(Int16):Int16(99):typemax(Int16), y in 0x01:0xff)
+    end
+end
 @testset "rem $T rounded" for T in (Float16, Float32, Float64, BigFloat)
     @test rem(T(1), T(2), RoundToZero)  == 1
     @test rem(T(1), T(2), RoundNearest) == 1

@@ -24,11 +24,14 @@ typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_folda
 
 function _has_ancestor_typename(@nospecialize(a), name::Core.TypeName)
     @_foldable_meta
-    @_nothrow_meta
+    return _has_ancestor_typename_impl(a::DataType, name)
+end
+
+function _has_ancestor_typename_impl(@nospecialize(a::DataType), name::Core.TypeName)
+    @_foldable_meta
     @_nospecializeinfer_meta
-    a = a::DataType
     while true
-        a.name === name && return true
+        getfield(a, :name) === name && return true
         a === Any && return false
         a = supertype(a)::DataType
     end
@@ -51,13 +54,13 @@ function typejoin(@nospecialize(a), @nospecialize(b))
     elseif b <: a
         return a
     elseif isa(a, UnionAll)
-        return UnionAll(a.var, typejoin(a.body, b))
+        return UnionAll(getfield(a, :var), typejoin(getfield(a, :body), b))
     elseif isa(b, UnionAll)
-        return UnionAll(b.var, typejoin(a, b.body))
+        return UnionAll(getfield(b, :var), typejoin(a, getfield(b, :body)))
     elseif isa(a, Union)
-        return typejoin(typejoin(a.a, a.b), b)
+        return typejoin(typejoin(getfield(a, :a), getfield(a, :b)), b)
     elseif isa(b, Union)
-        return typejoin(a, typejoin(b.a, b.b))
+        return typejoin(a, typejoin(getfield(b, :a), getfield(b, :b)))
     elseif isTypeEgal(a) || isTypeEgal(b)
         a = isTypeEgal(a) ? typeof(type_parameter(a)) : a
         b = isTypeEgal(b) ? typeof(type_parameter(b)) : b
@@ -77,11 +80,11 @@ function typejoin(@nospecialize(a), @nospecialize(b))
     # a and b are DataTypes
     # We have to hide Constant info from inference, see #44390
     a, b = inferencebarrier(a)::DataType, inferencebarrier(b)::DataType
-    if a.name === Tuple.name
-        if !(b.name === Tuple.name)
+    if getfield(a, :name) === typename(Tuple)
+        if !(getfield(b, :name) === typename(Tuple))
             return Any
         end
-        ap, bp = a.parameters, b.parameters
+        ap, bp = getfield(a, :parameters), getfield(b, :parameters)
         lar = length(ap)
         lbr = length(bp)
         if lar == 0
@@ -122,31 +125,33 @@ function typejoin(@nospecialize(a), @nospecialize(b))
             c[i] = i == length(c) && (isvarargtype(ai) || isvarargtype(bi)) ? Vararg{ci} : ci
         end
         return Tuple{c...}
-    elseif b.name === Tuple.name
+    elseif getfield(b, :name) === typename(Tuple)
         return Any
     end
     while !(b === Any)
-        if _has_ancestor_typename(a, b.name)
-            while !(a.name === b.name)
+        bn = getfield(b, :name)
+        if _has_ancestor_typename(a, bn)
+            while !(getfield(a, :name) === bn)
                 a = supertype(a)::DataType
             end
-            aprimary = a.name.wrapper
+            aprimary = bn.wrapper
             # join on parameters
-            n = length(a.parameters)
+            ap, bp = getfield(a, :parameters), getfield(b, :parameters)
+            n = length(ap)
             if n == 0
                 return aprimary
             end
             vars = []
             for i = 1:n
-                ai, bi = a.parameters[i], b.parameters[i]
+                ai, bi = ap[i], bp[i]
                 if ai === bi || (isa(ai,Type) && isa(bi,Type) && ai <: bi && bi <: ai)
                     aprimary = aprimary{ai}
                 else
                     aprimary = aprimary::UnionAll
                     # pushfirst!(vars, aprimary.var)
                     _growbeg!(vars, 1)
-                    vars[1] = aprimary.var
-                    aprimary = aprimary.body
+                    vars[1] = getfield(aprimary, :var)
+                    aprimary = getfield(aprimary, :body)
                 end
             end
             for v in vars
@@ -170,8 +175,8 @@ function typesplit(@nospecialize(a), @nospecialize(b))
         return Bottom
     end
     if isa(a, Union)
-        return Union{typesplit(a.a, b),
-                     typesplit(a.b, b)}
+        return Union{typesplit(getfield(a, :a), b),
+                     typesplit(getfield(a, :b), b)}
     end
     return a
 end
@@ -206,18 +211,21 @@ _promote_typesubtract(@nospecialize(a)) =
     a >: Missing ? typesplit(a, Missing) :
     a
 
+# Return an upper bound on the `promote_typejoin` of `typeof(x)` over any values `x::T`
 function promote_typejoin_union(::Type{T}) where T
     if T === Union{}
         return Union{}
     elseif T isa UnionAll
-        return Any # TODO: compute more precise bounds
+        return T <: Type ? Type : Any # TODO: compute more precise bounds
     elseif T isa Union
-        return promote_typejoin(promote_typejoin_union(T.a), promote_typejoin_union(T.b))
+        return promote_typejoin(promote_typejoin_union(getfield(T, :a)), promote_typejoin_union(getfield(T, :b)))
     elseif T isa DataType
         T <: Tuple && return typejoin_union_tuple(T)
         return T
-    elseif isType(T)
-        return T
+    elseif isTypeEgal(T)
+        return typeof(type_parameter(T))
+    elseif isTypeEq(T)
+        return Type # a type `==` to the parameter can be of another kind
     else
         error("unreachable") # not a type??
     end
@@ -225,7 +233,7 @@ end
 
 function typejoin_union_tuple(T::DataType)
     @_foldable_meta
-    p = T.parameters::Core.SimpleVector
+    p = getfield(T, :parameters)::Core.SimpleVector
     lr = length(p)
     if lr == 0
         return Tuple{}
@@ -237,8 +245,8 @@ function typejoin_union_tuple(T::DataType)
         if U === Union{}
             ci = Union{}
         elseif U isa Union
-            ci = typejoin(U.a, U.b)
-        elseif U isa UnionAll
+            ci = typejoin(getfield(U, :a), getfield(U, :b))
+        elseif U isa UnionAll && !(U <: Type)
             return Any # TODO: compute more precise bounds
         else
             ci = promote_typejoin_union(U)

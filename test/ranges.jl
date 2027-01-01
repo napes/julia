@@ -7,6 +7,37 @@ isdefined(Main, :OffsetArrays) || @eval Main include("testhelpers/OffsetArrays.j
 using .Main.OffsetArrays
 
 @testset "range construction" begin
+    @test first(range(stop=5, step=3, length=0)) == 8
+    @test first(range(stop=5, step=3, length=0x00)) == 8
+    @test first(range(stop=5, step=-3, length=0x00)) == 2
+    @test isempty(range(typemin(Int), step=true, length=0))
+    @test isempty(range(stop=typemax(Int), step=true, length=0))
+    @test_throws OverflowError range(true, step=typemax(Int), length=2)
+    @test_throws OverflowError range(typemax(Int), step=Int8(2), length=0x02)
+    @test_throws ArgumentError range(1, step=false, length=3)
+    @test range(1, step=Int8(100), length=0x04) === StepRange(1, Int8(100), 301)
+    for T in (Int8, Int, Int128)
+        lo, hi, n = typemin(T), typemax(T), zero(T)
+        @test_throws OverflowError range(hi, length=T(2))
+        @test_throws OverflowError range(stop=lo, length=T(2))
+        @test_throws OverflowError range(hi, step=true, length=T(2))
+        @test_throws OverflowError range(hi, step=lo, length=T(3))
+        @test_throws OverflowError range(stop=lo, step=lo, length=T(3))
+        @test last(range(lo, step=hi, length=T(3))) == hi - one(T)
+        @test first(range(stop=hi, step=hi, length=T(3))) == lo + one(T)
+        @test range(lo, length=n) === (lo + one(T)):lo
+        @test range(stop=hi, length=n) === hi:(hi - one(T))
+        for r in (range(lo, step=hi, length=n), range(stop=hi, step=hi, length=n),
+                  range(hi, step=lo, length=n), range(stop=lo, step=lo, length=n))
+            @test isempty(r) && iszero(length(r)) && iterate(r) === nothing
+        end
+        @test_throws ArgumentError range(lo, step=n, length=n)
+        @test isempty(range(hi, step=T(-2), length=n))
+        @test isempty(range(stop=lo, step=T(-2), length=n))
+        @test isempty(range(lo+one(T), step=T(2), length=n))
+        @test isempty(range(stop=hi-one(T), step=T(2), length=n))
+        @test isempty(range(n, step=lo, length=n))
+    end
     @test_throws ArgumentError range(start=1, step=1, stop=2, length=10)
     @test_throws ArgumentError range(start=1, step=1, stop=10, length=11)
 
@@ -433,6 +464,18 @@ end
             @test findall(in(span), r) == 1:6
         end
 
+        @test findall(in(1:3), LinRange{Int}(1, 9, 5)) === 1:1:2
+        @test findall(in(1:3), LinRange{Int8}(-100, 100, 5)) === 1:1:0
+        for r in (LinRange{Int}(9, 1, 5), LinRange{Int8}(-100, 100, 5),
+                  StepRangeLen{Int}(1, 2.0, 5), StepRangeLen{Int}(9, -2//1, 5))
+            v = collect(r)
+            rev = first(r) > last(r)
+            for x in (-50, -1, 0, 2, 5, 9, 10, 50)
+                @test searchsorted(r, x; rev) === searchsorted(v, x; rev)
+                @test findall(in(x:x+2), r) == findall(in(x:x+2), v)
+            end
+        end
+
         # issue #64453: overflow in endpoint difference for narrow/extreme/mixed integer ranges
         @test isempty(findall(in(Int8(50):Int8(100)), Int8(-100):Int8(-90)))
         @test findall(in(Int8(50):Int8(100)), Int8(-100):Int8(100)) == 151:201
@@ -505,6 +548,16 @@ end
         end
         # indices that do not fit in `Int` throw rather than wrap
         @test_throws InexactError findfirst(==(Int128(typemax(Int)) + 1), Int128(0):Int128(typemax(Int)) + 2)
+        # step ranges with non-integer elements (#64956)
+        for r in (0//12:1//12:2//1, 2//1:-1//12:0//1, StepRange('a', 2, 'k'), StepRange('k', -2, 'a'))
+            v = collect(r)
+            for x in (v..., first(r) + step(r), last(r) + step(r), first(r) - step(r))
+                @test findfirst(==(x), r) === findfirst(==(x), v)
+                @test findfirst(isequal(x), r) === findfirst(isequal(x), v)
+            end
+        end
+        @test findfirst(==(1//24), 0//12:1//12:2//1) === nothing
+        @test findfirst(==('b'), StepRange('a', 2, 'k')) === nothing
     end
     @testset "findlast" begin
         @test findlast(==(1), Base.IdentityUnitRange(-1:1)) == 1
@@ -546,6 +599,15 @@ end
         @test reverse(reverse(typemin(T):2:typemax(T))) == typemin(T):2:typemax(T)
         @test reverse(StepRangeLen(T(1), T(2), 3)) == T[5, 3, 1]
     end
+    @testset "reverse with a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+        s = typemin(T)
+        @test_throws OverflowError reverse(T(0):s:s)
+        @test_throws OverflowError sort(T(0):s:s)
+        # The negated step does not matter for less than two elements
+        @test reverse(T(3):s:T(3)) === T(3):s:T(3)
+        @test isempty(reverse(T(3):s:T(5)))
+    end
+    @test_throws OverflowError reverse(1000:Int8(-128):0)
     @testset "intersect" begin
         @test intersect(1:5, 2:3) === 2:3
         @test intersect(-3:5, 2:8) === 2:5
@@ -555,6 +617,25 @@ end
         @test isempty(intersect(-3:7, 2:1))
         @test intersect(-8:-3, -2:2) === -2:-3
         @test intersect(-3:7, 2:1) === 2:1
+        @testset "unsigned and signed unit ranges" begin
+            @test intersect(UInt(1):UInt(10), -5:5) === UInt(1):UInt(5)
+            # The type of the result can't represent the negative end
+            @test intersect(UInt(3):UInt(10), -5:-1) === UInt(3):UInt(2)
+            @test intersect(-5:-1, UInt(3):UInt(10)) === UInt(3):UInt(2)
+            @test intersect(UInt(0):UInt(10), -5:-1) === UInt(1):UInt(0)
+            @test intersect(UInt(0):UInt(10), 0:-1) === UInt(1):UInt(0)
+            @test intersect(Base.OneTo(UInt(5)), Int8(-5):Int8(-1)) === UInt(1):UInt(0)
+            # Here it can
+            @test intersect(0x00:0x05, -5:-1) === 0:-1
+            for U in (UInt8, UInt, UInt128), S in (Int8, Int, Int128)
+                rs = (U(a):U(b) for a in (0, 1, 50, 127), b in (0, 1, 50, 127))
+                ss = (S(a):S(b) for a in (-128, -1, 0, 1, 50), b in (-128, -1, 0, 1, 50))
+                @test all(Iterators.product(rs, ss)) do (r, s)
+                    i = intersect(r, s)
+                    i isa UnitRange{promote_type(U, S)} && i == intersect(s, r) == filter(in(s), collect(r))
+                end
+            end
+        end
         @test intersect(1:11, -2:3:15) === 1:3:10
         @test intersect(1:11, -2:2:15) === 2:2:10
         @test intersect(1:11, -2:1:15) === 1:1:11
@@ -594,14 +675,96 @@ end
         @test intersect(reverse(typemin(Int):2:typemax(Int)),typemin(Int):2:typemax(Int)) == reverse(typemin(Int):2:typemax(Int))
         @test intersect(typemin(Int):2:typemax(Int),reverse(typemin(Int):2:typemax(Int))) == typemin(Int):2:typemax(Int)
 
+        @testset "StepRange with a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+            s = T(5):typemin(T):typemin(T)+T(5)
+            for r in (1:10, T(1):T(10), 0x01:0x0a, 5:5)
+                @test intersect(r, s) == intersect(s, r) == [5]
+            end
+            for r in (6:10, -10:4, T(1):T(4), UInt128(0):UInt128(4), 10:1)
+                @test isempty(intersect(r, s))
+                @test isempty(intersect(s, r))
+            end
+            @test isempty(intersect(1:10, T(5):typemin(T):T(6)))
+            @test isempty(intersect(T(5):typemin(T):T(6), 1:10))
+            # With two common elements, only the descending result can be represented
+            r = typemin(T):typemax(T)
+            @test intersect(s, r) === s
+            @test intersect(r, s) == s
+        end
+        # More than two elements, as the step has a smaller type than the elements
+        @test intersect(1000:Int8(-128):0, 500:800) === 744:Int8(-128):616
+        @test intersect(500:700, 1000:Int8(-128):0) == [616]
+        @test intersect(500:800, 1000:Int8(-128):0) === 744:Int8(-128):616
+
         @test intersect(UnitRange(1, 2), 3) === UnitRange(3, 2)
+
+        # differences and multiples of the steps that don't fit in the type
+        @test intersect(UInt(5):UInt(10), UInt(1):UInt(3):UInt(20)) === UInt(7):UInt(3):UInt(10)
+        @test intersect(UInt(5):UInt(3):UInt(26), UInt(2):UInt(5):UInt(40)) === UInt(17):UInt(15):UInt(17)
+        @test isempty(intersect(0x00:0x00, 0x01:0x01:0x00))
+        @test isempty(intersect(0x00:0x00, 0x01:0x02:0x01))
+        @test intersect(Int8(-100):Int8(100), Int8(-120):Int8(7):Int8(125)) == -99:7:97
+        @test intersect(0x00:0xfb:0xfb, 0x00:0xf1:0xf1) == [0x00]
+        @test_throws OverflowError intersect(Int8(80):Int8(-6):Int8(-124), Int8(80):Int8(-44):Int8(-96)) # its step is -132
+        for T in (Int8, UInt8)
+            starts = T[typemin(T), typemin(T) + 1, 0, 9, typemax(T) - 5, typemax(T)]
+            steps = T <: Signed ? T[1, 6, 9, 100, -1, -6, -9, -100] : T[1, 6, 9, 100, 200]
+            ranges = [StepRange(a, d, b) for a in starts for d in steps for b in starts]
+            for r in ranges[1:11:end]
+                @test all(ranges) do s
+                    common = filter(in(s), collect(r))
+                    length(common) > 1 && abs(Int(common[2]) - Int(common[1])) > typemax(T) ||
+                        collect(intersect(r, s)) == common
+                end
+            end
+            for a in starts, b in starts
+                @test all(ranges) do s
+                    common = filter(in(s), a:b)
+                    collect(intersect(a:b, s)) == common && sort!(collect(intersect(s, a:b))) == common
+                end
+            end
+        end
         @test intersect(UnitRange(1, 2), UnitRange(1, 5), UnitRange(3, 7), UnitRange(4, 6)) === UnitRange(4, 2)
 
         @test intersect(1:3, 2) === intersect(2, 1:3) === 2:2
         @test intersect(1.0:3.0, 2) == intersect(2, 1.0:3.0) == [2.0]
+        @test intersect(0:2, 1.0:-1.0:0.0) == [0.0, 1.0]
+        @test intersect(4:-1:0, 0.0:2.0) == [2.0, 1.0, 0.0]
+        @test intersect(4:-1:0, [2, 1, 3]) == [3, 2, 1]
+        @test intersect(1:typemax(Int), [3, 1]) == [1, 3]
 
         @test intersect(1:typemax(Int), [1, 3]) == [1, 3]
         @test intersect([1, 3], 1:typemax(Int)) == [1, 3]
+
+        @testset "Endpoint differences that overflow (#64123, #64131)" begin
+            @test isempty(intersect(Int8(-128):Int8(-125), Int8(1):Int8(1):Int8(0)))
+            @test intersect(Int8(-100):Int8(100), Int8(-120):Int8(7):Int8(125)) === Int8(-99):Int8(7):Int8(97)
+            @test intersect(UInt8(0):UInt8(255), Int8(-100):Int8(7):Int8(117)) === StepRange(0x05, Int8(7), 0x75)
+            @test intersect(UInt(5):UInt(15), UInt(2):UInt(3):UInt(14)) === UInt(5):UInt(3):UInt(14)
+            for r in (typemin(Int):3:typemax(Int), typemin(Int):1:typemax(Int))
+                @test intersect(typemin(Int):typemax(Int), r) === r
+            end
+            # Steps that are not of the same type as the elements
+            @test isempty(intersect(Int8(-95):Int8(-93), StepRange(Int8(-100), 0x0a, Int8(20))))
+            @test intersect(Int8(-100):Int8(99), StepRange(Int8(-100), 200, Int8(100))) == [-100]
+            @test intersect(2:7, StepRange(1, 2//1, 9)) == 3:2:7
+            # A step of `typemin` cannot be negated, but is not needed for less than two elements
+            step128(start, stop) = StepRange(Int8(start), typemin(Int8), Int8(stop))
+            @test isempty(intersect(Int8(1):Int8(5), step128(100, -28)))
+            @test intersect(Int8(-50):Int8(100), step128(100, -28)) == [100, -28]
+            @test intersect(Int8(1):Int8(5), step128(3, 3)) == [3]
+            @test isempty(intersect(Int8(1):Int8(5), step128(3, 5)))
+            # Elements that both ranges have, for endpoints all over the range of the types
+            for R in (Int8, UInt8), S in (Int8, UInt8)
+                rs = (a:b for a in typemin(R):R(51):typemax(R), b in typemin(R):R(51):typemax(R))
+                ss = (StepRange(a, step, b) for a in typemin(S):S(51):typemax(S), b in typemin(S):S(51):typemax(S),
+                      step in Int8.((1, 7, 100, -9)))
+                @test all(Iterators.product(rs, ss)) do (r, s)
+                    common = filter(in(r), collect(s))
+                    intersect(s, r) == common && intersect(r, s) == sort!(common)
+                end
+            end
+        end
 
         @testset "Support StepRange with a non-numeric step" begin
             start = Date(1914, 7, 28)
@@ -611,6 +774,74 @@ end
             @test intersect(start:Day(1):stop, start:Day(5):stop) == start:Day(5):stop
             @test intersect(start-Day(10):Day(1):stop-Day(10), start:Day(5):stop) ==
                 start:Day(5):stop-Day(10)-mod(stop-start, Day(5))
+
+            # `Time` wraps around at midnight (#47577)
+            @test isempty(intersect(Time(0):Hour(2):Time(23), Time(1):Hour(2):Time(23)))
+            @test isempty(intersect(Time(22):Hour(-2):Time(0), Time(1):Hour(2):Time(23)))
+            @test intersect(Time(0):Minute(7):Time(23), Time(1):Minute(5):Time(23)) ===
+                Time(1, 10):Minute(35):Time(22, 45)
+            # A product of the steps and the difference of the starts does not fit in an Int64
+            r = DateTime(2000):Millisecond(100_001):DateTime(2024)
+            s = DateTime(2020):Millisecond(99_999):DateTime(2024)
+            @test intersect(r, s) == filter(in(r), s)
+            # Different types of steps
+            @test intersect(Time(0):Hour(3):Time(23), Time(1):Minute(40):Time(23)) == [Time(3), Time(9), Time(15), Time(21)]
+            # Steps without a common multiple, which an empty range does not need
+            @test isempty(intersect(stop:Month(1):start, start:Day(1):stop))
+            @test isempty(intersect(start:Day(1):stop, stop:Month(1):start))
+        end
+
+        @testset "StepRanges with values that overflow (#47577)" begin
+            steprange(::Type{T}, start, step, stop) where {T} = StepRange{T,T}(start, step, stop)
+            @test isempty(intersect(steprange(Int8, -56, 121, -56), steprange(Int8, 35, 62, 34)))
+            @test intersect(steprange(Int8, 0, 20, 120), steprange(Int8, 40, 50, 90)) == [40]
+            for T in (UInt8, UInt, UInt128)
+                @test intersect(steprange(T, 0, 3, 9), steprange(T, 3, 3, 9)) === steprange(T, 3, 3, 9)
+                @test intersect(steprange(T, 0, 3, 30), steprange(T, 5, 7, 26)) == [12]
+                @test isempty(intersect(steprange(T, 0, 2, 8), steprange(T, 1, 2, 9)))
+            end
+            @test intersect(Int64(0):2:Int64(2)^60, Int64(2)^60-60:9:Int64(2)^60) === Int64(2)^60-60:18:Int64(2)^60-6
+            # Steps that are coprime, and whose product overflows
+            for (T, n) in ((Int64, 40), (UInt64, 40), (Int128, 100), (UInt128, 100))
+                a, b = T(2)^n + T(1), T(2)^n - T(1)
+                r = T(0):a:typemax(T)
+                @test intersect(r, 5a-3b:b:typemax(T)-b) == [5a]
+                T <: Signed && @test intersect(5a+3b:-b:T(1), r) == [5a]
+                @test isempty(intersect(r, 5a-3b:b:5a-b))
+            end
+
+            # The step only has to fit if it is needed
+            @test intersect(0:Int8(100):899, 0:Int8(90):899) == [0]
+            @test_throws OverflowError intersect(0:Int8(100):900, 0:Int8(90):900)
+            r = steprange(Int8, 5, -128, -123)
+            @test intersect(r, steprange(Int8, -128, 1, 127)) === r
+            @test_throws OverflowError intersect(steprange(Int8, -128, 1, 127), r)
+
+            # Signed and unsigned ranges. An unsigned step can't give a descending result.
+            u = UInt(0):UInt(1):UInt(10)
+            @test intersect(10:-1:0, u) === intersect(u, 10:-1:0) === u
+            @test intersect(-1:2:5, UInt(1):UInt(2):UInt(6)) === UInt(1):UInt(2):UInt(5)
+            @test isempty(intersect(-1:2:5, UInt(2):UInt(2):UInt(6)))
+            @test isempty(intersect(StepRange(-5, UInt(2), 5), StepRange(-4, UInt(2), 4)))
+
+            # Compare with the common elements, for endpoints all over the range of the types
+            function test_intersect(r, s)
+                common = filter(in(collect(s)), collect(r))
+                S = promote_type(typeof(step(r)), typeof(step(s)))
+                S <: Unsigned && sort!(common)
+                fits = length(common) < 2 || typemin(S) <= Int(common[2]) - Int(common[1]) <= typemax(S)
+                try
+                    return intersect(r, s) == common && fits
+                catch e
+                    return e isa OverflowError && !fits
+                end
+            end
+            for R in (Int8, UInt8), S in (Int8, UInt8)
+                ranges(T) = (steprange(T, start, step, stop)
+                    for start in typemin(T):T(51):typemax(T), stop in typemin(T):T(51):typemax(T),
+                        step in (T === Int8 ? (1, 7, 100, -9, -128) : (1, 7, 100, 128)))
+                @test all(splat(test_intersect), Iterators.product(ranges(R), ranges(S)))
+            end
         end
 
         @testset "Two AbstractRanges" begin
@@ -662,6 +893,37 @@ end
         end
     end
     @testset "in" begin
+        for T in (Float16, Float32, Float64)
+            z = zero(T)
+            for a in (z, T(Inf), T(-Inf), T(NaN)), b in (z, T(Inf), T(-Inf), T(NaN)), n in (0, 2, 3)
+                r = LinRange(a, b, n)
+                v = collect(r)
+                for x in (a, b, z)
+                    @test (x in r) == (x in v)
+                end
+            end
+            for r in (LinRange(z, 2nextfloat(z), 4), LinRange(z, one(T), 0))
+                for x in (z, nextfloat(z), T(0.5))
+                    @test (x in r) == (x in collect(r))
+                    @test searchsorted(r, x) === searchsorted(collect(r), x)
+                end
+            end
+        end
+        a = StepRangeLen(1., Inf, 3, 2)
+        @test Inf in a && -Inf in a
+        for s in (-1, 1), r in (StepRangeLen{Float64}(1f0, s*1f-8, 10),
+                               LinRange(0., s*nextfloat(0.), 5))
+            for x in (r..., -0., prevfloat(first(r)), nextfloat(last(r)))
+                @test (x in r) == (x in collect(r))
+            end
+        end
+        for r in (LinRange(-1e308, 1e308, 3), LinRange(floatmax(Float32), -floatmax(Float32), 5))
+            for x in (r..., -0.0, 1.0)
+                @test (x in r) == (x in collect(r))
+                rev = first(r) > last(r)
+                @test searchsorted(r, x; rev) == searchsorted(collect(r), x; rev)
+            end
+        end
         @test 0 in UInt(0):100:typemax(UInt)
         @test last(UInt(0):100:typemax(UInt)) in UInt(0):100:typemax(UInt)
         @test -9223372036854775790 in -9223372036854775790:100:9223372036854775710
@@ -757,6 +1019,120 @@ end
         @test unique(MyStepRangeLen(sr)) == unique(sr)
     end
 end
+struct ReverseKey <: Real
+    n::Int
+end
+Base.:(==)(x::ReverseKey,y::ReverseKey)=x.n==y.n
+Base.:(==)(x::ReverseKey,y::Int)=x.n==y
+Base.:(==)(x::Int,y::ReverseKey)=y==x
+Base.hash(x::ReverseKey,h::UInt)=hash(x.n,h)
+Base.isless(x::ReverseKey,y::ReverseKey)=x.n>y.n
+Base.in(x::ReverseKey,r::UnitRange{Int})=x.n in r
+struct IntersectionTag
+    n::Int
+end
+Base.:(==)(x::IntersectionTag, y::Integer) = x.n == y
+Base.:(==)(x::Integer, y::IntersectionTag) = y == x
+Base.hash(x::IntersectionTag, h::UInt) = hash(x.n, h)
+
+struct IntersectionBytes <: AbstractRange{UInt8} end
+Base.length(::IntersectionBytes) = 3
+Base.first(::IntersectionBytes) = 0x01
+Base.step(::IntersectionBytes) = 0x01
+
+struct IntersectionLookup <: AbstractRange{UInt8} end
+Base.in(x::Int8, ::IntersectionLookup) = 1 <= x <= 3
+
+struct IntersectionOutside <: Real end
+Base.in(::IntersectionOutside, ::UnitRange{UInt8}) = false
+Base.promote_rule(::Type{IntersectionOutside}, ::Type{UInt8}) = UInt8
+
+@testset "range intersection promotes only matches" begin
+    @test intersect(IntersectionBytes(), Int8[-1, 1])::Vector{UInt8} == [0x01]
+    @test intersect(IntersectionLookup(), Int8[-1, 3, 1, 3]) == [0x03, 0x01]
+    @test intersect(Int8[-1, 3, 1, 3], IntersectionLookup()) == [0x03, 0x01]
+    @test isempty(intersect([IntersectionOutside()], 0x01:0x03))
+    @test isempty(intersect(0x01:0x03, Any[IntersectionOutside()]))
+    @test isempty(intersect(0x01:0x03, [IntersectionOutside()]))
+end
+
+# somebody else's range as the first argument: the equal elements come from the other vector
+struct IntersectionSpan <: AbstractRange{Float64}; n::Int; end
+Base.length(r::IntersectionSpan) = r.n
+Base.first(::IntersectionSpan) = 1.0
+Base.last(r::IntersectionSpan) = Float64(r.n)
+Base.step(::IntersectionSpan) = 1.0
+Base.getindex(r::IntersectionSpan, i::Int) = Float64(i)
+@testset "intersect of a custom range and a vector of another type" begin
+    for r in (intersect(IntersectionSpan(3), Any[1, 2, 3]), intersect(Any[1, 2, 3], IntersectionSpan(3)))
+        @test r isa Vector{Any} && all(map(===, r, Any[1, 2, 3])) && length(r) == 3
+    end
+end
+
+@testset "order of iterated range elements" begin
+    order_keys = ReverseKey[ReverseKey(1), ReverseKey(2)]
+    @test intersect(1:3, order_keys) == intersect([1,2,3], order_keys)
+    r = LinRange(-0.0, -0.0, 2)
+    v = collect(r)
+    @test isequal(intersect(r, v), intersect(v, v))
+    tags = IntersectionTag[IntersectionTag(0), IntersectionTag(1)]
+    @test intersect(0:2, tags) == [0, 1]
+    @test intersect(2:-1:0, tags) == [1, 0]
+    @test intersect(typemin(Int):typemax(Int), [1, 0]) == [0, 1]
+    @test intersect(0:typemax(Int), [1, 0]) == [0, 1]
+    @test intersect(0:typemax(Int), Any[1, 0]) == [0, 1]
+    @test intersect(1:typemax(Int), [5, nothing])::Vector{Union{Nothing,Int}} == [5]
+    @test intersect(typemax(Int):-1:1, Any[3, nothing, 5, missing, 3]) == [5, 3]
+    @test isempty(intersect(1:typemax(Int), StepRangeLen(1., Inf, 3)))
+    descending = StepRangeLen(0., -floatmax(Float64), 5, 3)
+    @test intersect(descending, StepRangeLen(1., Inf, 3, 2)) == [Inf, -Inf]
+    for r in (LinRange(-nextfloat(0.), -0., 6), StepRangeLen(1., Inf, 3, 2))
+        v = collect(r)
+        @test isequal(intersect(r, v), intersect(v, v))
+        @test isequal(intersect(v, r), intersect(v, v))
+    end
+end
+
+# equal to an integer, but with a hash of its own
+struct IntersectionUnhashed
+    n::Int
+end
+Base.:(==)(x::IntersectionUnhashed, y::Integer) = x.n == y
+Base.:(==)(x::Integer, y::IntersectionUnhashed) = y == x
+
+# crutcher/verne#4198: the range gives the order, the vector the elements
+@testset "intersect of a range and a vector returns the vector's elements" begin
+    same(a, b) = typeof(a) === typeof(b) && length(a) == length(b) && all(map(===, a, b))
+    @test same(intersect(1:2, Any[true, 2//1, pi]), Any[true, 2//1])
+    @test same(intersect(Base.OneTo(2), Any[2//1, pi, true]), Any[true, 2//1])
+    @test same(intersect(2:-1:1, Any[true, 2//1, pi]), Any[2//1, true])
+    @test same(intersect(1:3, Any[true, 1, 1.0, pi, 3.0, 3]), Any[true, 3.0])
+    @test same(intersect(1:2:9, Any[9.0, pi, true, 4]), Any[true, 9.0])
+    @test same(intersect(1.0:0.5:3.0, Any[3, pi, 1//1]), Any[1//1, 3])
+    @test same(intersect(LinRange(3, 1, 3), Any[1, pi, 3//1]), Any[3//1, 1])
+    @test same(intersect(typemin(Int8):typemax(Int8), Any[127, -128.0, pi]), Any[-128.0, 127])
+    @test same(intersect(big(1):big(3), Any[3.0, pi, true]), Any[true, 3.0])
+    # what else is in the vector doesn't matter
+    for x in (pi, "a", [], 7, nothing, missing, 1.0im)
+        @test same(intersect(1:3, Any[3.0, x, 1//1]), Any[1//1, 3.0])
+    end
+    for x in (pi, "a", nothing, missing)
+        @test same(intersect(1:typemax(Int), Any[3.0, x, 1//1]), Any[1//1, 3.0])
+    end
+    # elements of other types
+    @test same(intersect(1:3, ReverseKey[ReverseKey(3), ReverseKey(1)]), Real[ReverseKey(1), ReverseKey(3)])
+    @test same(intersect(1:typemax(Int), ReverseKey[ReverseKey(typemax(Int)), ReverseKey(1)]),
+        Real[ReverseKey(1), ReverseKey(typemax(Int))])
+    @test same(intersect(3:-1:1, Any[IntersectionTag(1), 2, IntersectionTag(3)]), Any[IntersectionTag(3), 2, IntersectionTag(1)])
+    @test same(intersect(1:typemax(Int), Any[IntersectionUnhashed(3), 2, IntersectionUnhashed(1)]),
+        Any[IntersectionUnhashed(1), 2, IntersectionUnhashed(3)])
+    @test same(intersect(1:100_000, Any[IntersectionTag(90_000), IntersectionTag(80_000)]),
+        Any[IntersectionTag(80_000), IntersectionTag(90_000)])
+    @test same(intersect(1//1:1//1:10^15//1, Any[2.0^40, pi, true]), Any[true, 2.0^40])
+    @test same(intersect('a':'e', ['d', 'a', 'z']), ['a', 'd'])
+    @test same(intersect('e':-1:'a', Any['a', 'd', 1]), Any['d', 'a'])
+end
+
 @testset "indexing range with empty range (#4309)" begin
     @test (@inferred (3:6)[5:4]) === 7:6
     @test_throws BoundsError (3:6)[5:5]
@@ -964,6 +1340,44 @@ end
     @test broadcast(-, T(1):3) == -T(1):-1:-T(3)
     @test broadcast(-, 2, T(1):3) == T(1):-1:-T(1)
 end
+@testset "negating a step of typemin($T)" for T in (Int8, Int16, Int32, Int64, Int128)
+    s = typemin(T)
+    r = T(5):s:s+T(5)
+    @test_throws OverflowError (-r)
+    @test_throws OverflowError (.-r)
+    @test_throws OverflowError (T(0) .- r)
+    @test_throws OverflowError ((T(1)//T(2)) .- r)
+    # The step of the result is a float
+    @test 1.5 .- r == 1.5 .- Vector(r)
+    @test π .- r == π .- Vector(r)
+    # The elements of the result wrap around, and differ by `typemin` again
+    @test T(7) .- r == T(7) .- Vector(r)
+    @test -(T(0):s:s) == .-(T(0):s:s) == T(0) .- (T(0):s:s) == [T(0), s]
+    # Fewer than two elements don't need the negated step
+    for start in (T(-1), T(0), T(5)), x in (T(0), T(7), s, typemax(T), 1.5)
+        r1 = start:s:start
+        @test -r1 == .-r1 == [-start]
+        @test x .- r1 == [x - start]
+        r0 = start:s:T(6)
+        @test isempty(r0) && isempty(-r0) && isempty(.-r0) && isempty(x .- r0)
+        @test typeof(-r0) === typeof(-r1) && typeof(x .- r0) === typeof(x .- r1)
+    end
+end
+@testset "negating a step of typemin of a smaller type than the elements" begin
+    r = 1000:Int8(-128):0
+    @test_throws OverflowError (-r)
+    @test_throws OverflowError (.-r)
+    @test_throws OverflowError (7 .- r)
+    @test 0.5 .- r == 0.5 .- Vector(r)
+end
+@testset "subtracting a range with an integer step from a float" begin
+    # The negated step doesn't fit into the signed type
+    @test 1.5 .- StepRange(0x00, 0x82, 0x82) == [1.5, -128.5]
+    # A `BigInt` step makes the result a range of `BigFloat`s, as for `.+`
+    r = StepRange(1, big(2), 5)
+    @test eltype(1.5 .- r) === eltype(1.5 .+ r) === BigFloat
+    @test 1.5 .- r == [0.5, -1.5, -3.5]
+end
 @testset "operations between ranges and arrays" for T in (Int, UInt, Int128)
     @test all(([T(1):5;] + (T(5):-1:1)) .=== T(6))
     @test all(((T(5):-1:1) + [T(1):5;]) .=== T(6))
@@ -1114,6 +1528,68 @@ end
     @test last(range(log(0.2), stop=log(10.0), length=10)) == log(10.0)
 end
 
+@testset "ranges with a step much smaller than the endpoints (#58138)" begin
+    for x in (0.7071067811865475, 1.0, 2.0^53 - 1), a in (x, -x), len in (1450, 10^6)
+        for (start, stop) in ((a, nextfloat(a)), (nextfloat(a), a))
+            r = range(start, stop; length=len)
+            @test length(r) == len
+            @test first(r) == r[len÷4] == start
+            @test last(r) == r[3len÷4] == stop
+        end
+    end
+    # integers that are equal when converted to Float64
+    @test range(Int64(10)^16, Int64(10)^16 + 1; length=5) == fill(1.0e16, 5)
+end
+
+@testset "integer endpoints wider than the range length" begin
+    x = Int128(1) << 126
+    @test collect(range(x, x+1; length=3)) == fill(2.0^126, 3)
+    @test collect(range(-x, x; length=UInt(3))) == [-2.0^126, 0.0, 2.0^126]
+    y = UInt128(1) << 127
+    @test collect(range(zero(y), y; length=UInt(2))) == [0.0, 2.0^127]
+    @test collect(range(y, zero(y); length=UInt(2))) == [2.0^127, 0.0]
+    # Both factors fit in UInt64, but their product can exceed typemax(Int128).
+    a, b = UInt64(3) << 62, UInt64(7) << 61
+    for (start, stop) in ((a, b), (b, a))
+        r = range(start, stop; length=typemax(UInt64))
+        @test (first(r), last(r)) == (Float64(start), Float64(stop))
+    end
+end
+
+@testset "float ranges with unsigned numbers (#57113)" begin
+    for T in (Float32, Float64), L in (UInt32, UInt64, UInt128)
+        for f in (n -> range(T(0.1), T(5); length=n), n -> range(-1, T(1); length=n),
+                  n -> range(-T(pi), T(1); length=n), n -> range(T(1), -T(pi); length=n),
+                  n -> range(T(-1); step=T(0.5), length=n), n -> range(; stop=1, step=T(0.5), length=n))
+            r, u = f(101), f(L(101))
+            v = collect(r)
+            @test collect(u) == v
+            @test (first(u), step(u), last(u)) === (first(r), step(r), last(r))
+            @test sum(u) === sum(r)
+            @test collect(reverse(u)) == reverse(v)
+            @test collect(u .+ u) == collect(r .+ r)
+            for (i, j) in ((1, 3), (40, 60), (99, 101)), I in (Int, L)
+                @test collect(u[I(i):I(j)]) == collect(r[i:j])
+                @test collect(u[I(i):I(2):I(j)]) == collect(r[i:2:j])
+                @test collect(u[I(j):-1:I(i)]) == collect(r[j:-1:i])
+            end
+        end
+    end
+    # the length of a range of `UInt`s is a `UInt`, too (#64191)
+    r = UInt(1):UInt(2):UInt(5)
+    @test r .- 2.0 == [-1.0, 1.0, 3.0]
+    @test 2.0 .- r == [1.0, -1.0, -3.0]
+    @test -2.0 .* r == [-2.0, -6.0, -10.0]
+    @test r ./ -2.0 == [-0.5, -1.5, -2.5]
+    @test r .* (1//2) == [1//2, 3//2, 5//2]
+    # differences of indices that only fit in an unsigned type
+    @test last(range(0.0, 1.0; length=typemax(UInt))) == 1.0
+    @test range(-1.0, 1.0; length=typemax(UInt))[[begin, end]] == [-1.0, 1.0]
+    # unsigned endpoints
+    @test range(UInt(1), UInt(5); length=5) == range(UInt(1), UInt(5); length=UInt(5)) == 1.0:5.0
+    @test range(UInt(5), UInt(1); length=3) == 5.0:-2.0:1.0
+end
+
 @testset "ranges with very small endpoints for type $T" for T = (Float32, Float64)
     z = zero(T)
     u = eps(z)
@@ -1208,6 +1684,53 @@ end
             @test isequal(r,s) == (hash(r)==hash(s))
             @test (r==s) == (ar==as)
         end
+    end
+end
+
+@testset "StepRangeLen equality with missing values" begin
+    r = StepRangeLen(missing, 1, 2)
+    s = StepRangeLen(missing, 1, 2, 2)
+    @test (r == s) === (s == r) === missing
+    @test (r == StepRangeLen(0, 1, 2)) === missing
+    @test r != StepRangeLen(missing, 1, 1)
+    @test StepRangeLen(missing, 1, 0) == StepRangeLen(0, 1, 0)
+    # A definite mismatch after an unknown comparison still decides the result.
+    @test StepRangeLen([missing, 0], [0, 1], 2) != StepRangeLen([missing, 0], [0, 2], 2)
+end
+
+@testset "comparing ranges that differ only between their ends" begin
+    for (r, s) in [(0:1/24:365-1/48-0.001, 0:1/24:365-1/48),
+                   # Float64 is enough to compute the elements of Float32 ranges
+                   (StepRangeLen{Float32}(0.0, 0.1, 1001), StepRangeLen{Float32}(0.0, 0.1*(1+1e-8), 1001)),
+                   # the same step, but another reference
+                   (StepRangeLen(0.0, 0.1, 11), StepRangeLen(0.5, 0.1, 11, 6)),
+                   (StepRangeLen(0.0, 0.1, 11), StepRangeLen{Float64,Float64,Float64,Int128}(0.5, 0.1, 11, 6))]
+        @test first(r) == first(s) && step(r) == step(s) && last(r) == last(s) && length(r) == length(s)
+        @test collect(r) != collect(s)
+        @test r != s
+        @test s != r
+        @test r == r == copy(r) == collect(r)
+        @test s == s == copy(s) == collect(s)
+    end
+    # equal elements from another reference or step
+    @test 0.0:0.5:5.0 == StepRangeLen(0.0, 0.5, 11) == StepRangeLen(2.5, 0.5, 11, 6)
+    @test StepRangeLen(1e16, 0.1, 3) == StepRangeLen(1e16, 0.2, 3)
+    @test StepRangeLen(2, 0, 3) == StepRangeLen(2, 0, 3, 2) != StepRangeLen(2, 0, 4)
+    @test 1:2:5 == StepRangeLen(3, 2, 3, 2) == 1:2:5 != StepRangeLen(3, 2, 4, 2)
+    # an integer range with a float step rounds, and an unsigned step can wrap around
+    let r = Int64(2)^53-1:Int64(1):Int64(2)^53+2, s = StepRangeLen{Int64}(first(r), 1.0, 4)
+        @test first(r) == first(s) && step(r) == step(s) && last(r) == last(s)
+        @test collect(r) != collect(s)
+        @test r != s
+        @test s != r
+    end
+    @test UInt(5):-1:UInt(3) == UInt(1) .* (UInt(5):-1:UInt(3)) == UInt(5):-1:UInt(3)
+    @test 0x00:0x02:0x06 != StepRangeLen(0x00, 0x02, 0) != 0x00:0x02:0x06
+    # NaN is not equal to itself
+    for r in (StepRangeLen(NaN, 1.0, 3), StepRangeLen(0.0, NaN, 3), StepRangeLen(0.0, Inf, 3, 2))
+        @test any(isnan, r)
+        @test r != r
+        @test isequal(r, r)
     end
 end
 
@@ -1419,6 +1942,95 @@ end
     @test_throws ArgumentError LinRange{Int}(1, 5, 4)
 end
 
+@testset "extrema of a descending unsigned LinRange follow its elements" begin
+    r = LinRange{UInt8}(2, 1, 2)
+    @test (argmax(r), argmin(r)) == (1, 2)
+end
+
+@test length(LinRange{Int8}(typemin(Int8), typemax(Int8), big(4))) == 4
+struct LinLength <: Integer
+    n::Int
+end
+LinLength(x::LinLength) = x
+Base.:<=(n::Int, x::LinLength) = n <= x.n
+Base.:<(a::LinLength, b::LinLength) = a.n < b.n
+Base.:-(a::LinLength, b::LinLength) = LinLength(a.n - b.n)
+Base.mod(a::Int, b::LinLength) = mod(a, b.n)
+Base.:/(a::Int, b::LinLength) = a / b.n
+Base.iseven(a::LinLength) = iseven(a.n)
+Base.:*(a::LinLength, b::Int) = a.n * b
+Base.:*(a::Float64, b::LinLength) = a * b.n
+Base.:-(a::LinLength, b::Int) = a.n - b
+let r = LinRange{Int,LinLength}(1, 5, LinLength(3))
+    @test step(r) == 2.0
+    @test sum(r) == 9.0
+end
+
+struct LinIndex <: Integer
+    n::Int
+end
+LinIndex(x::LinIndex) = x
+Base.:<=(i::Int, x::LinIndex) = i <= x.n
+Base.:<=(x::LinIndex, i::Int) = x.n <= i
+Base.:-(a::LinIndex, b::LinIndex) = LinIndex(a.n - b.n)
+Base.:/(a::LinIndex, b::Int) = a.n / b
+@test LinRange{Int}(1, 5, 3)[LinIndex(2)] == 3
+@test LinRange(1.0, 5.0, 3)[LinIndex(2)] == 3.0
+
+struct LinNeedle <: Real
+    n::Int
+end
+Base.isinteger(::LinNeedle) = true
+Base.convert(::Type{Int}, x::LinNeedle) = x.n
+Base.:<=(a::Int, b::LinNeedle) = a <= b.n
+Base.:<=(a::LinNeedle, b::Int) = a.n <= b
+@test LinNeedle(3) in LinRange{Int}(1, 5, 3)
+@test LinNeedle(4) ∉ LinRange{Int}(1, 5, 3)
+
+struct LinEndpoint <: Integer
+    v::Int
+end
+Base.:-(a::LinEndpoint, b::LinEndpoint) = a.v - b.v
+@test length(LinRange{LinEndpoint}(LinEndpoint(1), LinEndpoint(5), 3)) == 3
+@test_throws ArgumentError LinRange{LinEndpoint}(LinEndpoint(1), LinEndpoint(6), 3)
+
+@testset "LinRange{<:Integer} with ends whose difference doesn't fit in their type" begin
+    for f in (step, sum), T in (UInt8, UInt)
+        @test Core.Compiler.is_nothrow(Base.infer_effects(f, (LinRange{T,Int},)))
+    end
+    for r in (LinRange{UInt}(5, 1, 5), LinRange{UInt}(5, 2, 4), LinRange{UInt8}(200, 20, 4), LinRange{Int8}(-100, 100, 5),
+              LinRange{Int8}(100, -100, UInt(5)), LinRange{Int}(typemin(Int), 0, 3), LinRange{UInt128}(4, 0, 2))
+        v = big.(collect(r))
+        @test diff(v) == fill(v[2] - v[1], length(r) - 1)
+        @test (@inferred step(r)) === Float64(v[2] - v[1])
+        @test (@inferred sum(r)) === Float64(sum(v))
+        @test issorted(r) == issorted(v)
+        @test sort(r) == sort(v)
+        @test all(in(r), v)
+        # `argmin` and `argmax` of a range agree with those of its elements (crutcher/verne#3045)
+        @test (argmin(r), argmax(r)) == (argmin(v), argmax(v))
+    end
+    # a `LinRange` with integer elements gives each of them (crutcher/verne#3430)
+    @test collect(LinRange{Int}(1, 100, 100)) == 1:100
+    @test_throws ArgumentError LinRange{UInt}(5, 1, 4)
+    x = Int64(2)^53 + 1
+    @test only(LinRange{Int64}(x, x, 1)) == x
+    r = LinRange{Int64}(x, x+4, 3)
+    @test all(y -> (y in r) == (y in collect(r)), x:x+4)
+    @test sum(LinRange{Int64}(typemin(Int64), typemax(Int64), 2)) == -1
+    @test sum(LinRange{Int64}(x+2, 6-x, 3)) == 12
+    for a in (typemin(Int), typemax(Int), typemax(Int) ÷ 3, -11)
+        r = LinRange{Int}(a, a, typemax(Int))
+        @test (@inferred sum(r)) === Float64(big(a) * length(r))
+    end
+    @test step(LinRange{UInt64}(x, 0, 4)) == -Float64(div(x, 3))
+    for T in (Int64, UInt64), _ in 1:20
+        a = rand(T) >> 1
+        r = LinRange{T}(a, a+T(4), 5)
+        @test sum(r) == Float64(sum(big, collect(r)))
+    end
+    @test collect(LinRange{Int64}(x+4, x, 3)) == [x+4, x+2, x]
+end
 @testset "LinRange ops" begin
     @test 2*LinRange(0,3,4) == LinRange(0,6,4)
     @test LinRange(0,3,4)*2 == LinRange(0,6,4)
@@ -1721,6 +2333,34 @@ end
     @test_throws InexactError(:Int16, Int16, 3.2) Base.OneTo{Int16}(3.2)
 end
 
+@testset "stop and length only: the last element is stop" begin
+    for T in (Float16, Float32, Float64, BigFloat), x in (0.1, -0.3, 1e-20, 1e20, 5), n in (1, 2, 5)
+        r = @inferred range(stop=T(x), length=n)
+        @test last(r) == r[n] == T(x)
+        @test collect(r) == [T(x) - (n - i) for i in 1:n]
+    end
+    @test isempty(range(stop=0.1, length=0))
+    @test collect(range(stop=Inf, length=2)) == [Inf, Inf]
+end
+
+@testset "range of complex fractions" begin
+    z = Complex(1//3, 1//7)
+    @test range(z, z, 1)[1] === z
+    @test collect(range(z, z + 1, 3)) == [z, z + 1//2, z + 1]
+    @test collect(LinRange(z, 2z, 3)) == [z, 3z/2, 2z]
+end
+
+@testset "ends of a wrapped range of small integers" for wrap in (Base.Slice, Base.IdentityUnitRange)
+    r = wrap(Int8(-64):Int8(64))
+    @test first(r) === -64
+    @test last(r) === 64
+    @test length(r) === 129
+    @test collect(r) == -64:64
+    @test sum(r) == 0
+    @test length(wrap(0x00:0xff)) == 256
+    @test isempty(wrap(Int8(1):Int8(0)))
+end
+
 @testset "range of other types" begin
     let r = range(0, stop=3//10, length=4)
         @test eltype(r) == Rational{Int}
@@ -1879,6 +2519,260 @@ end
         @test @inferred(range(big(start), stop=big(stop), length=11)) isa LinRange{BigFloat}
         @test Float64.(@inferred(range(big(start), stop=big(stop), length=11))) == range(start, stop=stop, length=11)
         @test Float64.(@inferred(map(exp, range(big(start), stop=big(stop), length=11)))) == map(exp, range(start, stop=stop, length=11))
+    end
+end
+
+@testset "StepRange indexing with a wrapped 128-bit length" begin
+    for T in (Int128, UInt128)
+        lo, hi = typemin(T), typemax(T)
+        for r in (lo:one(T):hi, hi:-1:lo, lo:2:hi)
+            @test r[2] == big(first(r)) + step(r)
+            @test r[typemax(Int)] == first(r) + (big(typemax(Int)) - 1) * step(r)
+            @test_throws BoundsError r[0]
+        end
+        @test_throws BoundsError (hi:one(T):lo)[1]
+        @test_throws BoundsError (lo:one(T):lo)[2]
+    end
+end
+
+@testset "Iteration stops at the largest representable count" begin
+    for L in (Int8, UInt8, Int, UInt, Int128, UInt128)
+        n = typemax(L)
+        for r in (StepRangeLen{Float64,Float64,Float64,L}(1., 1., n),
+                  LinRange{Float64,L}(0., 1., n))
+            @test iterate(r, n) === nothing
+            @test last(iterate(r, n-one(L))) == n
+        end
+    end
+end
+
+@testset "Adjacent Float16 endpoints far from zero" begin
+    a = Float16(0.1)
+    b = nextfloat(a)
+    for (x, y) in ((a, b), (b, a), (-a, -b), (-b, -a))
+        r = range(x, y, length=100)
+        @test first(r) == x && last(r) == y
+        @test issorted(collect(r), rev=x > y)
+    end
+end
+
+@testset "Equality of all rounded range elements" begin
+    for r in (StepRangeLen(-0., 0., 3, 2), StepRangeLen(1., eps()/8, 3),
+              LinRange(-0., 0., 2), LinRange(1., 1., 4), 0.0:0.1:1.0)
+        @test allequal(r) == allequal(collect(r))
+    end
+end
+
+@testset "Range results for distinct or constant rounded elements" begin
+    for r in (StepRangeLen(1., -Inf, 5), StepRangeLen(-Inf, -floatmax(Float64), 5, 3),
+              StepRangeLen(Base.TwicePrecision(0.), Base.TwicePrecision(-floatmax(Float64)), 5, 5))
+        @test sort(r) isa typeof(r)
+        @test isequal(collect(sort(r)), sort(collect(r)))
+        @test_broken collect(sortperm(r)) == sortperm(collect(r)) # tied blocks, #373
+    end
+    for r in (StepRangeLen(2e15, 1., 10^12), StepRangeLen(1., 1//1, 10^12))
+        @test Base.Sort._order_step(r; scan=false) == 1
+    end
+    for r in (range(1e308, 0.0; length=5), LinRange(1e308, -1e308, 5),
+              StepRangeLen(1., -0.25, UInt(5)), LinRange(2., 1., Int128(5)),
+              StepRangeLen(big"1.0", big"-0.25", 5), LinRange(big"1.0", big"0.0", 5),
+              StepRangeLen(Base.TwicePrecision(1f0), Base.TwicePrecision(-0.25f0), 5),
+              StepRangeLen(0., -floatmax(Float64), 5, 3),
+              StepRangeLen(1., -0.25f0, 5), StepRangeLen(1f0, -0.25, 5),
+              StepRangeLen(1., -eps(), 5), StepRangeLen(1., -1, 5))
+        v = collect(r)
+        @test allunique(r)
+        @test unique(r) === r
+        @test sort(r) isa typeof(r)
+        @test isequal(collect(sort(r)), sort(v))
+        @test sortperm(r) isa StepRange
+        @test collect(sortperm(r)) == sortperm(v)
+        @test isequal(collect(r[sortperm(r)]), sort(v))
+    end
+    for r in (StepRangeLen(1., 0., 3), LinRange(1., 1., 3),
+              StepRangeLen(-0., -0., UInt(3)), LinRange(1f0, 1f0, Int128(3)),
+              StepRangeLen(1., 0//1, 5), StepRangeLen(1., big(0), 5),
+              StepRangeLen(1., BigFloat(0), 5), StepRangeLen(big"1.", 0, 5),
+              StepRangeLen(1., 0, big(5)),
+              StepRangeLen(1., 0, 5), range(1., 1.; length=3))
+        u = unique(r)
+        @test u isa typeof(r)
+        @test isequal(collect(u), [first(r)])
+    end
+    r = StepRangeLen(1., -eps()/4, 10)
+    @test sort(r) isa typeof(r)
+    @test isequal(collect(sort(r)), sort(collect(r)))
+    # Ties need a stable permutation. Even equal endpoints can hide other values.
+    for r in (StepRangeLen(1f0, -eps(Float32)/4, UInt(9)), LinRange(-0., -0., 4),
+              LinRange(floatmin(BigFloat), floatmin(BigFloat), 5))
+        v = collect(r)
+        r isa LinRange{BigFloat} && @test collect(sortperm(r)) == sortperm(v)
+        @test isequal(collect(unique(r)), unique(v))
+        @test allunique(r) == allunique(v)
+        @test allequal(r) == allequal(v)
+    end
+end
+
+@testset "Singleton reference follows the rounded element" begin
+    for T in (Float16, Float32), a in (1.0 + 2.0^-30, 0.1, -1.0 - 2.0^-30)
+        r = StepRangeLen{T}(a, 0., 3)
+        u = @inferred unique(r)
+        @test u === (T(a):T(a))
+        @test only(u .- 1.) === only((T(a):T(a)) .- 1.)
+    end
+end
+
+@testset "Unique has a concrete range type even for empty input" begin
+    r = LinRange(1., 3., 0)
+    @test eltype([unique(c) for c in Iterators.partition(r, 3)]) === typeof(r)
+    for s in (LinRange(big"1.", big"2.", 3), StepRangeLen(1., 1., UInt(3)),
+              range(1., step=-1e-17, length=2), LinRange(1., nextfloat(1.), 5))
+        @test isequal(collect(@inferred unique(s)), unique(collect(s)))
+        @test typeof(unique(s)) === typeof(s)
+    end
+    @test allequal(collect(LinRange(floatmin(BigFloat), floatmin(BigFloat), 5)))
+end
+
+@testset "Distinct rounded range elements" begin
+    for r in (LinRange(1., nextfloat(1.), 5), LinRange(-0., 0., 2),
+              StepRangeLen(-0., 0., 5, 3), StepRangeLen(1., eps()/4, 10),
+              StepRangeLen(NaN, 0., 4), StepRangeLen(1., Inf, 3, 2),
+              LinRange(NaN, NaN, 5), StepRangeLen(1., Inf, 5, 3),
+              StepRangeLen(Inf, floatmax(), 5, 3), StepRangeLen(-Inf, floatmax(), 5),
+              range(2., 2., length=20), StepRangeLen(1., 0., 0))
+        v = collect(r)
+        @test isequal(collect(unique(r)), unique(v))
+        @test allunique(r) == allunique(v)
+    end
+    r = 0.0:0.1:1.0
+    @test unique(r) === r
+end
+
+@testset "The type of a sorted range does not depend on ties" begin
+    for r in (range(1e308, 0.; length=5), StepRangeLen(1., 0., 3), LinRange(1., 1., 3))
+        @test (@inferred sort(r)) isa typeof(r)
+        @test (@inferred sortperm(r)) isa StepRange
+    end
+end
+
+# A StepRange cannot permute whole tied blocks in stable order (#373).
+# Keep the value and indexing tests separate from that open question.
+@testset "Stable permutations that are not arithmetic progressions" begin
+    for r in (LinRange(nextfloat(1.), 1., 5), LinRange(NaN, 1., 4),
+              StepRangeLen(1., -eps()/4, 10), StepRangeLen(1f0, -eps(Float32)/4, UInt(9)))
+        v = collect(r)
+        @test isequal(collect(sort(r)), sort(v))
+        @test_broken collect(sortperm(r)) == sortperm(v)
+        @test isequal(collect(r[sortperm(r)]), sort(v))
+        @test issorted(r) == issorted(v)
+    end
+    for r in (LinRange(-0., -0., 4), StepRangeLen(1., Inf, 3, 2))
+        v = collect(r)
+        @test_broken isequal(collect(sort(r)), sort(v))
+        @test_broken collect(sortperm(r)) == sortperm(v)
+        @test_broken isequal(collect(r[sortperm(r)]), sort(v))
+        @test issorted(r) == issorted(v)
+    end
+    # Reversing this step changes the sign of the reference at zero.
+    r = StepRangeLen(-0., -1., 5, 3)
+    v = collect(r)
+    @test_broken isequal(collect(sort(r)), sort(v))
+    @test collect(sortperm(r)) == sortperm(v)
+    @test_broken isequal(collect(r[sortperm(r)]), sort(v))
+    @test issorted(r) == issorted(v)
+end
+
+@testset "Order of rounded range elements" begin
+    for r in (range(1., 2., length=UInt(5)), StepRangeLen(1., 0.25, UInt(5)))
+        @test isequal(collect(@inferred r[1:5]), collect(r))
+        @test isequal(collect(@inferred r[5:-1:1]), reverse(collect(r)))
+    end
+    # Reversing the order of interpolation can change the last bit (#3429).
+r = LinRange(1., 0., 4)
+v = collect(r)
+@test_broken isequal(collect(sort(r)), sort(v))
+@test collect(sortperm(r)) == sortperm(v)
+@test_broken isequal(collect(r[sortperm(r)]), sort(v))
+@test issorted(r) == issorted(v)
+for r in (LinRange(-0., 0., 3),
+              StepRangeLen(-0., 0., 5, 3),
+              StepRangeLen(-Inf, Inf, 2, 2), range(3.1, -1.0, length=9),
+              StepRangeLen{Float64,Float64,Float64,UInt8}(-Inf, Inf, 2, 2),
+              StepRangeLen{AbstractFloat}(1., -1., 4),
+              LinRange{Union{Float32,Float64}}(1f0, 0f0, 2))
+        v = collect(r)
+        @test isequal(collect(sort(r)), sort(v))
+        @test collect(sortperm(r)) == sortperm(v)
+        @test isequal(collect(r[sortperm(r)]), sort(v))
+        @test issorted(r) == issorted(v)
+    end
+    r = 0.0:0.1:1.0
+    @test sort(r) === r
+    @test sort(reverse(r)) === r
+    @test sortperm(reverse(r)) isa AbstractRange
+end
+
+@testset "Range fields after deduplication and full slices" begin
+    r = StepRangeLen(-0., 0., 3)
+    @test first(-(@inferred unique(r))) === -0.0
+    @test first(-(@inferred r[1:3])) === -0.0
+    u = @inferred unique(range(0.1, 0.1, length=4))
+    @test first(u .+ 0.2) === 0.3
+    @test u === oftype(u, 0.1:0.1)
+    t = StepRangeLen{Float64}(1, 0, 3)
+    @test step(@inferred unique(t)) === 1.
+    @test Base._constant_range(t)
+    r = StepRangeLen{Float64}(Int8(1), typemin(Int8), 3)
+    @test (@inferred r[1:3]).step === Int(typemin(Int8))
+    @test collect(reverse(r[1:3])) == reverse(collect(r))
+    r = StepRangeLen(1., Int8(1)//Int8(2), 3)
+    @test (@inferred r[1:3]).step === 1//2
+    r = StepRangeLen{Float64,Float64,Real,Int}(1., 1, 3)
+    @test (@inferred -r) isa typeof(r)
+end
+
+@testset "Unsigned displacements preserve NaN bits" begin
+    for T in (Float16, Float32, Float64), x in (T(NaN), -T(NaN))
+        r = StepRangeLen(one(T), x, UInt(5), UInt(3))
+        @test bitstring.(collect(r)) == bitstring.(collect(StepRangeLen(one(T), x, 5, 3)))
+    end
+end
+
+@testset "Unsigned offsets at negative zero and infinity" begin
+    for L in (UInt8, UInt, UInt128), i in (3, 5)
+        for (a, h) in ((-0., -0.), (Inf, floatmax()))
+            r = StepRangeLen{Float64,Float64,Float64,L}(a, h, 5, i)
+            @test all(isequal(a), r)
+            @test isequal(collect(sort(r)), fill(a, 5))
+            @test collect(sortperm(r)) == 1:5
+            L === UInt8 || @test isequal(collect(r[sortperm(r)]), fill(a, 5))
+        end
+    end
+end
+
+@testset "LinRange reversal keeps the public interpolation fields" begin
+    r = LinRange(0., 1., 4)
+    s = @inferred reverse(r)
+    @test s === LinRange(1., 0., 4)
+    @test s.lendiv == 3
+    @test s[2] === 1 - 1/s.lendiv
+    @test_broken s[2] === r[3] # #3429 requires more than the endpoints.
+    @test (LinRange(1., 2., 6) .- (1:6))[2] === -0.8
+    @test (-r)[2] === (.-r)[2] === -r[2]
+    @test (2 .* r)[2] === 2 * r[2]
+    @test (LinRange(1., 1., 4) - r)[2] === 1 - r[2]
+    for T in (Float16, Float32, Float64, BigFloat), L in (Int, UInt)
+        for n in (3, 4, 5, 17)
+            x = LinRange{T,L}(1, 0, n)
+            y = reverse(x)
+            @test y.lendiv === L(n-1)
+            @test isequal(collect(y), collect(LinRange{T,L}(0, 1, n)))
+        end
+    end
+    for b in (big"-0.0", big"-Inf"), n in (3, 5)
+        x = LinRange(big"-Inf", b, n)
+        @test isequal(collect(sort(x)), sort(collect(x)))
+        @test collect(sortperm(x)) == sortperm(collect(x))
     end
 end
 
@@ -2091,6 +2985,36 @@ Base.div(x::UDisplacement, y::UDisplacement) = UDisplacement(div(x.val, y.val))
     end
 end
 
+# Intersection must not require checked multiplication or a signed counterpart.
+struct RangeInt <: Integer
+    val::Int
+end
+RangeInt(x::RangeInt) = x
+Base.:-(a::RangeInt) = RangeInt(-a.val)
+for op in (:+, :-, :*, :div, :rem, :mod, :gcd, :lcm)
+    @eval Base.$op(a::RangeInt, b::RangeInt) = RangeInt($op(a.val, b.val))
+end
+Base.gcdx(a::RangeInt, b::RangeInt) = map(RangeInt, gcdx(a.val, b.val))
+Base.:<(a::RangeInt, b::RangeInt) = a.val < b.val
+Base.:<=(a::RangeInt, b::RangeInt) = a.val <= b.val
+Base.promote_rule(::Type{RangeInt}, ::Type{Int}) = RangeInt
+Base.convert(::Type{RangeInt}, a::Int) = RangeInt(a)
+
+@testset "Intersection with a user integer" begin
+    r(a, b, c) = RangeInt(a):RangeInt(b):RangeInt(c)
+    @test intersect(r(1, 2, 10), r(1, 3, 10)) === r(1, 6, 7)
+    @test intersect(r(9, -2, 1), r(2, 3, 9)) === r(5, -6, 5)
+    @test isempty(intersect(r(1, 2, 9), r(2, 2, 10)))
+end
+
+Base.:+(x::Float64, y::RangeInt) = x + y.val
+@testset "A user step without a Float64 conversion" begin
+    r = StepRangeLen(0.5, RangeInt(1), 5, 3)
+    v = collect(r)
+    @test collect(2 .- r) == 2 .- v
+    @test collect(2 .* r) == collect(r .* 2) == 2 .* v
+end
+
 end # module NonStandardIntegerRangeTest
 
 @testset "Issue #26619" begin
@@ -2218,6 +3142,31 @@ end
     @test BigFloat(-1):BigFloat(1) == BigFloat[-1, 0, 1]
     @test BigFloat(1):BigFloat(-1):BigFloat(-1) == BigFloat[1, 0, -1]
     @test length(BigFloat(1):BigFloat(1)) == 1
+end
+
+@testset "Empty ranges starting at infinity" begin
+    for T in (Float64, BigFloat)
+        x, y = T(1), T(Inf)
+        @test isempty(range(y, x))
+        for (a, s, b) in ((y, x, x), (y, x, -y), (-y, -x, x), (-y, -x, y))
+            @test isempty(a:s:b)
+            @test length(a:s:b) isa typeof(length(x:x))
+        end
+        @test_throws InexactError y:y
+        @test_throws InexactError y:-x:x
+    end
+end
+
+@testset "NaN cannot determine a range length" begin
+    for T in (Float64, BigFloat)
+        x, y = T(1), T(NaN)
+        @test_throws InexactError x:y
+        for s in (x, -x)
+            @test_throws InexactError x:s:y
+            @test_throws InexactError y:s:x
+            @test_throws InexactError range(x, s; step=y)
+        end
+    end
 end
 
 @testset "Issue #30944 ranges with non-IEEEFloat types" begin
@@ -2389,6 +3338,10 @@ end
 end
 
 @testset "Bool indexing of ranges" begin
+    for r in (0.0:1.0, 0:1, 0:1:1, LinRange(0, 1, 2), StepRangeLen(0, 1, 2), 0.0f0:1.0f0), s in (false:true, StepRange(true, -1, false))
+        @test r[s] == collect(r)[s] == collect(r)[collect(s)]
+    end
+
     @test_throws ArgumentError Base.OneTo(true)
     @test_throws ArgumentError Base.OneTo(true:true:true)
 
@@ -2701,6 +3654,32 @@ end
 @test length(range(typemax(Int), length=0, step=UInt(2))) === 0
 @test isempty(range(typemax(Int), length=0, step=UInt(2)))
 
+@testset "range with an unsigned length of zero" begin
+    for L in (UInt8, UInt16, UInt32, UInt64, UInt128)
+        # `L` can be narrower than the type of the start or stop, or not
+        for T in (Int8, Int16, Int32, Int64, Int128, BigInt, UInt64, Float64, Rational{Int})
+            r = @inferred range(T(5); length=L(0))
+            @test isempty(r)
+            @test length(r) == 0
+            @test first(r) == 5
+            @test typeof(r) === typeof(range(T(5); length=L(1)))
+            r = @inferred range(; stop=T(5), length=L(0))
+            @test isempty(r)
+            @test length(r) == 0
+            @test first(r) == 6
+            @test typeof(r) === typeof(range(; stop=T(5), length=L(1)))
+        end
+        @test range(5; length=L(0)) == 5:4
+        @test isempty(range('c'; length=L(0)))
+        @test isempty(range(; stop='c', length=L(0)))
+        # shorter by one than a range with one element
+        @test range(5; length=L(1)) == range(; stop=5, length=L(1)) == 5:5
+    end
+    # the empty range is the same as with a signed length
+    @test range(5; length=0x00) === range(5; length=0) === 5:4
+    @test range(; stop=5, length=0x00) === range(; stop=5, length=0) === 6:5
+end
+
 @test length(range(1, length=typemax(Int128))) === typemax(Int128)
 
 @testset "firstindex(::StepRange{<:Base.BitInteger})" begin
@@ -2960,6 +3939,64 @@ end
     @test StepRange(r) isa StepRange{Date,Day}
 end
 
+@testset "cmp of a long range with a prefix" begin
+    lo, hi = typemin(Int), typemax(Int)
+    for r in (lo:hi, 0:hi, hi:-1:lo, 0//1:hi//1, hi//1:-1//1:0//1)
+        v = eltype(r)[]
+        for x in Iterators.take(r, 4)
+            @test cmp(r, v) == 1
+            @test cmp(v, r) == -1
+            push!(v, x)
+        end
+    end
+    @test cmp(0//1:hi//1, 0//1:3//1) == 1
+    @test cmp(hi//1:-1//1:0//1, hi//1:-1//1:(hi-3)//1) == 1
+end
+
+@testset "long ranges with empty axes" begin
+    for r in (typemin(Int):typemax(Int), typemax(Int):-1:typemin(Int), zero(UInt):typemax(UInt)),
+        v in (Int[], LinRange(0, 1, 0), StepRangeLen(1, 1, 0))
+        @test r != v
+        @test v != r
+        @test !isequal(r, v)
+        @test !isequal(v, r)
+    end
+end
+
+@testset "cmp of integer ranges whose length overflows" begin
+    lo, hi = typemin(Int), typemax(Int)
+    # In lexicographic order
+    ranges = AbstractRange[
+        1:0,
+        lo:lo,
+        lo:0,
+        lo:hi,
+        lo:2:0,
+        lo:2:hi,
+        0:0,
+        0:-1:lo,
+        0:5,
+        0:1:6,
+        0:hi,
+        0:2:4,
+        0:2:hi,
+        5:5,
+        5:-1:lo,
+        hi:hi,
+        hi:-1:5,
+        hi:-1:0,
+        hi:-1:lo,
+        Base.IdentityUnitRange(2:3),
+        Base.IdentityUnitRange(2:hi),
+    ]
+    for (i, a) in pairs(ranges), (j, b) in pairs(ranges)
+        @test cmp(a, b) == cmp(i, j)
+    end
+    @test sort([0:hi, 0:5]) == [0:5, 0:hi]
+    @test cmp(UInt(0):typemax(UInt), UInt(0):UInt(5)) == 1
+    @test cmp(Int128(0):typemax(Int128), 0:5) == 1
+end
+
 const EXAMPLE_RANGES = AbstractRange[
     1:10,
     1:5,
@@ -2981,10 +4018,1682 @@ const EXAMPLE_RANGES = AbstractRange[
     'a':'z',
     LinRange(0.3376448676263234, 1.509664528429199, 3),
     range(0.3376448676263234, step=0.5860098304014378, length=3),
+    # Some of these share the first and the last element, but not those in between
+    0:0.1:0.30000000000000004,
+    range(0, 0.30000000000000004, length=4),
+    0:0.1:0.5000000000000001,
+    LinRange(0.0, 0.8, 5),
+    LinRange(0.0, 1.0, 6),
+    StepRange{Date,Period}(Date(2019, 1, 1), Month(1), Date(2019, 4, 1)),
+    StepRange{Date,Period}(Date(2019, 1, 1), Day(30), Date(2019, 4, 1)),
+    # `==` and `isequal` disagree about the first elements
+    StepRangeLen(NaN, 1.0, 3),
+    StepRangeLen(NaN, 1.0, 4),
+    UnitRange(-0.0, 2.0),
+    UnitRange(0.0, 2.0),
 ]
 
 @testset "cmp(::AbstractRange, ::AbstractRange)" begin
+    # StepRangeLen uses the same reference, step and offset throughout a shared prefix.
+    n = 10^9
+    for a in (LinRange(0., 1., n), LinRange{Int}(1, n, n), 0.:n-1, StepRangeLen(1, 1, n))
+        @test a == copy(a)
+        @test cmp(a, copy(a)) == 0
+    end
+    @test cmp(StepRangeLen(0., 0.1, n), StepRangeLen(0., 0.1, n+1)) == -1
+    @test cmp(StepRangeLen(1, 1, n+1), StepRangeLen(1, 1, n)) == 1
+
     for a in EXAMPLE_RANGES, b in EXAMPLE_RANGES
         @test try cmp(a, b) catch e; e end == try cmp(collect(a), collect(b)) catch e; e end
     end
+
+    # Too long to compare all elements
+    n = Int64(10)^15
+    @test cmp(1:n, 1:n) == 0
+    @test cmp(1:n, 1:n+1) == -1
+    @test cmp(n:-2:1, n:-2:3) == 1
+    @test cmp(1:2:n, 1:3:n) == -1
+end
+
+@testset "Machine steps with BigInt references" begin
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        r = StepRangeLen(big(1), T(1), 3)
+        @test step(@inferred reverse(r)) === -one(T)
+        @test step(@inferred -r) === -one(T)
+        @test step(@inferred broadcast(-, r, r)) === zero(T)
+        @test step(@inferred 2r) === step(@inferred r*2) === 2*one(T)
+        for d in (typemin(T), typemax(unsigned(T)))
+            s = StepRangeLen(big(1), d, 3)
+            @test step(s .- s) === zero(d)
+        end
+    end
+    r = StepRangeLen(big(1), true, 3)
+    @test step(@inferred reverse(r)) === -1
+    @test step(@inferred 2r) === step(@inferred r*2) === 2
+    z = StepRangeLen(big(1), UInt(0), 3)
+    @test step(z * -1) === step(-1 * z) === UInt(0)
+    @test step(StepRangeLen(big(1), typemin(Int), 1) * 2) === 0
+    # The machine step and displacement can still overflow.
+    a = StepRangeLen(big(1), big(1), 3)
+    b = StepRangeLen(big(1), typemin(Int), 3)
+    @test_broken step(a .- b) == 1 - big(typemin(Int))
+    r = StepRangeLen(big(1), typemax(Int), 3)
+    @test_broken first(reverse(r)) == 1 + 2 * big(typemax(Int))
+
+    # These steps wrap in their machine types. The displacement must use
+    # the same arithmetic to recover the elements on the left of the reference.
+    for T in (Int, Int128)
+        d = typemin(T)
+        r = @inferred reverse(StepRangeLen(big(1), d, 2))
+        @test step(r) === -d
+        @test collect(r) == [1 + big(d), big(1)]
+        for d in (one(unsigned(T)), typemax(unsigned(T)) ÷ 2)
+            r = StepRangeLen(big(1), d, 3, 3)
+            for s in ((@inferred -r), (@inferred r * -1), (@inferred -1 * r))
+                @test step(s) === -d
+                @test collect(s) == [2 * big(d) - 1, big(d) - 1, big(-1)]
+            end
+        end
+    end
+    for T in (Int8, Int16, Int32, Int64), d in (-one(T), typemin(T))
+        T === Int && d == typemin(T) && continue
+        sizeof(T) > sizeof(UInt) && continue
+        r = StepRangeLen(big(1), d, 3, 3)
+        for s in ((@inferred UInt(2) * r), (@inferred r * UInt(2)))
+            @test step(s) === UInt(2) * d
+            @test collect(s) == [2 - 4 * big(d), 2 - 2 * big(d), big(2)]
+        end
+    end
+end
+
+@testset "narrow steps with wide elements" begin
+    for d in (Int8(1), Int16(1), Int32(1))
+        r = StepRangeLen(7, d, 3)
+        @test typeof(@inferred reverse(r)) === typeof(@inferred -r) === typeof(r)
+        @test typeof(@inferred broadcast(-, r)) === typeof(@inferred broadcast(-, 1, r)) === typeof(r)
+        for s in (r, 7:d:9)
+            @test typeof(@inferred broadcast(*, d, s)) === typeof(@inferred broadcast(*, s, d)) === typeof(r)
+        end
+    end
+    # A wider step would change the type even when no arithmetic overflows.
+    r = StepRangeLen(1000, Int8(-128), 8)
+    v = collect(r)
+    @test_broken collect(reverse(r)) == reverse(v)
+    @test_broken collect(-r) == collect(.-r) == -v
+    @test_broken collect(1 .- r) == 1 .- v
+    for a in (Int8(-1), Int8(3)) # the product of the steps is no Int8
+        @test_throws OverflowError a .* r
+        @test_throws OverflowError r .* a
+    end
+    r = StepRangeLen(0, Int8(100), 4)
+    v = collect(r)
+    @test collect(reverse(r)) == reverse(v)
+    @test collect(-r) == collect(.-r) == -v
+    @test collect(1 .- r) == 1 .- v
+    @test collect(Int8(-1) .* r) == collect(r .* Int8(-1)) == -v
+    @test_throws OverflowError Int8(3) .* r
+    @test_throws OverflowError r .* Int8(3)
+    @test collect(3 .* r) == collect(r .* 3) == 3 .* v
+end
+
+@testset "a scaled step that wraps around in its narrow type" begin
+    for (r, x) in ((0:Int8(2):2, Int8(127)), (0:Int16(300):900, Int16(200)), (0:0xc8:600, 0x02),
+                   (0x0000000000000005:Int8(-1):0x0000000000000003, Int8(-128)), (big(0):Int8(100):200, Int8(3)),
+                   (StepRangeLen(1.5, Int8(100), 3), Int8(3)), (StepRangeLen(1//2, Int8(100), 3), Int8(3)))
+        @test_throws OverflowError r .* x
+        @test_throws OverflowError x .* r
+    end
+    # the step is not used, or every element wraps around as the step does, or none can show the step
+    for (r, x) in ((0:Int8(2):0, Int8(127)), (0:Int8(2):-1, Int8(127)), (Int8(0):Int8(100):Int8(100), Int8(3)),
+                   (0:typemax(Int)÷2+1:typemax(Int)÷2+1, 4), (0:typemax(Int):typemax(Int), typemax(Int)), (StepRangeLen(1e300, Int8(100), 3), Int8(3)))
+        @test collect(r .* x) == collect(x .* r) == collect(r) .* x
+        @test typeof(step(r .* x)) === typeof(step(r) * x)
+    end
+    r = 0:Int8(2):8
+    @test (@inferred broadcast(*, r, Int8(15))) === (@inferred broadcast(*, Int8(15), r)) === StepRangeLen(0, Int8(30), 5)
+end
+
+@testset "signed strides on unsigned ranges and overflowing step products" begin
+    for T in (UInt8, UInt16, UInt32, UInt64, UInt128)
+        # an empty slice at the end of the type has no room for a step of -1, but it's no error
+        for (r, i) in ((typemax(T):one(T):typemax(T), 1), (T(5):one(T):T(5), 1), (T(5):one(T):T(5), 2))
+            u = r[Int8(i):Int8(-1):Int8(i+1)]
+            @test isempty(u) && eltype(u) === T
+        end
+        for r in (T(0):T(1):T(9), StepRangeLen(T(0), T(1), 10)),
+                s in (3:-1:1, Int8(4):Int8(-2):Int8(2))
+            u = r[s]
+            @test eltype(u) === T
+            @test collect(u) == collect(r)[s]
+            @test step(u) == step(s)
+            @test !issorted(u)
+            @test sum(u) == sum(collect(u))
+        end
+        @test (1:-1:-2)[T(1):T(2):T(3)] == [1, -1]
+    end
+    for T in (Int8, Int16, Int32, Int64, Int128)
+        r = zero(T):typemin(T):typemin(T)
+        if sizeof(T) < sizeof(Int)
+            @test collect(r[2:-1:1]) == reverse(collect(r))
+        else # the step 2^63 or 2^127 doesn't fit
+            @test_throws OverflowError r[2:-1:1]
+        end
+        @test r[2:-1:2] == [typemin(T)]
+        sizeof(T) < sizeof(Int) || @test (@inferred r[1:1:0]) isa StepRange{T,T}
+    end
+end
+
+@testset "counted ends of ordinal ranges" begin
+    for r in ('a':'c', 'f':-2:'a', 1//3:1//3:5//3, Date(2024):Day(1):Date(2024,1,5)),
+            f in (first, last), n in 0:6
+        @test f(r, n) == f(collect(r), n)
+    end
+    for T in (Int8, Int16, Int32, Int64, Int128), f in (first, last), n in 0:3
+        r = zero(T):typemin(T):typemin(T)
+        @test f(r, n) == f(collect(r), n)
+    end
+end
+
+@testset "reverse with a large unsigned step" begin
+    for T in (UInt8, UInt16, UInt32, UInt64, UInt128), st in (typemax(T), one(T) << (8sizeof(T)-1))
+        r = StepRange(zero(T), st, st)
+        @test collect(reverse(r)) == reverse(collect(r))
+    end
+end
+
+@testset "positive strides with a narrow signed step" begin
+    for r in (Int8(-128):Int8(65):Int8(127), Int8(127):Int8(-65):Int8(-128),
+              StepRangeLen(Int8(-128), Int8(65), 4), StepRangeLen(Int8(127), Int8(-65), 4))
+        for s in (Int8(1):Int8(2):Int8(3), Int8(3):Int8(-2):Int8(1))
+            @test collect(r[s]) == collect(r)[s]
+        end
+    end
+end
+
+# The type of a sum is the common one of the length, the elements and the step,
+# provisional, crutcher/verne#3582
+@testset "type of the sum of a range from $T by $S" for T in (Int8, UInt8, Int32, UInt32, Int, UInt, Int128),
+        S in (Int8, UInt8, UInt16, Int, UInt, UInt128)
+    r = StepRange(T(1), S(2), T(7))
+    @test (@inferred sum(r)) === promote_type(typeof(length(r)), T, S)(16)
+    @test sum(r[1:0]) === promote_type(typeof(length(r)), T, S)(0)
+end
+# So ranges of small integers with a step of their type have an `Int` as their sum
+range_sum_type(T) = sizeof(T) < sizeof(Int) ? Int : typeof(sum(T[]))
+@testset "integer range sums" begin
+    for T in (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128)
+        lo, hi = typemin(T), typemax(T)
+        for r in (T(2):T(1), T(0):T(3), T(0):T(3):T(12), T(8):-2:T(0), hi-T(9):hi)
+            @test (@inferred sum(r)) === sum(collect(r)) % range_sum_type(T)
+        end
+        for r in (lo:hi, lo:hi-one(T), zero(T):hi, lo:T(2):hi, StepRange(hi, -1, lo))
+            n = abs(big(last(r))-first(r)) ÷ abs(big(step(r))) + 1
+            s = (big(first(r)) + last(r)) * n ÷ 2
+            @test (@inferred sum(r)) === s % range_sum_type(T)
+        end
+    end
+end
+
+@testset "integer sums when the stored count is narrow" begin
+    for T in (Int8, Int16, Int32, UInt8, UInt16, UInt32), n in (3, 64, 126), off in (1, 2)
+        for d in (T <: Signed ? (1, -1) : (1,))
+            a = d > 0 ? typemax(T) : typemin(T)
+            r = StepRangeLen{T,T,T,T}(a, T(d), n, off)
+            @test (@inferred sum(r)) === sum(collect(r))
+        end
+    end
+    r = StepRangeLen{Int16,Int16,Int16,Int16}(Int16(32704), Int16(1), 128)
+    @test sum(r) === sum(collect(r)) === -64
+    for T in (Int8, UInt8, Int16, UInt16), a in (one(T), typemax(T))
+        r = StepRangeLen{T,T,T,T}(a, one(T), 2)
+        @test (@inferred sum(r)) === sum(collect(r))
+    end
+end
+
+@testset "Floating reference and integer stride" begin
+    # A machine step and displacement can wrap together. Changing just
+    # the step, or changing just the displacement, loses these results.
+    for T in (Int, Int128)
+        d = typemin(T)
+        r = StepRangeLen(0.5, d, 2)
+        s = @inferred reverse(r)
+        @test s === StepRangeLen(0.5, d, 2, 2)
+        @test collect(s) == reverse(collect(r))
+        @test_broken first(StepRangeLen(0.5, d, 2, 2)) == 0.5 - Float64(d) # direct construction, #376
+        u = StepRangeLen(0.5, one(unsigned(T)), 3, 3)
+        @test collect(@inferred -u) == [1.5, 0.5, -0.5]
+        # A zero multiplier may require a floating step to keep signed zeros.
+        Z = StepRangeLen{Float64,Float64,Float64,Int}
+        @test collect(@inferred Z u * -1) == collect(@inferred Z -1 * u) == [1.5, 0.5, -0.5]
+    end
+    for d in (UInt(1), UInt128(2), typemax(UInt128), typemin(Int)), n in (5, UInt(5))
+        for k in (2, 4)
+            r = StepRangeLen(0.5, d, n, k)
+            v = [0.5 + Float64((i-k)*big(d)) for i in 1:5]
+            @test_broken collect(r) == v
+            if n isa Int && (d == 1 || d == 2)
+                @test collect(reverse(r)) == reverse(v)
+            else
+                @test_broken collect(reverse(r)) == reverse(v)
+            end
+            @test_broken collect(r[5:-1:1]) == reverse(v)
+            @test_broken collect(r[5:-2:1]) == v[5:-2:1]
+            @test sum(r) == sum(v)
+        end
+    end
+end
+
+@testset "Integer strides of floating ranges have a fixed type" begin
+    for n in (5, big(5)), d in (1, 1.), i in (1, big(1))
+        r = StepRangeLen(1., d, n)
+        @test typeof(r[i:5i]) === typeof(r[i:4i])
+        @test isequal(collect(r[i:5i]), collect(r))
+    end
+    for d in (big(1), big(0.5), 0.5)
+        r = StepRangeLen(0.5f0, d, 5)
+        @test typeof(r[1:5]) === typeof(r[1:4])
+        @test isequal(collect(r[1:5]), collect(r))
+    end
+    r = StepRangeLen(1.0, 1, 5)
+    @test (@inferred r[1:4][1:3]) === StepRangeLen(1.0, 1, 3)
+    @test (@inferred reverse(@inferred reverse(r))) === (@inferred -(@inferred -r)) === r
+    Z = StepRangeLen{Float64,Float64,Float64,Int}
+    @test (@inferred Z broadcast(*, 2, r)) === StepRangeLen(2.0, 2, 5)
+    @test 2 .* (2 .* r) === (r .* 2) .* 2 === StepRangeLen(4.0, 4, 5)
+    for d in (Int8(1), Int(1), UInt(1), Int128(1), UInt128(1))
+        r = StepRangeLen(0.5, d, 5)
+        @test (@inferred r[1:5]).step === (@inferred r[1:4]).step === d * 1
+        @test reverse(r).step === (.-r).step === (2 .- r).step === -signed(d)
+        @test (r .* 2).step === (2 .* r).step === 2 * d
+    end
+    for d in (typemin(Int), typemax(UInt), typemin(Int128), typemax(UInt128))
+        r = StepRangeLen(0.5, d, 5, 3)
+        v = [0.5 + Float64((i-3)*big(d)) for i in 1:5]
+        @test_broken collect(-r) == -v
+        @test_broken collect(.-r) == -v
+        @test_broken collect(2 .* r) == collect(r .* 2) == 2 .* v
+        @test_broken collect(r[5:-2:1]) == v[5:-2:1]
+    end
+end
+
+@testset "Integer reference and floating stride" begin
+    r = StepRangeLen{Float64,UInt8,Float64,UInt8}(0xff, 0., 200)
+    @test sum(r) == sum(collect(r)) == 51000.0
+    # an unsigned offset doesn't wrap (crutcher/verne#3585)
+    @test collect(StepRangeLen(-1, 0.5, UInt(5), UInt(3))) == [-2.0, -1.5, -1.0, -0.5, 0.0]
+    @test sum(StepRangeLen{Union{Float32,Float64}}(0.5, 1., 0)) == 0.0
+    for a in (-1, typemin(Int), Int8(-127)), d in (0.5, -0.25),
+        n in (UInt(0), UInt(5), 5), k in 1:max(1,n)
+        r = StepRangeLen(a, d, n, k)
+        @test sum(r) == sum(collect(r))
+    end
+end
+
+@testset "StepRangeLen sums with integer storage" begin
+    for T in (Int8, UInt8, Int16, UInt16, Int, UInt, Int128, UInt128)
+        for r in (StepRangeLen{T}(1, 1, 100), StepRangeLen{T}(1, 1, 0),
+                  StepRangeLen(T(20), T(1), UInt(31), UInt(21)),
+                  StepRangeLen(T(0), T(1), 24), StepRangeLen(typemax(T), -1, 10))
+            @test (@inferred sum(r)) === sum(collect(r))
+        end
+    end
+    y = typemax(Int) ÷ 16
+    @test (@inferred sum(y .* (-10:10))) === 0
+end
+
+@testset "offsets narrower than the elements" begin
+    for T in (Int128, UInt128)
+        r = StepRangeLen(T(20), T(1), UInt(31), UInt(21))
+        @test collect(r) == T.(0:30)
+        @test collect(r[1:10]) == T.(0:9)
+    end
+end
+
+@testset "empty slices at integer boundaries" begin
+    for T in (Int8, UInt8, Int, UInt, Int128, UInt128)
+        a, b = typemin(T), typemax(T)
+        # an empty slice whose ends don't fit is an error, see JuliaLang/julia#64284
+        @test_throws Union{OverflowError,InexactError} (a:one(T):a)[1:0]
+        @test_throws Union{OverflowError,InexactError} (b:b)[2:1]
+        @test_throws Union{OverflowError,InexactError} StepRange(b, -1, b)[1:0]
+        @test first((a+one(T):b)[1:0]) == a+one(T)
+    end
+end
+
+struct SliceIndex <: AbstractRange{Int}
+    calls::Base.RefValue{Int}
+end
+Base.first(::SliceIndex) = 1
+Base.last(::SliceIndex) = 3
+Base.length(::SliceIndex) = 3
+Base.step(s::SliceIndex) = (s.calls[] += 1; 1)
+let s = SliceIndex(Ref(0))
+    @test (2:2:8)[s] == 2:2:6
+    @test s.calls[] == 1
+end
+
+@testset "unsigned slice stride products" begin
+    for T in (UInt, UInt128)
+        r = T(1):(typemax(T) ÷ T(2) + one(T)):typemax(T)
+        @test r[T(1):T(2):T(2)] == [one(T)]
+        @test isempty(r[T(1):T(2):T(0)])
+    end
+    for T in (UInt8, UInt16, UInt32)
+        sizeof(T) < sizeof(Int) || continue
+        d = typemax(T) ÷ 2 + 1
+        for r in (T(0):T(d):typemax(T), T(1):T(d):T(0), StepRangeLen(T(0), T(d), 2))
+            for s in (T(1):T(2):T(0), T(1):T(2):T(length(r)))
+                isempty(s) && first(r) == 0 && r isa StepRange && continue # no room for the end
+                @test collect(r[s]) == collect(r)[s]
+                isempty(s) || @test step(r[s]) == 2d
+            end
+        end
+    end
+end
+
+@testset "mod with wrapped differences or counts" begin
+    for T in (Int8, UInt8, Int, UInt, Int128, UInt128)
+        a, b = typemin(T), typemax(T)
+        for r in (a:b, a:b-one(T), T(1):T(3), b-T(5):b, T(0):b)
+            m = big(last(r)) - first(r) + 1
+            for S in (Int8, UInt8, Int, UInt, Int128, UInt128), i in (typemin(S), one(S), typemax(S))
+                @test (@inferred mod(i, r)) == first(r) + mod(big(i) - first(r), m)
+            end
+        end
+        @test_throws DivideError mod(T(1), T(2):T(1))
+    end
+end
+
+@testset "negative offsets with unsigned lengths" begin
+    for T in (Int8, Int, Int128), L in (UInt, UInt128)
+        r = StepRangeLen(T(0), T(1), L(3), L(2))
+        @test (@inferred r[1]) === -one(T)
+        @test collect(r) == [-1, 0, 1]
+    end
+    for T in (Float32, Float64, Int, Int128), L in (Int, UInt)
+        r = StepRangeLen(T(20), T(1), L(31), L(21))
+        @test collect(r) == T.(0:30)
+        @test (@inferred r[1]) === zero(T)
+        @test collect(r[1:10]) == T.(0:9)
+    end
+end
+
+@testset "slice offsets before conversion" begin
+    for L in (UInt, UInt128)
+        @test StepRangeLen(0, 0x01, L(3), L(2))[1] === -1
+        for r in (range(1., 2., length=L(5)), StepRangeLen(1., 0.25, L(5)))
+            @test isempty(@inferred r[0:-1])
+            @test isempty(@inferred r[1:2:0])
+        end
+    end
+    for L in (Int64, UInt64)
+        k = L(2)^53
+        r = StepRangeLen(0.1, 1., k+2, k+1)
+        @test r[k:k+2][2] === r[k+1] === 0.1
+    end
+end
+
+@testset "LinRange equality with identical finite endpoints" begin
+    same_range(a, b) = a == b
+    for T in (AbstractFloat, Real, Number)
+        r = LinRange{T}(0., 1., 100_000)
+        s = LinRange{T}(0., 1., 100_000)
+        @test same_range(r, s)
+        @test @allocated(same_range(r, s)) < 1024
+        r = LinRange{T}(BigFloat(0), BigFloat(1), 100_000)
+        s = LinRange{T}(BigFloat(0), BigFloat(1), 100_000)
+        @test same_range(r, s)
+        @test @allocated(same_range(r, s)) < 1024
+        t = LinRange{T}(-Inf, Inf, 3)
+        @test t != t
+    end
+end
+
+@testset "LinRange equality includes the interpolated values" begin
+    for T in (Float16, Float32, Float64, BigFloat)
+        r = LinRange(T(Inf), T(Inf), 1)
+        @test (r == r) == (collect(r) == collect(r))
+    end
+    for T in (Float16, Float32, Float64, BigFloat), n in (0, 2, 3, 7),
+        (a, b) in ((-Inf, Inf), (Inf, 1.), (Inf, Inf), (NaN, 1.), (-0., 0.))
+        r = LinRange{T}(T(a), T(b), n)
+        @test (r == r) == (collect(r) == collect(r))
+    end
+    r = LinRange(complex(-0., 1.), complex(0., 0.), 4)
+    s = LinRange(complex(0., 1.), complex(-0., 0.), 4)
+    @test (r == s) == (collect(r) == collect(s))
+    for T in (AbstractFloat, Real, Number)
+        r = LinRange{T}(0., 0.1, 4)
+        s = LinRange{T}(big(0.), big(0.1), 4)
+        @test (r == s) == (collect(r) == collect(s))
+    end
+end
+
+# A sum of a range and a number is a range, also for small integers and without elements.
+@testset "shifted ranges are ranges" begin
+    for T in Base.BitInteger_types, r in (T(1):T(3), T(2):T(1), T(1):T(2):T(5))
+        for v in (r .+ T(1), T(1) .+ r, r .- T(1))
+            @test v isa OrdinalRange{T}
+            @test first(v) isa T
+        end
+    end
+end
+
+@testset "dotted addition and subtraction expand a singleton integer range" begin
+    for T in (Int, Int8, Int128), a in (T(1):T(1), T(1):T(2):T(1), Base.OneTo(T(1))),
+            b in (T(1):T(2), T(2):T(1), T(3):T(-1):T(1), Base.OneTo(T(3))), f in (+, -)
+        @test (@inferred broadcast(f, a, b)) == broadcast(f, collect(a), collect(b))
+        @test (@inferred broadcast(f, b, a)) == broadcast(f, collect(b), collect(a))
+        @test_throws DimensionMismatch f(a, b)
+        @test broadcast(f, a, a) === f(a, a)
+    end
+    @test_throws DimensionMismatch (1:2) .+ (1:3)
+    @test_throws DimensionMismatch (1:0) .- (1:2)
+end
+
+# crutcher/verne#3652
+struct CountedRange3652 <: AbstractUnitRange{Int}; n::Base.RefValue{Int}; end
+Base.first(r::CountedRange3652) = (r.n[] += 1; 1)
+Base.last(r::CountedRange3652) = (r.n[] += 1; 2)
+@testset "a shifted empty range stays empty" begin
+    for T in (Int8, UInt8, Int, UInt), r in Any[T(1):T(0), Base.OneTo(T(0)), typemin(T)+T(1):typemin(T), T(3):T(2):T(2), typemin(T)+T(1):T(3):typemin(T)]
+        for x in T[typemin(T), typemin(T)+T(1), 0, 1, 3, typemax(T)]
+            for s in (r .+ x, x .+ r, r .- x, x .- r, .-r)
+                @test isempty(s) && isempty(collect(s))
+            end
+            @test typeof(r .+ x) === typeof((T(1):T(1)) .+ x) || r isa StepRange
+        end
+    end
+    for r in (true:false, Base.IdentityUnitRange(1:0), Base.Slice(1:0)), x in (0, 1, typemax(Int), typemin(Int))
+        @test isempty(r .+ x) && isempty(x .+ r) && isempty(r .- x) && isempty(x .- r)
+    end
+    # Elements are never lost without a word
+    for f in (() -> (0xfe:0xff) .+ 0x01, () -> 0x01 .+ (0xfe:0xff), () -> (0x00:0x02) .- 0x01, () -> 0x01 .- (0x00:0x02),
+              () -> .-(0x00:0x02), () -> (0x00:0x80:0x80) .+ 0x80, () -> (Int8(126):Int8(127)) .+ Int8(1),
+              () -> (typemax(Int32)-Int32(1):typemax(Int32)) .+ Int32(1), () -> (Int8(-1):Int8(1)) .+ 0x0000)
+        @test_throws OverflowError f()
+    end
+    @test (0xfe:0xff) .+ 0x02 === 0x00:0x01
+    @test (Int8(100):Int8(101)) .+ Int8(100) === Int8(-56):Int8(-55)
+    @test isempty((UInt(1):3) .- 2)
+    @test (0x01:0x00) .- 0x00 === 0x01:0x00
+    @test (0x01:0x02) .- 0x01 === 0x00:0x01
+    @inferred (() -> (UInt(1):UInt(0)) .- UInt(1))()
+    # Another type's methods aren't called for it
+    n = Ref(0); r = CountedRange3652(n)
+    @test r .+ 1 === 2:3 && n[] == 2
+end
+
+@testset "a range times or plus a number has the right elements or throws" begin
+    # (a range doesn't keep the sign of a zero)
+    eq(r, v) = all(i -> isfinite(v[i]) ? r[i] ≈ v[i] : isequal(r[i], v[i]), eachindex(r, v))
+    right(f) = try eq(f(identity), f(collect)); catch e; e isa ArgumentError; end
+    for x in (Inf, -Inf, NaN, 1e308, -1e308, 0.0, 1.5), T in (Float64, Float32, Float16)
+        y = T(x)
+        for r in Any[1:3, 1:1, 1:0, 0:2, 0:0, -2:0, -2:2, 3:-1:-3, -3:2:3, UInt8(1):UInt8(3), T(1):T(3), T(-1.5):T(0.5):T(1.5), T(-1.5):T(1.5)]
+            for f in (c -> c(r) * y, c -> y * c(r), c -> c(r) .* y, c -> c(r) / y, c -> c(r) ./ y,
+                      c -> c(r) .+ y, c -> y .+ c(r), c -> c(r) .- y, c -> y .- c(r))
+                @test right(f)
+            end
+        end
+    end
+    for r in Any[1:3, 0:2, -2:2, 1.0:3.0, -1.0:0.5:2.0]
+        for f in (r -> r * Inf, r -> Inf * r, r -> r .* Inf, r -> r / 0, r -> r ./ 0,
+                  r -> -Inf .* r, r -> -0.0 .\ r, r -> r ./ -Inf, r -> -0.0 * r)
+            @test isequal(collect(f(r)), f(collect(r)))
+        end
+    end
+    for f in (r -> r * Inf, r -> Inf * r, r -> r .* Inf, r -> r / 0, r -> r ./ 0)
+        @test_throws ArgumentError f(-3:2:3)  # both signs of infinity without a NaN
+    end
+    for r in Any[1:3, 0:2, -2:2, -3:2:3, 1.0:3.0, -1.0:0.5:2.0]
+        @test_throws ArgumentError r * 1.7e308
+    end
+    @test collect((1:3) .* Inf32) == fill(Inf32, 3)
+    @test_throws ArgumentError (1.0:2.0) .+ Inf
+    @test_throws ArgumentError Inf .- (1//2:1//2:3//2)
+    @test collect(Base.IdentityUnitRange(2:4) ./ 0) == fill(Inf, 3)
+    @test_throws ArgumentError (-1.5f0:1f0:2.5f0) .* 1e308 # only the first infinite one would be wrong
+    # what a range can hold stays
+    @test collect((-3f0:-1f0) * floatmax(Float32)) == [-Inf32, -Inf32, -floatmax(Float32)]
+    @test collect((1f0:3f0) * floatmax(Float32)) == collect((3f0:-1f0:1f0) * floatmax(Float32))[3:-1:1] == [floatmax(Float32), Inf32, Inf32]
+    @test isequal(collect(Base.IdentityUnitRange(2:4) .* NaN), [NaN, NaN, NaN])
+    @test isequal(collect((1:3) * NaN), [NaN, NaN, NaN])
+    @test collect((1:3) .+ Inf) == [Inf, Inf, Inf]
+    @test collect((1:3) / Inf) == [0, 0, 0]
+    @test collect((1:3) * 5e307) == [5e307, 1e308, 1.5e308]
+    @test isempty((1:0) * Inf)
+    @test Base.infer_return_type(*, (UnitRange{Int}, Float64)) === typeof((1:3) * 2.0)
+end
+
+@testset "vcat of a range with a length that wraps" begin
+    for r in Any[typemin(Int):typemax(Int), typemin(UInt):typemax(UInt), typemin(Int):1:typemax(Int), typemax(Int):-1:typemin(Int)]
+        small = one(eltype(r)):eltype(r)(2)
+        @test_throws ArgumentError vcat(r)
+        @test_throws ArgumentError [r;]
+        @test_throws ArgumentError vcat(r, r)
+        @test_throws ArgumentError vcat(r, small)
+        @test_throws ArgumentError vcat(small, r)
+    end
+    @test_throws ArgumentError vcat(1:3, typemin(Int):typemax(Int)-1)
+    @test vcat(1:2, 5:6) == [1:2; 5:6] == [1, 2, 5, 6]
+    @test vcat(1:2:3, 2:1:1, 6:-1:5) == [1, 3, 6, 5]
+    @test vcat(typemin(Int8):typemax(Int8)) == collect(typemin(Int8):typemax(Int8))
+end
+
+@testset "left division of floating ranges" begin
+    for r in (1.0:3.0, 1.0:30.0, 2.0:-0.125:-1.0, 3.0:2.0, range(2.0, 2.0; length=1)),
+            x in (2.0, 3, -2//3)
+        @test (@inferred x \ r) === r / x
+        @test (@inferred x .\ r) === r / x
+    end
+end
+
+@testset "overflow and cancellation in sums of floating ranges" begin
+    for s in (1.0, -1.0)
+        @test (@inferred sum(range(s*1e307, s*9e307; length=9))) === s*Inf
+        @test sum(range(s*1e308, s*1e308; length=3)) === s*Inf
+        for n in (2, 6, 9)
+            @test sum(range(-s*1e308, s*1e308; length=n)) == 0.0
+        end
+        r = range(-s*1e308, s*9e307; length=9)
+        @test sum(r) == Float64(sum(big, collect(r)))
+    end
+    # Rounding the midpoint before multiplication would give a finite sum.
+    r = range(1.7976931348623158e307, 5.393079404586948e307; length=5)
+    @test sum(r) === Inf
+end
+
+@testset "overflow between rounded endpoints" begin
+    r = range(-3.932453732511313e307; step=5.617791046444735e307, length=4)
+    @test sum(r) === Inf
+    for x in (1.0, nextfloat(0.0))
+        @test sum(range(-1e308, 1e308; length=9) .+ x) === x
+    end
+end
+
+@testset "foldable floating range sums" begin
+    for s in (-1.0, 1.0)
+        @test sum(range(s*1e307, s*9e307; length=10^6)) === s*Inf
+    end
+    for L in (Int, UInt, Int32, UInt32)
+        T = Base.TwicePrecision{Float64}
+        effects = Base.infer_effects(sum, (StepRangeLen{Float64,T,T,L},))
+        @test Core.Compiler.is_foldable(effects)
+        @test Core.Compiler.is_nothrow(effects)
+    end
+end
+
+@testset "equality across StepRangeLen offsets" begin
+    # Conversion to BigInt happens after adding the machine reference.
+    q = typemax(Int) - 1
+    @test StepRangeLen{BigInt}(q, 1, 4) != StepRangeLen{BigInt}(Int128(q), 1, 4)
+    a, b = StepRangeLen(big(1), 1, 4096), StepRangeLen(big(2), Int32(1), 4096, 2)
+    @test a == b
+    @test (@allocated a == b) < 100_000
+    # With allocating arithmetic, walking the common prefix costs at least
+    # one allocation per element. Warm up each comparison first.
+    for x in (big(1), big(1)//2)
+        a, b = StepRangeLen(x, x, 4096), StepRangeLen(2x, x, 4096, 2)
+        @test a == b
+        @test (@allocated a == b) < 100_000
+    end
+end
+
+@testset "cmp across long common prefixes" begin
+    n = 4096
+    for x in (big(1), big(1)//2)
+        a, b = StepRangeLen(x, x, n), StepRangeLen(2x, x, n+1, 2)
+        @test cmp(a, b) == -1
+        @test (@allocated cmp(a, b)) < 100_000
+    end
+    x = big(1)//2
+    a, b = LinRange(x, n*x, n), LinRange(x, (n+1)*x, n+1)
+    @test cmp(a, b) == -1
+    @test (@allocated cmp(a, b)) < 100_000
+    x = BigFloat(1)
+    a, b = LinRange(x, x, n), LinRange(x, x, n+1)
+    @test cmp(a, b) == -1
+    @test (@allocated cmp(a, b)) < 100_000
+end
+
+@testset "constant range intersections" begin
+    r = 1.0:1.0:100_000.0
+    for c in (StepRangeLen(1.0, 0.0, 50_000), LinRange(1.0, 1.0, 50_000),
+              StepRangeLen{Float64}(1, 0, 50_000), StepRangeLen{Float64}(1//1, 0//1, 50_000))
+        for (a, b) in ((c, r), (r, c))
+            @test intersect(a, b) == [1.0]
+            @test (@allocated intersect(a, b)) < 100_000
+        end
+    end
+end
+
+@testset "Compiler effects of rounded range predicates" begin
+    for r in (1.:0.1:2., StepRangeLen(1., 1., 5), LinRange(1., 2., 5)),
+            f in (issorted, allequal, allunique)
+        effects = Base.infer_effects(f, (typeof(r),))
+        @test Core.Compiler.is_nothrow(effects)
+        @test Core.Compiler.is_foldable(effects)
+    end
+    # Integer displacements wrap. A value inside the previous extrema
+    # can be new or it can repeat an earlier, non-adjacent element.
+    for r in (StepRangeLen(0., typemax(Int), 5),
+              StepRangeLen(0., typemin(Int) ÷ 2, 5),
+              StepRangeLen(1., eps()/8, 5), StepRangeLen(-0., 0., 5, 3))
+        for f in (issorted, allequal, allunique)
+            @test f(r) == f(collect(r))
+        end
+    end
+    # Most elements of these are between earlier ones.
+    for len in (100, 100_000, Int128(100)), step in (1 << 61 + 1 << 12, 1 << 61)
+        r = StepRangeLen(0.0, step, len)
+        @test allunique(r) == allunique(collect(r))
+    end
+end
+
+@testset "narrow unsigned slice indices preserve the signed step" begin
+    for (T, U) in ((Int16, UInt8), (Int, UInt8), (Int128, UInt))
+        s = U(1):U(3)
+        r = T(10):T(-2):T(0)
+        @test (@inferred r[s]) === T(10):T(-2):T(6)
+        @test (@inferred view(r, s)) === r[s]
+        a = StepRangeLen(T(10), T(-2), 6)
+        @test (@inferred a[s]) === StepRangeLen{T}(promote_type(T, Int)(10), T(-2), length(s))
+        t = U(1):U(2):U(3)
+        @test (@inferred r[t]) === T(10):T(-4):T(6)
+        @test (@inferred a[t]) === StepRangeLen{T}(promote_type(T, Int)(10), T(-4), length(t))
+    end
+end
+
+struct CountedStride3775
+    calls::Ref{Int}
+    x::Float64
+end
+Base.:*(i::Int, s::CountedStride3775) = (s.calls[] += 1; i * s.x)
+Base.:*(s::CountedStride3775, i::Int) = i * s
+
+struct CountedScalar3775 <: Real
+    calls::Ref{Int}
+end
+Base.:+(x::Float64, y::CountedScalar3775) = (y.calls[] += 1; x + 5e307)
+
+@testset "checking broadcast ranges leaves custom arithmetic alone" begin
+    calls = Ref(0)
+    for a in (1.0, 1e308)
+        r = StepRangeLen{Float64}(a, CountedStride3775(calls, 1.0), 3)
+        calls[] = 0
+        s = r .+ 0.0
+        @test calls[] == 0
+        @test collect(s) == [a, a + 1, a + 2]
+    end
+    # The result alone has only built-in fields, but indexing the input
+    # or applying the scalar again would still run user code.
+    calls[] = 0
+    @test collect(StepRangeLen{Float64}(5e307, CountedStride3775(calls, 5e307), 2) .* 2) == [1e308, Inf]
+    @test calls[] == 1
+    calls[] = 0
+    @test collect(StepRangeLen(1e308, 5e307, 2) .+ CountedScalar3775(calls)) == [1.5e308, Inf]
+    @test calls[] == 2
+end
+
+struct EndpointUnitRange <: AbstractUnitRange{Int}
+    stop::Int
+    calls::Vector{Symbol}
+end
+struct EndpointStepRange <: OrdinalRange{Int,Int}
+    stop::Int
+    calls::Vector{Symbol}
+end
+Base.first(r::Union{EndpointUnitRange,EndpointStepRange}) = (push!(r.calls, :first); 1)
+Base.last(r::Union{EndpointUnitRange,EndpointStepRange}) = (push!(r.calls, :last); r.stop)
+Base.step(r::EndpointStepRange) = (push!(r.calls, :step); 2)
+Base.isempty(r::EndpointStepRange) = (push!(r.calls, :empty); r.stop < 1)
+
+@testset "sum reads a custom range's length, first and step once" begin
+    for n in (0, 1, 4, 5)
+        calls = Symbol[]
+        @test sum(EndpointUnitRange(n, calls)) == sum(1:n)
+        @test calls == [:first, :last, :first]
+        empty!(calls)
+        @test sum(EndpointStepRange(2n-1, calls)) == n^2
+        @test calls == [:step, :last, :first, :empty, :first, :step]
+    end
+end
+
+struct SumStride
+    x::Float64
+end
+Base.:*(n::Union{Int,UInt}, s::SumStride) = n * s.x
+Base.:*(s::SumStride, n::widen(UInt)) = s.x * n
+Base.:*(s::SumStride, n::widen(Int)) = SumStride(s.x * n)
+Base.:+(s::SumStride, x::Int) = s.x + x
+
+@testset "sum preserves custom step arithmetic" begin
+    for r in (StepRangeLen{Float64}(1.0, SumStride(2.0), UInt(3)),
+              StepRangeLen{Float64}(1, SumStride(2.0), 3))
+        @test sum(r) === sum(collect(r)) === 9.0
+    end
+end
+
+struct SumLength <: Integer
+    n::Int
+end
+SumLength(a::SumLength) = a
+Base.:(<=)(a::SumLength, b::SumLength) = a.n <= b.n
+Base.:(<)(a::SumLength, b::SumLength) = a.n < b.n
+Base.:-(a::SumLength, b::SumLength) = a.n - b.n
+Base.:-(a::SumLength, b::Int) = a.n - b
+Base.:*(a::Union{Int,Float64}, b::SumLength) = a * b.n
+Base.widen(::Type{SumLength}) = widen(Int)
+
+@testset "sum uses widen on the type of a custom length" begin
+    r = StepRangeLen{Int,Int,Int,SumLength}(1, 2, 3)
+    @test sum(r) === 9
+end
+
+struct KnownLengthRange <: OrdinalRange{Int,Int}
+    n::Int
+end
+Base.length(r::KnownLengthRange) = r.n
+Base.step(::KnownLengthRange) = -1
+Base.first(::KnownLengthRange) = error("unnecessary endpoint read")
+
+@testset "issorted respects a custom length" begin
+    @test issorted(KnownLengthRange(0))
+    @test issorted(KnownLengthRange(1))
+    @test !issorted(KnownLengthRange(2))
+    @test !issorted(typemax(Int):-1:typemin(Int))
+end
+
+@testset "negating a custom range reads the step once outside length" begin
+    calls = Symbol[]
+    r = EndpointStepRange(5, calls)
+    for f in (-, x -> .-x, x -> 1 .- x, x -> 1.5 .- x)
+        empty!(calls)
+        @test f(r) == f(1:2:5)
+        @test count(==(:step), calls) == 1 + count(==(:empty), calls)
+    end
+end
+
+@testset "Order without scanning small, exactly split steps" begin
+    P = Base.TwicePrecision
+    for h in (eps(), 2eps(), -2eps()), offset in (1, 1_000_000, 2_000_000)
+        r = StepRangeLen(P(1.), P(h), 2_000_000, offset)
+        @test Base.Sort._order_step(r; scan=false) == h
+        @test issorted(r) == (h > 0)
+        @test allunique(r)
+        @test unique(r) === r
+    end
+    for r in (StepRangeLen(P(1., eps()/2), P(eps()), 5),
+              StepRangeLen(P(Float16(1.5), Float16(0.0674)),
+                           P(Float16(0.001094), Float16(-4.21e-5)), 8))
+        @test !allunique(collect(r))
+        @test iszero(Base.Sort._order_step(r; scan=false))
+        @test !allunique(r)
+    end
+end
+
+@testset "Intersection through abstract range and vector arguments" begin
+    F, R = AbstractRange{Float64}, UnitRange{Int}
+    V, A = AbstractVector{Float64}, AbstractVector{Int}
+    S = typeof(1.:0.5:3.)
+    @test Vector{Float64} <: Base.infer_return_type(intersect, Tuple{F,F}) <: AbstractVector
+    for sig in (Tuple{R,F}, Tuple{LinRange{Float64,Int},F},
+                Tuple{StepRangeLen{Float64,Float64,Float64,Int},F},
+                Tuple{R,V}, Tuple{V,R}, Tuple{R,R,V}, Tuple{A,S}, Tuple{S,A})
+        @test Vector{Float64} <: Base.infer_return_type(intersect, sig) <: Vector
+    end
+end
+
+@testset "Sorting ranges with rational, large or machine integer displacements" begin
+    for sign in (1, -1)
+        for r in (StepRangeLen(1., sign//2, 5), StepRangeLen(1., big(sign), 5),
+                  StepRangeLen{Float64,Int,Int,Int}(5, sign, 5, 1))
+            @test !iszero(Base.Sort._order_step(r; scan=false))
+            @test typeof(sort(r)) === typeof(r)
+            @test sortperm(r) isa StepRange
+            @test isequal(collect(sort(r)), sort(collect(r)))
+            @test collect(sortperm(r)) == sortperm(collect(r))
+        end
+    end
+    for f in (issorted, allequal, allunique)
+        for r in (StepRangeLen(1., 1//2, 5), StepRangeLen{Float64,Int,Int,Int}(5, 1, 5))
+            effects = Base.infer_effects(f, (typeof(r),))
+            @test Core.Compiler.is_foldable(effects)
+            @test Core.Compiler.is_nothrow(effects)
+        end
+        for r in (StepRangeLen(2.0^60, -1//2, 5), StepRangeLen(1., 1//3, 8, 3),
+                  StepRangeLen(1., typemax(Int)//2, 3), StepRangeLen(Inf, -1//2, 5))
+            @test f(r) == f(collect(r))
+        end
+    end
+    r = StepRangeLen(1., typemax(Int)//1, 5)
+    @test issorted(r)
+    @test !allequal(r)
+    @test allunique(r)
+    r = StepRangeLen(1., 1//0, 5) # [NaN, Inf, Inf, Inf, Inf]
+    @test issorted(r)
+    @test !allequal(r)
+    @test !allunique(r)
+    r = StepRangeLen{Float64,Int,Int,Int}(typemax(Int), 1, 3)
+    @test !issorted(r)
+    @test iszero(Base.Sort._order_step(r; scan=false))
+end
+
+@testset "Concrete arithmetic in a range of AbstractFloat" begin
+    for T in (Float32, Float64), (a, b) in ((1, 5), (5, 1))
+        for r in (LinRange{AbstractFloat}(T(a), T(b), 5),
+                  StepRangeLen{AbstractFloat}(T(a), T(sign(b-a)), 5))
+            @test !iszero(Base.Sort._order_step(r; scan=false))
+            @test typeof(sort(r)) === typeof(r)
+            @test sortperm(r) isa StepRange
+            @test isequal(collect(sort(r)), sort(collect(r)))
+            @test collect(sortperm(r)) == sortperm(collect(r))
+        end
+    end
+    r = StepRangeLen{AbstractFloat}(1., eps()/8, 5)
+    @test !allunique(r)
+    for f in (issorted, allequal, allunique)
+        e = Base.infer_effects(f, (typeof(r),))
+        @test Core.Compiler.is_nothrow(e)
+        @test Core.Compiler.is_foldable(e)
+    end
+end
+
+@testset "Order with BigInt indices and configurable precision" begin
+    for mode in (RoundNearest, RoundUp, RoundDown, RoundToZero)
+        setrounding(BigFloat, mode) do
+            for (a, b) in ((1, 5), (5, 1))
+                r = StepRangeLen(Float64(a), Float64(sign(b-a)), big(5))
+                @test !iszero(Base.Sort._order_step(r; scan=false))
+                @test sort(r) isa typeof(r)
+                @test sortperm(r) isa StepRange{BigInt,Int}
+                @test isequal(collect(sort(r)), sort(collect(r)))
+                @test collect(sortperm(r)) == sortperm(collect(r))
+                setprecision(BigFloat, 32) do
+                    s = LinRange(BigFloat(a), BigFloat(b), 5)
+                    @test !iszero(Base.Sort._order_step(s; scan=false))
+                    @test sort(s) isa typeof(s)
+                    @test sortperm(s) isa StepRange{Int,Int}
+                    @test isequal(collect(sort(s)), sort(collect(s)))
+                    @test collect(sortperm(s)) == sortperm(collect(s))
+                    t = LinRange(BigFloat(a), nextfloat(BigFloat(a)), 5)
+                    @test iszero(Base.Sort._order_step(t; scan=false))
+                    @test !allunique(t)
+                end
+            end
+        end
+    end
+end
+
+@testset "Two-ulp interpolation and rational steps" begin
+    for step in (2eps(), -2eps())
+        n = 2_000_000
+        for r in (LinRange(1., 1. + step * (n-1), n),
+                  StepRangeLen(1., Rational{Int}(step), n))
+            @test !iszero(Base.Sort._order_step(r; scan=false))
+            @test issorted(r) == (step > 0)
+            @test allunique(r)
+            @test unique(r) === r
+        end
+    end
+end
+
+@testset "Subnormal interpolation products can round away a gap" begin
+    a = 4 * floatmin()
+    r = LinRange(a, nextfloat(a, 23), 21)
+    @test iszero(Base.Sort._order_step(r; scan=false))
+    @test !allunique(collect(r))
+    @test !allunique(r)
+end
+
+@testset "Directed rounding of an underflowing interpolation" begin
+    setrounding(BigFloat, RoundDown) do
+        setprecision(BigFloat, 32) do
+            t = floatmin(BigFloat)
+            r = LinRange(-t, 3t, 4)
+            @test iszero(Base.Sort._order_step(r; scan=false))
+            @test !allunique(collect(r))
+            @test !allunique(r)
+        end
+    end
+end
+
+@testset "Non-strict monotonicity does not certify uniqueness" begin
+    r = StepRangeLen(Float16(0.25), Float16(0.0002465), 97)
+    @test Base._monotone_rounded(r)
+    @test issorted(r)
+    @test !allunique(r)
+    @test !allunique(collect(r))
+    for h in (eps()/8, -eps()/8, eps(), -eps())
+        r = StepRangeLen(Base.TwicePrecision(1.), Base.TwicePrecision(h), 97)
+        for s in (r, LinRange(first(r), last(r), length(r)))
+            @test Base._monotone_rounded(s)
+            @test issorted(s) == issorted(collect(s))
+            @test allequal(s) == allequal(collect(s))
+        end
+    end
+end
+
+@testset "Hash concrete values while preserving an abstract float range" begin
+    for T in (Float16, Float32, Float64)
+        r = StepRangeLen{AbstractFloat}(one(T), one(T), 5)
+        e = Base.infer_effects(unique, (typeof(r),))
+        @test e.nonoverlayed == Core.Compiler.ALWAYS_TRUE
+        @test unique(r) === r
+        s = StepRangeLen{AbstractFloat}(one(T), zero(T), 5)
+        @test unique(s) === StepRangeLen{AbstractFloat}(one(T), zero(T), 1)
+        t = StepRangeLen{AbstractFloat}(one(T), eps(T)/T(8), 3)
+        @test isequal(collect(unique(t)), unique(collect(t)))
+    end
+end
+
+@testset "Effects across machine widths and index signs" begin
+    for T in (Float16, Float32, Float64), n in (5, UInt(5)),
+            h in (Int128(1), 1, Int32(1)//Int32(2), 1//2)
+        r = StepRangeLen(one(T), h, n)
+        @test !iszero(Base.Sort._order_step(r; scan=false))
+        for f in (issorted, allequal, allunique)
+            e = Base.infer_effects(f, (typeof(r),))
+            @test Core.Compiler.is_foldable(e)
+            @test Core.Compiler.is_nothrow(e)
+            @test f(r) == f(collect(r))
+        end
+    end
+    for h in (typemax(Int32)//2, -typemax(Int32)//2), k in (1, 5)
+        r = StepRangeLen(Float16(Inf), h, 5, k)
+        @test issorted(r) == issorted(collect(r))
+    end
+    r = StepRangeLen(1., typemax(Int128), 3)
+    @test iszero(Base.Sort._order_step(r; scan=false))
+    @test issorted(r) == issorted(collect(r))
+end
+
+@testset "Aligned one-ulp interpolation and exact rational displacements" begin
+    n = 2_000_000
+    for r in (LinRange(1., 1. + (n-1)*eps(), n), StepRangeLen(1., 1//2^52, n))
+        for s in (r, reverse(r))
+            @test !iszero(Base.Sort._order_step(s; scan=false))
+            @test allunique(s)
+            @test unique(s) === s
+        end
+    end
+    for T in (Float16, Float32, Float64), a in (one(T), floatmin(T), -one(T))
+        b = copysign(nextfloat(abs(a), 96), a)
+        for r in (LinRange(a, b, 97), LinRange(b, a, 97))
+            @test !iszero(Base.Sort._order_step(r; scan=false))
+            @test allunique(collect(r))
+        end
+        r = LinRange(a, b, 98)
+        @test iszero(Base.Sort._order_step(r; scan=false))
+        @test !allunique(r)
+    end
+    # At 1, a half-ulp starting offset can create interior midpoint ties.
+    r = StepRangeLen(prevfloat(1.), 1//2^52, 11)
+    @test iszero(Base.Sort._order_step(r; scan=false))
+    @test !allunique(collect(r))
+    @test !allunique(r)
+end
+
+
+@testset "BigInt indices shift a two-part range reference at higher precision" begin
+    F = Base.TwicePrecision{Float64}
+    unchanged = StepRangeLen{Float64,F,F,BigInt}
+    shifted = StepRangeLen{Float64,Base.TwicePrecision{BigFloat},F,BigInt}
+    r = 0.0:0.5:1.5
+    @test (@inferred shifted first(r, big(3))) isa unchanged
+    @test (@inferred unchanged last(r, big(3))) isa shifted
+    @test collect(last(r, big(3))) == [0.5, 1.0, 1.5]
+    @test first(-1.5:0.5:0.0, big(3)) isa shifted
+    for s in (big(2):big(3), big(2):big(1):big(3), big(3):-1:big(2))
+        @test (@inferred unchanged r[s]) isa shifted
+        @test collect(r[s]) == [r[i] for i in s]
+    end
+    @test (@inferred r[2:3]) isa typeof(r)
+    u = StepRangeLen(r.ref, r.step, UInt(4))
+    for v in (r, u), f in (first, last)
+        t = f(v, big(0))
+        @test t isa shifted && isempty(t)
+        @test isempty(f(v, UInt(0)))
+    end
+end
+
+@testset "Complex interpolation with identical inputs" begin
+    cost(r, s) = (r == s; @allocated(r == s))
+    for T in (Int, BigInt, Float64, BigFloat, Rational{Int}, Rational{BigInt})
+        make() = LinRange{Complex}(complex(T(1), T(2)), complex(T(4097), T(4098)), 4097)
+        r, s = make(), make()
+        @test r == s
+        @test cost(r, s) < (T === Float64 ? 1024 : 8192)
+    end
+    z = complex(floatmax(BigFloat), BigFloat(0))
+    r = LinRange{Complex}(z, -z, 3)
+    setprecision(8) do
+        @test isnan(r[2])
+        @test r != r
+    end
+end
+
+@testset "Equal BigFloat progressions in independent storage" begin
+    cost(f, r, s) = (f(r, s); @allocated(f(r, s)))
+    r = StepRangeLen(BigFloat(1), BigFloat(1), 4096)
+    s = StepRangeLen(BigFloat(1), BigFloat(1), 4096)
+    @test r == s
+    @test cmp(r, s) == 0
+    @test cost(==, r, s) < 8192
+    @test cost(cmp, r, s) < 8192
+    @test cmp(r, StepRangeLen(BigFloat(1), BigFloat(1), 4095)) > 0
+    for d in (Inf, NaN)
+        a, b = ntuple(_ -> StepRangeLen(BigFloat(1), BigFloat(d), 3, 2), 2)
+        @test a != b
+        @test cmp(a, b) == 0
+    end
+    a, b = map(x -> StepRangeLen(BigFloat(x), BigFloat(-0.0), 3, 2), (0.0, -0.0))
+    @test cmp(a, b) == cmp(collect(a), collect(b)) == 1
+    setprecision(3) do
+        a = StepRangeLen(BigFloat(1), BigFloat(10), 3, 2)
+        b = StepRangeLen(BigFloat(-8), BigFloat(10), 3)
+        @test a != b
+        @test cmp(a, b) == cmp(collect(a), collect(b)) != 0
+    end
+end
+
+@testset "Sum of a floating range with an integer stride" begin
+    effects = Base.infer_effects(sum, (StepRangeLen{Float64,Float64,Int,Int},))
+    @test Core.Compiler.is_foldable(effects)
+    @test Core.Compiler.is_nothrow(effects)
+
+    # At this length the first stride gives a tie. The next stride
+    # leaves a nonzero low word and must round up.
+    n = (Int64(1) << 43) + 1
+    d = (Int64(1) << 43) + (Int64(1) << 33)
+    for s in (d, d + 1, typemin(Int64), typemax(UInt64)), k in (1, n)
+        r = StepRangeLen(0.0, s, n, k)
+        @test sum(r) === Float64(big(s) * n * (n + 1 - 2k) ÷ 2)
+    end
+end
+
+@testset "scaling a range by zero or a nonfinite number" begin
+    @test isequal(collect(false:true) .* NaN, [0.0, NaN])
+    for f in (r -> r * NaN, r -> NaN * r, r -> r .* NaN, r -> NaN .* r)
+        @test_throws ArgumentError f(false:true)
+        @test isequal(collect(f(false:false)), [0.0])
+        @test isequal(collect(f(true:true)), [NaN])
+        @test isequal(collect(f(1:2)), [NaN, NaN])
+    end
+    for x in (Inf16, -Inf16, Inf32, -Inf32, Inf, -Inf, 1//0, -1//0)
+        @test isequal(collect((false:true) * x), [false, true] .* x)
+        @test isequal(collect(x .* (false:true)), x .* [false, true])
+    end
+    @test isequal(collect((0:0) / 0), [NaN])
+    @test isequal(collect((0:0) * Inf), [NaN])
+    @test isequal(collect((1:2) / Inf), [0.0, 0.0])
+    @test isempty((1:0) * NaN)
+    for r in (0:-1, 1:3, 1//2:1//2:3//2, StepRangeLen{Bool}(0, 0, 3), StepRangeLen(2, 0, 3))
+        @test isequal(collect(r * (1//0)), collect(r) .* (1//0))
+        @test isequal(collect((1//0) .* r), (1//0) .* collect(r))
+    end
+    @test_throws DivideError (0:2) * (1//0)
+    for T in (Float16, Float32, Float64), d in (-1, 0, 1, 1//2), k in (1, 3, 5)
+        r = StepRangeLen(T(0.1), d, 5, k)
+        for f in (r -> r * 0, r -> 0 * r, r -> r .* 0, r -> 0 .* r)
+            @test isequal(collect(f(r)), f(collect(r)))
+        end
+    end
+    @test isequal(collect(StepRangeLen(-1.0, 1, 1) * 0), [-0.0])
+    @test isempty(StepRangeLen(-1.0, 1, 0) * 0)
+    r = StepRangeLen(-1.0, -1.0, UInt(3), 2)
+    @test isequal(collect(r * 0), collect(r) * 0)
+    r = StepRangeLen(-0.5, 1, UInt(5), 5)
+    @test isequal(collect(r * 0), collect(r) * 0)
+    @test_throws ArgumentError StepRangeLen(1.0, typemin(Int), 4) * 0
+    @test_throws ArgumentError StepRangeLen(-0.5, 1, UInt(5), 3) * 0
+    @test isequal(collect((-1:1) * 0.0), [-0.0, 0.0, 0.0])
+    @test isequal(collect((-1.0:1.0) / -Inf), [0.0, -0.0, -0.0])
+    @test isequal(collect((big"1.0":big"3.0") .* Inf), fill(Inf, 3))
+    @test isequal(collect(@inferred((1:3) / -0.0)), fill(-Inf, 3))
+    @test sum((1:3) * Inf) === Inf
+    @test collect(((0:3) * Inf)[2:end]) == fill(Inf, 3)
+    @test isequal(collect(((1:3) * -0.0)[2:end]), fill(-0.0, 2))
+    for r in (StepRangeLen(-1., 1, 3), StepRangeLen(0, 1., 1), StepRangeLen(0, 1., 3),
+              StepRangeLen(1., 0, 3), StepRangeLen{Bool}(1, -1, 2))
+        @test isequal(collect(r * (1//0)), collect(r) .* (1//0))
+        @test isequal(collect((1//0) .* r), (1//0) .* collect(r))
+    end
+    @test isequal(collect((false:true) / false), [NaN, Inf])
+    @test_throws ArgumentError StepRangeLen(-1., 1, 3) / (1//0)
+    wrapped = StepRangeLen(typemin(Int), typemin(Int), 3)
+    @test_throws ArgumentError wrapped * Inf  # [-Inf, NaN, -Inf]
+    @test_throws ArgumentError wrapped * 0.0  # [-0.0, 0.0, -0.0]
+    @test_throws ArgumentError StepRangeLen{Float64}(typemin(Int), typemin(Int), 3) * Inf
+    @test_throws ArgumentError (1//0) \ StepRangeLen{Float64}(-1, 1, 3)
+    for s in ((1:3) * -0.0, (-1:1) * 0.0, StepRangeLen(-2., 1., 7) / -Inf)
+        @test isequal(collect(reverse(s)), reverse(collect(s)))
+        for indices in (length(s):-1:1, 1:2:length(s), length(s):-2:1)
+            @test isequal(collect(s[indices]), collect(s)[indices])
+        end
+    end
+end
+
+module TestUnorderedRangeStep
+using Test
+# The elements are ordered integers. The distances need no ordering.
+struct Stride
+    n::Int
+end
+Base.oneunit(::Type{Stride}) = Stride(1)
+Base.:+(x::Int, s::Stride) = x + s.n
+Base.:*(x::Int, s::Stride) = Stride(x * s.n)
+
+struct Steps <: OrdinalRange{Int,Stride}
+    start::Int
+    stop::Int
+    stride::Stride
+end
+Base.step(r::Steps) = r.stride
+Base.length(r::Steps) = (r.stop - r.start) ÷ r.stride.n + 1
+
+a, b = Steps(1, 3, Stride(1)), Steps(1, 5, Stride(2))
+for x in (a, b, Steps(1, 4, Stride(1))), y in (a, b)
+    @test cmp(x, y) == cmp(collect(x), collect(y))
+end
+end
+
+module TestWeightedRangeSample
+using Test
+# Multiplication by the interpolation weights gives ordinary floats.
+struct Sample <: AbstractFloat
+    x::Float64
+end
+Base.:*(w::Float64, a::Sample) = w * a.x
+r = LinRange{Sample}(Sample(1.0), Sample(3.0), 3)
+@test [x.x for x in r] == [1.0, 2.0, 3.0]
+@test reverse(r)[2].x == 2.0
+end
+
+module TestReversePositiveStep
+using Test
+# Negation produces an ordinary signed integer. It needs no promotion
+# between positive steps and their negatives.
+struct PositiveStep <: Integer
+    n::Int
+end
+Base.oneunit(::Type{PositiveStep}) = PositiveStep(1)
+Base.:+(x::Int, s::PositiveStep) = x + s.n
+Base.:*(x::Int, s::PositiveStep) = x * s.n
+Base.:-(s::PositiveStep) = -s.n
+
+struct Odds <: OrdinalRange{Int,PositiveStep}
+    start::Int
+    stop::Int
+end
+Base.length(r::Odds) = (r.stop - r.start) ÷ 2 + 1
+Base.step(::Odds) = PositiveStep(2)
+
+r = Odds(1, 5)
+@test reverse(r) === 5:-2:1
+@test -r == -1:-2:-5
+@test collect(reverse(StepRangeLen{Int}(1, PositiveStep(2), 3))) == [5, 3, 1]
+end
+
+module TestUnsignedRangeIndices
+using Test
+struct U <: Unsigned
+    v::Int
+end
+Base.promote_rule(::Type{U}, ::Type{Int}) = U
+Base.:-(a::U, b::Int) = U(a.v-b)
+Base.:*(a::U, b::Int) = a.v*b
+Base.:(<=)(a::Int,b::U) = a <= b.v
+Base.:(<=)(a::U,b::Int) = a.v <= b
+Base.:*(a::Int,b::U) = a*b.v
+struct Indices <: AbstractRange{U} end
+Base.first(::Indices) = U(2)
+Base.last(::Indices) = U(3)
+Base.step(::Indices) = U(1)
+Base.length(::Indices) = 2
+@test collect((3:-1:1)[Indices()]) == [2, 1]
+end
+
+module TestCustomScale
+using Test
+# Scaling the step does not require indexing the original range.
+struct Stride end
+Base.:*(x::Float64, ::Stride) = x
+r = StepRangeLen{Float64}(1.0, Stride(), 3)
+@test collect(0.0 .* r) == zeros(3)
+
+# Neither the stride nor a rational scalar needs to define iszero.
+struct Unit <: Integer end
+Base.one(::Unit) = Unit()
+Base.:*(x::Int, ::Rational{Unit}) = Float64(x)
+Base.:*(::Rational{Unit}, x::Float64) = x
+q = Rational(Unit())
+@test collect(StepRangeLen{Float64}(1.0, q, 3)) == [1.0, 2.0, 3.0]
+@test collect(q .* StepRangeLen(1.0, 1.0, 3)) == [1.0, 2.0, 3.0]
+Base.:*(x::Rational{Int}, ::Unit) = x * 1.0
+@test length((1//0) .* StepRangeLen{BigFloat}(big"1.0", Unit(), 3)) == 3
+end
+
+module TestCustomRangeParts
+using Test
+struct Component end
+Base.:*(n::Int, ::Component) = Float64(n)
+z = Base.TwicePrecision(0.0, 0.0)
+p = Base.TwicePrecision(Component(), Component())
+@test collect(StepRangeLen{Float64}(z, p, 2)) == [0.0, 2.0]
+
+struct Wrapped
+    x::Float64
+end
+r = StepRangeLen{Wrapped}(z, z, 2)
+@test collect(r[2:2]) == [Wrapped(0.0)]
+s = StepRangeLen{Wrapped}(Base.TwicePrecision(Inf, Inf), z, 2)
+@test isnan(sum(s))
+end
+
+module TestCustomRangeCount
+using Test
+struct Count <: Unsigned
+    n::Int
+end
+Base.oneunit(::Type{Count}) = Count(1)
+Base.zero(::Count) = Count(0)
+Base.:(==)(x::Count,y::Int) = x.n == y
+Base.:(==)(x::Count,y::Count) = x.n == y.n
+Base.:(<=)(x::Count,y::Count) = x.n <= y.n
+Base.max(x::Count,y::Count) = x <= y ? y : x
+Base.:-(x::Count,y::Count) = x.n-y.n
+r = StepRangeLen{Float64,Float64,Float64,Count}(1.,1.,Count(3),Count(1))
+s = StepRangeLen{Float64,Float64,Float64,Count}(2.,1.,Count(3),Count(2))
+@test (first(s), last(s)) == (1., 3.)
+@test r == s
+end
+
+module TestRangeStepMembership
+using Test
+struct MembershipStep end
+r = StepRangeLen{Float64}(1., MembershipStep(), 3)
+Base.in(x::Real, ::StepRangeLen{Float64,Float64,MembershipStep,Int}) = x == 2
+for (v, expected) in (([2., 8.], [2.]), (2:3, [2.]), (0:0, Float64[]))
+    @test intersect(r, v) == expected
+    @test intersect(v, r) == expected
+end
+end
+
+# a float type with only what `step` of a LinRange needs
+struct FewFloat <: AbstractFloat
+    v::Float64
+end
+Base.:-(x::FewFloat, y::FewFloat) = FewFloat(x.v - y.v)
+Base.:/(x::FewFloat, n::Int) = FewFloat(x.v / n)
+Base.zero(::Type{FewFloat}) = FewFloat(0.0)
+Base.:<=(x::FewFloat, y::FewFloat) = x.v <= y.v
+FewFloat(x::Int) = FewFloat(Float64(x))
+@testset "issorted of a LinRange of floats with few methods" begin
+    @test issorted(LinRange{FewFloat}(FewFloat(1.0), FewFloat(2.0), 3))
+    @test !issorted(LinRange{FewFloat}(FewFloat(2.0), FewFloat(1.0), 3))
+end
+
+# an integer type with only what the intersection with a UnitRange needs
+struct FewInteger <: Integer
+    v::Int
+end
+Base.convert(::Type{FewInteger}, n::Int) = FewInteger(n)
+for op in (:+, :-, :rem, :mod)
+    @eval Base.$op(x::FewInteger, y::FewInteger) = FewInteger($op(x.v, y.v))
+end
+Base.:<(x::FewInteger, y::FewInteger) = x.v < y.v
+Base.:<(x::FewInteger, y::Int) = x.v < y
+Base.:<(x::Int, y::FewInteger) = x < y.v
+Base.:-(x::FewInteger, y::Int) = FewInteger(x.v - y)
+Base.:-(x::Int, y::FewInteger) = FewInteger(x - y.v)
+Base.:+(x::Int, y::FewInteger) = FewInteger(x + y.v)
+Base.mod(x::FewInteger, y::Int) = FewInteger(mod(x.v, y))
+@testset "intersect of a StepRange of integers with few methods" begin
+    r = FewInteger(1):FewInteger(2):FewInteger(7)
+    for i in (intersect(r, 2:6), intersect(2:6, r))
+        @test (first(i), step(i), last(i)) === (FewInteger(3), FewInteger(2), FewInteger(5))
+    end
+end
+
+@testset "scaled ranges and slices of two-part ranges keep the values they had" begin
+    T = Base.TwicePrecision
+    @test collect(StepRangeLen(T(0.0, 0.0), T(1.0, 1.0), 2, 1)[2:2]) == [2.0]
+    @test StepRangeLen(T(0.0, 0.0), T(0.5, 0.5), 2, 1)[2:2][1] === 1.0
+    @test StepRangeLen(T(0.0, 0.0), T(floatmax()/2, floatmax()/2), 2, 1)[2:2][1] === floatmax()
+    @test first(StepRangeLen(1.0, -1.0, UInt(5)) * 0.0) === 0.0
+    r = StepRangeLen(1, 1, big(5))
+    @test r * 0.0 == r / Inf == r * big(0.0) == zeros(5)
+end
+@testset "one-element ranges of NaN and of rounded elements" begin
+    @test_throws ArgumentError LinRange(NaN, NaN, 1)
+    @test isequal(collect(unique(LinRange(NaN, NaN, 5))), [NaN])
+    @test unique(StepRangeLen{Float32}(1.0, 0, 5))::StepRangeLen{Float32,Float64,Int,Int} == [1]
+    @test unique(StepRangeLen{Float32}(1.0, 0//1, 5))::StepRangeLen{Float32,Float64,Rational{Int},Int} == [1]
+    a = big(1.0)
+    @test isnan(Base.lerpi(0, 0, a, a))
+    @test LinRange(a, a, 5)[1] == a && LinRange(a, a, 5)[1] !== a
+end
+@testset "comparing ranges with an element that can't be represented" begin
+    a = StepRangeLen{Int8,Int64,Int64,Int64}(120, 5, 3, 1)
+    b = StepRangeLen{Int8,Int64,Int64,Int64}(125, 5, 3, 2)
+    for f in (==, cmp), (x, y) in ((a, b), (a, a))
+        @test_throws InexactError f(x, y)
+    end
+    c = StepRangeLen{Int8,Int64,Int64,Int64}(110, 5, 3, 1)
+    @test a != c && cmp(a, c) == 1
+end
+
+@testset "sorting ranges with an infinite end or step" begin
+    for r in (LinRange(0.0, Inf, 3), LinRange(-Inf, 0.0, 3), StepRangeLen(0.0, Inf, 5, 3),
+              StepRangeLen(1.0, Inf, 3), LinRange(big(0.0), big(Inf), 3))
+        @test isequal(collect(sort(r)), collect(r))
+        @test sortperm(r) === 1:1:length(r)
+    end
+    for r in (LinRange(Inf, 0.0, 3), StepRangeLen(0.0, -Inf, 5, 3))
+        @test isequal(collect(sort(r)), collect(reverse(r)))
+        @test sortperm(r) === length(r):-1:1
+    end
+    # the step underflows to -0.0
+    r = LinRange(nextfloat(0.0), 0.0, 3)
+    @test sort(r) == reverse(r) && sortperm(r) === 3:-1:1
+end
+
+@testset "ranges of two endpoint types and empty ends" begin
+    for T in (AbstractFloat, Union{Float32,Float64})
+        r = LinRange{T}(1.0, 2.0f0, 3)
+        @test r == r && issorted(r) && allunique(r) && !allequal(r)
+    end
+    for r in (Int8(10):Int8(-128):Int8(10), Int8(10):Int8(-128):Int8(-120))
+        @test isempty(first(r, 0)) && typeof(first(r, 0)) === typeof(r[1:0])
+        @test isempty(last(r, 0)) && typeof(last(r, 0)) === typeof(r[1:0])
+    end
+end
+
+@testset "LinRange with an infinite end has its ends as elements" begin
+    for T in (Float16, Float32, Float64, BigFloat, AbstractFloat, ComplexF64)
+        E = T === AbstractFloat ? Float64 : T
+        i, o = E(Inf), E(0)
+        @test isequal([LinRange{T}(o, i, 3)...], [o, i, i])
+        @test [LinRange{T}(o, -i, 3)...] == [o, -i, -i]
+        @test isequal([LinRange{T}(i, o, 3)...], [i, i, o])
+        @test isequal([LinRange{T}(i, i, 3)...], [i, i, i])
+        @test isequal(LinRange{T}(-i, i, 3)[1:2:3], [-i, i])
+        @test isequal(LinRange{T}(E(1), E(NaN), 3)[1], E(1))
+    end
+    r = LinRange(0.0, Inf, 4)
+    @test r == r && issorted(r) && sort(r) === r && sort(r; rev=true) == [Inf, Inf, Inf, 0.0]
+    @test isequal(collect(r[1:2]), [0.0, Inf]) && isequal(collect(reverse(r)), reverse(collect(r)))
+    @test r .+ 1 == [1.0, Inf, Inf, Inf] && -1 .* r == [0.0, -Inf, -Inf, -Inf]
+    @test 0.0 in r && findfirst(iszero, r) == 1 && searchsortedfirst(r, 1.0) == 2
+    @test isnan(Base.lerpi(0, 3, 0.0, Inf)) # just the range knows its ends
+end
+
+# a float type with a step, but without `isless` or `hash`
+struct StepFloat <: AbstractFloat
+    x::Float64
+    StepFloat(x::Float64) = new(x)
+    StepFloat(x::StepFloat) = x
+end
+Base.:+(a::StepFloat, b::StepFloat) = StepFloat(a.x + b.x)
+Base.:-(a::StepFloat, b::StepFloat) = StepFloat(a.x - b.x)
+Base.:*(a::Int, b::StepFloat) = StepFloat(a * b.x)
+Base.:/(a::StepFloat, b::Real) = StepFloat(a.x / b)
+Base.zero(::Union{StepFloat,Type{StepFloat}}) = StepFloat(0.0)
+Base.iszero(a::StepFloat) = iszero(a.x)
+Base.:(>=)(a::StepFloat, b::StepFloat) = a.x >= b.x
+Base.:(==)(a::StepFloat, b::StepFloat) = a.x == b.x
+@testset "order and uniqueness of ranges with other floats" begin
+    for T in (StepFloat, AbstractFloat)
+        for r in (StepRangeLen{T}(StepFloat(1.0), StepFloat(1.0), 3, 1), LinRange{T}(StepFloat(1.0), StepFloat(3.0), 3))
+            @test issorted(r) && allunique(r) && !allequal(r)
+            @test unique(r) === r
+        end
+    end
+    r = LinRange{AbstractFloat}(1.0f0, 2.0, 3)
+    @test unique(r) === r
+end
+
+@testset "cmp of a range with an end that can't be represented" begin
+    for r in (StepRangeLen{Int8,Int64,Int64,Int64}(-120, 5, 3, 3), StepRangeLen(Rational{Int8}(-100), Rational{Int8}(1), 130, 130))
+        @test_throws InexactError cmp(r, r)
+    end
+end
+
+@testset "types of slices by unsigned steps and indices" begin
+    @test StepRange(1, UInt8(1), 10)[5:-1:1]::StepRange{Int,Int} == 5:-1:1
+    @test StepRange(1, UInt64(1), 10)[Int128(5):Int128(-1):Int128(1)]::StepRange{Int128,Int128} == 5:-1:1
+    @test StepRangeLen(1, UInt8(1), 10)[5:-1:1]::StepRangeLen{Int,Int,Int,Int} == 5:-1:1
+    # the step of a single element needs no wider type, unless it wraps to zero
+    r = Int16(0):Int8(10):Int16(1000)
+    @test r[Int8(1):Int8(20):Int8(1)]::StepRange{Int16,Int8} == 0:0
+    @test r[Int8(1):Int8(20):Int8(41)] == 0:200:400
+    @test (Int8(0):Int8(64):Int8(64))[Int8(1):Int8(4):Int8(1)] == 0:0
+    # elements that a signed index doesn't reach in the type of the step
+    @test StepRange(-100, UInt64(1), -90)[Int8(5):Int8(-1):Int8(1)] == -96:-1:-100
+
+    s = UInt(1):UInt(5)
+    @test StepRangeLen(1.0, 1//2, 5)[s]::StepRangeLen{Float64,Float64,Rational{UInt},UInt} == 1:0.5:3
+    @test StepRangeLen{Float64,Int,Int,Int}(1, 1, 5, 1)[s]::StepRangeLen{Float64,Int,UInt,UInt} == 1:5
+    @test StepRangeLen{Float64,Int,Float64,Int}(1, 1.0, 5, 3)[s]::StepRangeLen{Float64,Float64,Float64,UInt} == -1:3
+end
+
+@testset "comparing equal ranges doesn't go through the elements" begin
+    n = 10^12
+    @test StepRangeLen(0+0im, 1+1im, n, 1) == StepRangeLen(1+1im, 1+1im, n, 2)
+    @test StepRangeLen(0+0im, 1+1im, n, 1) != StepRangeLen(0+0im, 1+1im, n, 2)
+    @test cmp(LinRange(big(0.0), big(1.0), n), LinRange(big(0.0), big(1.0), n)) == 0
+end
+
+@testset "inferred type of intersect for abstract ranges" begin
+    A = AbstractRange{Real}
+    @test Base.infer_return_type(intersect, Tuple{A,A}) <: AbstractVector
+    for (r, s) in ((LinRange(1, 5, 5), 1:3), (Base.IdentityUnitRange(1:9), 2.0:4.0), (1:9, LinRange(4, 2, 3)))
+        @test intersect(r, s) == intersect(collect(r), collect(s))
+        @test intersect(s, r) == intersect(collect(s), collect(r))
+    end
+end
+
+@testset "intersect of characters with a range of any elements" begin
+    @test isempty(intersect('a':'e', StepRangeLen{Any}(1, 1, 3)))
+    @test isempty(intersect(StepRangeLen{Any}(1, 1, 3), 'a':'e'))
+    @test isempty(intersect(1:9, StepRangeLen{Any}('b', 1, 3)))
+    @test intersect('a':'e', StepRangeLen{Any}('d', -1, 3)) == ['b', 'c', 'd']
+    @test intersect('e':-1:'a', StepRangeLen{Any}('b', 1, 3)) == ['d', 'c', 'b']
+end
+
+@testset "a backwards slice of one element keeps the step" begin
+    for x in (-0.3, 0.1, 0.0)
+        r = range(x, step=0.1, length=1)
+        @test r[end:-1:1] === r[1:1] === r
+        @test step(reverse(r)) === -0.1
+    end
+    r = range(-0.3, step=0.1, length=2)
+    @test step(r[end:-1:1]) === -0.1 && r[end:-1:1] == [r[2], r[1]]
+end
+
+@testset "ranges with a step that is a 128-bit fraction" begin
+    for T in (Float16, Float32, Float64)
+        for h in (0, 1//2, -1//3, 1//10^20, -1//10^20, 10^30//7, typemax(Int128)//3, 1//0, -1//0), n in (0, 1, 2, 5), k in (1, 2)
+            r = StepRangeLen(one(T), Rational{Int128}(h), n, min(k, max(n, 1)))
+            for f in (issorted, allequal, allunique)
+                e = Base.infer_effects(f, (typeof(r),))
+                @test Core.Compiler.is_foldable(e) && Core.Compiler.is_nothrow(e)
+                c = try collect(r) catch; continue end
+                @test f(r) == f(c)
+            end
+        end
+    end
+end
+
+module TestBareFloatLinRange
+using Test
+# a number type with no methods at all, and one with only what `cmp` needs
+struct Bare <: AbstractFloat; v::Float64; end
+struct Scaled <: AbstractFloat; v::Float64; end
+Base.:*(w::Float64, a::Scaled) = w * a.v
+Base.:(==)(a::Scaled, b::Scaled) = a.v == b.v
+Base.isless(a::Scaled, b::Scaled) = isless(a.v, b.v)
+
+r = LinRange{Bare}(Bare(1.0), Bare(3.0), 3)
+@test r == r
+s = LinRange{Scaled}(Scaled(1.0), Scaled(3.0), 3)
+@test s == s
+@test cmp(s, LinRange{Scaled}(Scaled(1.0), Scaled(0.5), 3)) === 1
+end
+
+@testset "a fraction as step with a length that can't be negated" begin
+    # The range can't be collected, but its elements are all 1
+    for r in (StepRangeLen(Float16(1), -1//10^5, UInt(3), 1), StepRangeLen(Float16(1), -1//10^17, UInt(3), 1), StepRangeLen(Float16(1), 1//2^54, UInt(3), 2))
+        @test issorted(r)
+        @test allequal(r)
+        @test !allunique(r)
+    end
+    # The third element overflows
+    @test !allunique(StepRangeLen(NaN, typemax(Int128)//1, 3))
+end
+
+@testset "intersect of ranges without a common concrete type has the shorter range's elements" begin
+    ints = StepRangeLen{Any}(1, 1, 3)
+    @test intersect(0.0:0.5:3.0, ints)::Vector{Any} == [1, 2, 3]
+    @test all(x -> x isa Int, intersect(0.0:0.5:3.0, ints))
+    @test repr(intersect(3.0:-0.5:0.0, ints)) == "Any[3, 2, 1]"
+    @test repr(intersect(0.0:0.5:3.0, ints, 1:9)) == "Any[1, 2, 3]"
+    @test isempty(intersect(StepRangeLen{Any}('b', 1, 3), StepRangeLen{Number}(1, 1, 2)))
+end
+
+@testset "the negative of a range of zeros has the sign of its elements" begin
+    for z in (0.0, -0.0, 0.0f0, -0.0f0, Float16(0.0), Float16(-0.0))
+        for r in (range(z, z, length=3), range(z, step=z, length=3), range(z, step=-z, length=1),
+                  StepRangeLen(z, z, 3), StepRangeLen(z, -z, 5, 3)[1:2], range(z, z, length=7)[2:4])
+            @test typeof(-r) === typeof(r)
+            @test isequal(collect(-r), -collect(r))
+            @test isequal(collect(.-r), -collect(r))
+            @test isequal(collect(reverse(-r)), -collect(r)[end:-1:1])
+        end
+    end
+    @test isempty(-range(-0.0, -0.0, length=0))
+end
+
+@testset "a slice of one element keeps the step, whatever the length of the range" begin
+    for n in 1:4, r in (range(-0.3, step=0.1, length=n), range(1.0, step=-0.25, length=n)), i in 1:n
+        @test step(r[i:-1:i]) === step(r[i:i])
+        @test r[i:-1:i][1] === r[i]
+    end
+    @test step(range(-0.3, step=0.1, length=1)[1:-1:1]) === 0.1
+end
+
+@testset "a range of Bools that repeats true picks every element" begin
+    for n in 2:4, s in (LinRange{Bool}(true, true, n), StepRangeLen{Bool}(1, 0, n))
+        for r in (3:2:(2n + 1), (2n + 1):-2:3, 0x03:0x02:UInt8(2n + 1), 'a':2:('a' + 2n - 2), big(3):2:(2n + 1))
+            @test r[s] == r[collect(s)] == collect(r)
+            @test typeof(r[s]) === typeof(r[LinRange{Bool}(false, false, n)])
+        end
+    end
+    r = 3:2:7
+    @test isempty(r[StepRangeLen{Bool}(0, 0, 3)])
+    @test (3:2:5)[LinRange{Bool}(false, true, 2)] == [5]
+    @test (3:2:5)[LinRange{Bool}(true, false, 2)] == [3]
+    @test_throws BoundsError r[LinRange{Bool}(true, true, 2)]
+end
+
+@testset "== of ranges with a missing element" begin
+    m = StepRangeLen(missing, 1, 2)
+    @test ismissing(m == 0:1)
+    @test ismissing(0:1 == m)
+    @test (m == 0:2) === false
+    @test ismissing(m == StepRangeLen(0, 1, 2))
+    @test @inferred(1:3 == LinRange(1, 3, 3))
+end
+
+@testset "membership in a range that isn't in order" begin
+    r = StepRangeLen(1.0, typemax(Int), 5)
+    @test 1.0 in r && 1 in r && intersect(r, 0:1) == [1] && !isdisjoint([1.0], r)
+    r = StepRangeLen{Float64,Int8,Int8,Int8}(Int8(127), Int8(1), 3, 2)
+    @test r[1] == 126 && 126.0 in r
+    r = StepRangeLen(0.0, typemax(Int), 3)
+    @test 0.0 in r && intersect(Set(0.0), r) == Set(0.0) && !isdisjoint(Set(0.0), r) && isdisjoint(Set(-0.0), r)
+    setprecision(BigFloat, 3) do
+        r = LinRange(BigFloat(3), BigFloat(5), 12)
+        @test r[3] == 3.5 && 3.5 in r && intersect(r, 3.5:3.5) == [3.5]
+    end
+    # What the step leads to can lie outside
+    for r in (range(big(0.1), big(0.9), length=5), LinRange(big(0.1), big(0.9), 5), range(big(0.9), big(0.1), length=5)), x in (-0.1, 0.0, 0.95, 1.0, 1.05, 1.2)
+        @test !(x in r) && isempty(intersect(r, [x])) && isempty(intersect([x], r)) && isdisjoint(r, [x])
+    end
+    # The order is that of the first argument
+    @testset for r in (StepRangeLen{Int8,Int8,Int8,Int8}(Int8(0), Int8(64), 4), StepRangeLen{Float64}(2, 3, UInt64(6), 4),
+                       StepRangeLen{Float64}(Float16(-0.0), 9223372036854775806, Int8(4), 3), StepRangeLen(2, 3, 6, 4), 8.0:-3.0:-7.0)
+        for v in (0:100, 100:-1:0, -20:7, [64, 0, 5, 2, 4, 8])
+            v isa AbstractRange && @test intersect(v, r) == [x for x in v if x in collect(r)]
+            @test intersect(r, v) == [x for x in r if x in v]
+        end
+    end
+end
+
+mutable struct CountedPositions <: AbstractUnitRange{Int}; reads::Int; end
+Base.first(s::CountedPositions) = (s.reads += 1; 2)
+Base.last(::CountedPositions) = 4
+Base.length(::CountedPositions) = 3
+@testset "a slice of a long range" begin
+    if Sys.WORD_SIZE == 64
+        n = 2^53 + 1
+        r = StepRangeLen(1.0, 2.0^54, n, n)
+        @test r[1:n][n] === r[n] && r[2:n][n-1] === r[n] && r[1:n][1] === r[1] && r[1:n-1][n-1] === r[n-1]
+        r = StepRangeLen(1.0, 2.0^54, n + 1, n)
+        @test r[1:n+1][n+1] === r[n+1] && r[1:n][n] === r[n]
+    end
+    for T in (Int8, Int64, UInt8, UInt64, Float64), I in (Int64, UInt8, UInt64, UInt128), L in (Int64, UInt64), o in 1:4, a in 1:5
+        r = StepRangeLen(T(5), T(2), L(4), L(o))
+        @test isempty(r[I(a):I(a-1)]) && isempty(r[I(a):I(2):I(a-1)])
+    end
+    for T in (UInt64, UInt128), (x, st) in ((T(5), T(2)), (typemax(T), T(1)), (T(0), typemax(T))), o in (1, 2, 4)
+        r = StepRangeLen(x, st, 4, o) # some of these wrap around
+        for s in (4:-1:1, 3:-1:2, 4:-3:1, Int8(3):Int8(-1):Int8(1), 1:2:3, UInt(2):UInt(4))
+            @test collect(r[s]) == [r[i] for i in s]
+        end
+    end
+    for r in (StepRangeLen(UInt128(0), 0x01, big(5), big(1)), StepRangeLen(UInt128(5), 1, big(5), big(2)))
+        @test r[4:-1:1] == [r[i] for i in 4:-1:1] && r[1:4] == [r[i] for i in 1:4]
+    end
+    # The step of the slice doesn't fit the type of the step, but the elements do.
+    for r in (StepRangeLen(UInt128(5), typemax(Int), big(5)), StepRangeLen(typemax(UInt128), typemax(UInt) - 2, big(5), big(5))),
+            s in (5:-2:1, 5:-4:1, 1:2:5, 0x01:0x03:0x04)
+        @test collect(r[s]) == [r[i] for i in s]
+    end
+    # The step of the slice is negative, but its type is unsigned.
+    for S in (Int8, Int64), s in (UInt(2):UInt(2):UInt(4), UInt(2):UInt(2):UInt(5), UInt128(1):UInt128(3)), o in (1, 2, 4)
+        @test StepRangeLen(5.0, S(-3), 5, o)[s] == [5.0 - 3 * (Int(i) - o) for i in s]
+    end
+    # An empty slice starts where its first index points, if the offset's type has a number for it.
+    for U in (UInt8, UInt, UInt128)
+        r = StepRangeLen(1.0, -1.0, U(5))
+        @test first(r[4:3]) === -2.0
+        @test first(r[U(4):U(3)]) === -2.0
+        @test first((r * 0.0)[1:0]) == 0.0
+        @test isempty(r[1:0]) && isempty(r[0:-1]) && isempty(r[U(3):U(2)])
+    end
+    s = CountedPositions(0)
+    @test (1:2:9)[s] == 3:2:7 && s.reads == 4
+end
+
+@testset "integer ranges that wrap around, of mixed types (crutcher/verne#4225)" begin
+    @test intersect(StepRangeLen(UInt64(5), UInt64(0), 3, 2), UInt64(1):UInt64(9)) == [5]
+    @test intersect(0x04:0x07, StepRangeLen(0x0c, 127, 0x00, 0x01)) == []
+    down = StepRangeLen(7, typemax(UInt), 5, 2) # 8, 7, 6, 5, 4
+    @test intersect(down, 5:9) == [8, 7, 6, 5]
+    @test [x in down for x in 1:9] == [x in collect(down) for x in 1:9]
+    Ts = (Int8, Int64, UInt64, UInt128)
+    for R in Ts, S in Ts, L in Ts, a in (0, 5, typemin(R), typemax(R)), s in (0, 1, 3, -1, -2, 4, typemin(S), typemax(S)), (n, o) in ((4, 1), (5, 3), (2, 2))
+        r = StepRangeLen(a % R, s % S, L(n), L(o))
+        v = try collect(r) catch; continue end
+        for x in Any[0:9; v; typemin(R); typemax(R); 3.0; 2.5]
+            (x in r) === any(==(x), v) || @test (r, x, x in r) === nothing
+        end
+        iszero(s % S) || @test intersect(r, 0:9) == intersect(v, 0:9)
+    end
+    # a long one is not searched element by element
+    long = StepRangeLen(typemax(UInt64) - 5, UInt64(6), 2^60)
+    @test long[2^59] in long && long[end] in long && !(long[2^59] + 1 in long)
 end

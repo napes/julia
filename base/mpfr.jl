@@ -571,10 +571,10 @@ big(x::AbstractFloat) = convert(BigFloat, x)
 
 function Rational{BigInt}(x::AbstractFloat)
     isnan(x) && throw(InexactError(:Rational, Rational{BigInt}, x))
-    isinf(x) && return copysign(one(BigInt),x) // zero(BigInt)
+    isinf(x) && return (copysign(one(BigInt),x) // zero(BigInt))::Rational{BigInt}
     iszero(x) && return zero(BigInt) // one(BigInt)
     s = max(precision(x) - exponent(x), 0)
-    BigInt(ldexp(x,s)) // (BigInt(1) << s)
+    return (BigInt(ldexp(x,s)) // (BigInt(1) << s))::Rational{BigInt}
 end
 
 function Rational{BigInt}(x::BigFloat)
@@ -1004,31 +1004,40 @@ end
 <=(x::BigFloat, y::BigFloat) = ccall((:mpfr_lessequal_p, libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}), x, y) != 0
 <(x::BigFloat, y::BigFloat) = ccall((:mpfr_less_p, libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}), x, y) != 0
 
-function cmp(x::BigFloat, y::BigInt)
-    isnan(x) && return 1
+# Numeric comparisons use MPFR's equal zeros. Callers handle NaNs first.
+function _cmp(x::BigFloat, y::BigInt)
     ccall((:mpfr_cmp_z, libmpfr), Int32, (Ref{BigFloat}, Ref{BigInt}), x, y)
 end
-function cmp(x::BigFloat, y::ClongMax)
-    isnan(x) && return 1
+function _cmp(x::BigFloat, y::ClongMax)
     ccall((:mpfr_cmp_si, libmpfr), Int32, (Ref{BigFloat}, Clong), x, y)
 end
-function cmp(x::BigFloat, y::CulongMax)
-    isnan(x) && return 1
+function _cmp(x::BigFloat, y::CulongMax)
     ccall((:mpfr_cmp_ui, libmpfr), Int32, (Ref{BigFloat}, Culong), x, y)
 end
-cmp(x::BigFloat, y::Integer) = cmp(x,big(y))
-cmp(x::Integer, y::BigFloat) = -cmp(y,x)
-
-function cmp(x::BigFloat, y::CdoubleMax)
-    isnan(x) && return isnan(y) ? 0 : 1
-    isnan(y) && return -1
+# Other integer types may provide cmp without conversion to BigInt. Pass
+# positive zero for either zero so that their total order gives numeric equality.
+_cmp(x::BigFloat, y::Integer) = cmp(iszero(x) && signbit(x) ? -x : x, y)
+function _cmp(x::BigFloat, y::CdoubleMax)
     ccall((:mpfr_cmp_d, libmpfr), Int32, (Ref{BigFloat}, Cdouble), x, y)
 end
-cmp(x::CdoubleMax, y::BigFloat) = -cmp(y,x)
 
-==(x::BigFloat, y::Integer)    = !isnan(x) && cmp(x,y) == 0
+function _cmp_ordered(x::BigFloat, y)
+    isnan(x) && return isnan(y) ? 0 : 1
+    isnan(y) && return -1
+    c = _cmp(x,y)
+    return iszero(c) && iszero(x) ? Int32(cmp(signbit(y), signbit(x))) : c
+end
+cmp(x::BigFloat, y::BigInt) = _cmp_ordered(x, y)
+cmp(x::BigFloat, y::ClongMax) = _cmp_ordered(x, y)
+cmp(x::BigFloat, y::CulongMax) = _cmp_ordered(x, y)
+cmp(x::BigFloat, y::Integer) = cmp(x, big(y))
+cmp(x::Integer, y::BigFloat) = -cmp(y, x)
+cmp(x::BigFloat, y::CdoubleMax) = _cmp_ordered(x, y)
+cmp(x::CdoubleMax, y::BigFloat) = -cmp(y, x)
+
+==(x::BigFloat, y::Integer)    = !isnan(x) && _cmp(x,y) == 0
 ==(x::Integer, y::BigFloat)    = y == x
-==(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && cmp(x,y) == 0
+==(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && _cmp(x,y) == 0
 ==(x::CdoubleMax, y::BigFloat) = y == x
 
 function ==(x::BigFloat, y::Rational)
@@ -1040,24 +1049,23 @@ function ==(x::BigFloat, y::Rational)
     end
 end
 
-<(x::BigFloat, y::Integer)    = !isnan(x) && cmp(x,y) < 0
-<(x::Integer, y::BigFloat)    = !isnan(y) && cmp(y,x) > 0
-<(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && cmp(x,y) < 0
-<(x::CdoubleMax, y::BigFloat) = !isnan(x) && !isnan(y) && cmp(y,x) > 0
+<(x::BigFloat, y::Integer)    = !isnan(x) && _cmp(x,y) < 0
+<(x::Integer, y::BigFloat)    = !isnan(y) && _cmp(y,x) > 0
+<(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && _cmp(x,y) < 0
+<(x::CdoubleMax, y::BigFloat) = !isnan(x) && !isnan(y) && _cmp(y,x) > 0
 
-<=(x::BigFloat, y::Integer)    = !isnan(x) && cmp(x,y) <= 0
-<=(x::Integer, y::BigFloat)    = !isnan(y) && cmp(y,x) >= 0
-<=(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && cmp(x,y) <= 0
-<=(x::CdoubleMax, y::BigFloat) = !isnan(x) && !isnan(y) && cmp(y,x) >= 0
+<=(x::BigFloat, y::Integer)    = !isnan(x) && _cmp(x,y) <= 0
+<=(x::Integer, y::BigFloat)    = !isnan(y) && _cmp(y,x) >= 0
+<=(x::BigFloat, y::CdoubleMax) = !isnan(x) && !isnan(y) && _cmp(x,y) <= 0
+<=(x::CdoubleMax, y::BigFloat) = !isnan(x) && !isnan(y) && _cmp(y,x) >= 0
 
 # Note: this inlines the implementation of `mpfr_signbit` to avoid a
 # `ccall`.
 signbit(x::BigFloat) = signbit(x.sign)
 
 function sign(x::BigFloat)
-    c = cmp(x, 0)
-    (c == 0 || isnan(x)) && return x
-    return c < 0 ? -one(x) : one(x)
+    (iszero(x) || isnan(x)) && return x
+    return signbit(x) ? -one(x) : one(x)
 end
 
 function _precision_with_base_2(x::BigFloat)  # precision of an object of type BigFloat
@@ -1190,6 +1198,12 @@ nextfloat(x::BigFloat, n::Integer=1) = n == 0 ? x : nextfloat!(_duplicate(x), n)
 prevfloat(x::BigFloat, n::Integer=1) = n == 0 ? x : prevfloat!(_duplicate(x), n)
 
 eps(::Type{BigFloat}) = nextfloat(BigFloat(1)) - BigFloat(1)
+# with the precision of `x` itself, which needn't be the current one
+function eps(x::BigFloat)
+    isfinite(x) || return oftype(x, NaN)
+    iszero(x) && return nextfloat(zero(x))
+    return ldexp(BigFloat(1), exponent(x) - precision(x) + 1)
+end
 
 floatmin(::Type{BigFloat}) = nextfloat(zero(BigFloat))
 floatmax(::Type{BigFloat}) = prevfloat(BigFloat(Inf))
@@ -1340,9 +1354,19 @@ function decompose(x::BigFloat)::Tuple{BigInt, Int, Int}
 end
 
 function lerpi(j::Integer, d::Integer, a::BigFloat, b::BigFloat)
+    # The intermediate (1-t)*a can underflow even for a constant
+    # range. Keep an exactly representable nonzero constant intact.
+    if !iszero(d) && precision(a) == precision(BigFloat) && isfinite(a) && !iszero(a) && a == b
+        return a + 0 # not the stored endpoint itself
+    end
     t = BigFloat(j)/d
-    fma(t, b, fma(-t, a, a))
+    x = fma(t, b, fma(-t, a, a))
+    # The inner operation subtracts an infinite `a` from itself.
+    return isnan(x) ? Base._lerp(t, a, b) : x
 end
+
+Base._bit_scalar(::Union{BigInt,BigFloat,Rational{<:Union{Bool,Base.BitInteger,BigInt}},
+    Complex{<:Union{Bool,Base.BitInteger,Base.IEEEFloat,BigInt,BigFloat}}}) = true
 
 # flags
 clear_flags() = ccall((:mpfr_clear_flags, libmpfr), Cvoid, ())

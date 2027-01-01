@@ -382,7 +382,7 @@ end
         end
     end
     # exhaustive UInt8/Int8 tests for mixed signedness
-    for f in (mod, rem)
+    for f in (mod, rem, mod1)
         for i in -128:127
             for j in 0:255
                 if iszero(i)
@@ -398,6 +398,38 @@ end
             end
         end
     end
+    for (T, S) in ((Int8, UInt8), (UInt8, Int8))
+        # With an explicit mode both are converted to the unsigned type first. What
+        # doesn't fit is an error, and never a wrapped number.
+        @test all(typemin(T):typemax(T)) do x
+            all(typemin(S):typemax(S)) do y
+                iszero(y) && return true
+                # provisional, crutcher/verne#2851
+                T === Int8 && return div(x, y, RoundToZero) === div(x, y) === Int8(div(Int(x), Int(y)))
+                x < 0 || y < 0 || return div(x, y, RoundToZero) === UInt8(div(Int(x), Int(y)))
+                return try div(x, y, RoundToZero); false catch e; e isa InexactError end
+            end
+        end
+        @test_throws DivideError div(one(T), zero(S), RoundToZero)
+    end
+    @test_throws InexactError div(0x06, Int8(-3), RoundToZero)
+    # provisional, crutcher/verne#2851
+    @test div(typemin(Int8), UInt128(1), RoundToZero) === Int128(-128)
+    struct ModulusOnly <: Signed
+        n::Int
+    end
+    Base.promote_rule(::Type{ModulusOnly}, ::Type{UInt}) = UInt
+    Base.convert(::Type{UInt}, y::ModulusOnly) = UInt(y.n)
+    @test mod1(typemax(UInt), ModulusOnly(3)) === UInt(3)
+
+    @test @inferred(mod1(-4, 0x02)) === 2
+    # A negative divisor needs a signed answer. A positive one retains
+    # the promoted type, so inference has to allow both possibilities.
+    @test @inferred(UInt128, mod1(UInt128(4), Int8(-2))) === Int128(-2)
+    @test @inferred(Int128, mod1(UInt128(4), Int8(2))) === UInt128(2)
+    @test mod1(typemax(UInt), 3) === UInt(3)
+    @test mod(Int8(-1), Base.OneTo(0x03)) === 0x02
+    @test fldmod1(0x05, Int8(2)) === (0x03, 0x01)
 end
 
 # Check both comparison directions at signed and unsigned limits, including equal values.
@@ -504,3 +536,25 @@ end
         Type{ Int8}, Type{ Int16}, Type{ Int32}, Type{ Int64}, Type{ Int128},
         Type{UInt8}, Type{UInt16}, Type{UInt32}, Type{UInt64}, Type{UInt128}}
 end
+
+# provisional, crutcher/verne#2851
+@testset "Mixed division pairs preserve the remainder's sign" begin
+    for x in (Int8(-2), Int16(-5), typemin(Int), typemax(Int128)),
+        y in (UInt8(5), UInt16(8), typemax(UInt), typemax(UInt128)),
+        (a, b) in ((x, y), (y, x))
+        @test divrem(a, b, RoundToZero) === divrem(a, b) === (div(a, b), rem(a, b))
+        @test divrem(a, b, RoundDown) === fldmod(a, b)
+        a isa Unsigned && @test fldmod(a, b) === (fld(a, b), mod(a, b))
+        @test last(divrem(a, b, RoundToZero)) == rem(big(a), big(b))
+        @test last(fldmod(a, b)) == mod(big(a), big(b))
+        for mode in (RoundUp, RoundFromZero)
+            @test divrem(a, b, mode) === (div(a, b, mode), rem(a, b, mode))
+        end
+    end
+    @test_throws DivideError divrem(Int8(-1), UInt8(0), RoundToZero)
+    @test_throws DivideError fldmod(UInt8(1), Int8(0))
+end
+
+# the case of unlike signs does not hide the result for abstract types
+@test Base.infer_return_type((x, y) -> fldmod(x, y), (Integer, Integer)) <: Tuple{Any, Any}
+@test Base.infer_return_type((x, y) -> divrem(x, y, RoundUp), (Integer, Integer)) <: Tuple{Any, Any}

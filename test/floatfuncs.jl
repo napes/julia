@@ -66,6 +66,34 @@ end
     end
 end
 
+struct DigitPosition <: Integer
+    n::Int
+end
+Base.:<=(i::Int, d::DigitPosition) = i <= d.n
+Base.:-(d::DigitPosition) = -d.n
+@test round(25.3; digits=DigitPosition(-1)) === 30.0
+
+# Rounding the quotient need not support testing it for zero.
+struct StepValue <: Real
+    x::Float64
+end
+struct StepQuotient
+    q::Float64
+end
+Base.isfinite(x::StepValue) = isfinite(x.x)
+Base.float(x::StepValue) = x
+Base.:^(x::StepValue, n::Int) = StepValue(x.x^n)
+Base.:/(x::StepValue, y::StepValue) = StepQuotient(x.x / y.x)
+Base.round(x::StepQuotient, r::RoundingMode) = round(x.q, r)
+Base.:*(x::Float64, y::StepValue) = x * y.x
+@test round(StepValue(25.3); digits=-1) === 30.0
+
+struct SignificantCount <: Integer
+    n::Int
+end
+Base.:-(c::SignificantCount, n::Int) = c.n - n
+@test round(25.3; sigdigits=SignificantCount(1)) === 30.0
+
 @testset "round" begin
     for elty in (Float32, Float64)
         x = rand(elty)
@@ -143,6 +171,52 @@ end
     @inferred round(Float16(1.), sigdigits=2)
     @inferred round(Float32(1.), sigdigits=2)
     @inferred round(Float64(1.), sigdigits=2)
+end
+
+@testset "round to digits with a power that isn't a Float64" begin
+    @test round(3.412141309987406e35, sigdigits=3) === 3.41e35
+    @test round(1.4652782711694625e-31, sigdigits=3) === 1.47e-31
+    # Directed rounding uses the same inexact power on opposite sides of one.
+    @test ceil(3.412141309987406e35, digits=-33) === 3.42e35
+    @test floor(1.4652782711694625e-31, digits=33) === 1.46e-31
+    @test trunc(-1.4652782711694625e-31, digits=33) === -1.46e-31
+    @test round(-8.062252682806862e-215, sigdigits=3) === -8.06e-215
+    @test round(-9.720607379043025e299, sigdigits=6) === -9.72061e299
+    @test round(0x5555_5555_5555_5555_5555_5555_5555_5555, RoundUp, sigdigits=2) === 1.2e38
+    @test round(8.688584039161e-308, RoundDown, sigdigits=1) === 8.0e-308
+    # the decision is that of the rounded quotient, as in the manual for 1.15
+    @test round(1.15, digits=1) === 1.2
+    @test round(1.15e-25, digits=26) === 1.2e-25
+    @test round(-1.0e-30, digits=25) === -0.0
+    @test round(1.0e10, RoundUp, digits=-25) === 1.0e25
+    @test round(1.0e10, digits=-25) === 0.0
+    # with 17 digits, and with more than a Float64 has
+    for x in (1.0e-30, 1/3e30, 2/3e-30, 1.7976931348623157e308), n in (17, 18, 25)
+        @test round(x, sigdigits=n) === x
+        @test round(-x, sigdigits=n) === -x
+    end
+    # the nearest number to k * 10^e, as the parser finds it
+    for e in (-290:7:-30..., 25:7:290...), k in (123, 457, 981)
+        x = parse(Float64, "$(k)4567890123e$(e-10)")
+        @test round(x, sigdigits=3) === parse(Float64, "$(k)e$e")
+        @test round(-x, RoundUp, sigdigits=3) === parse(Float64, "-$(k)e$e")
+        @test round(x, RoundUp, sigdigits=3) === parse(Float64, "$(k+1)e$e")
+    end
+end
+
+@testset "round to digits beside floatmax" begin
+    @test round(floatmax(Float16), sigdigits=4) === floatmax(Float16) # 65500
+    @test round(floatmax(Float16), digits=-1) === floatmax(Float16)
+    @test round(Float16(65472), sigdigits=2) === Float16(65000)
+    @test round(floatmax(Float16), sigdigits=2) === Inf16             # 66000
+    @test round(-floatmax(Float16), digits=-1) === -floatmax(Float16)
+    for T in (Float16, Float32, Float64), d in -1:-1:-20, r in (RoundNearest, RoundToZero, RoundNearestTiesAway)
+        x = floatmax(T)
+        step = big(10)^-d
+        isfinite(T(step)) || continue
+        @test round(x, r, digits=d) ≈ T(div(BigInt(x), step, r) * step)
+        @test round(-x, r, digits=d) === -round(x, r, digits=d)
+    end
 end
 
 @testset "literal pow matches runtime pow matches optimized pow" begin

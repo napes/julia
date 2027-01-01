@@ -192,6 +192,11 @@ testModPi()
 @test mod2pi(Int32(355)) ≈ 3.1416227979431572
 @test mod2pi(355.0) ≈ 3.1416227979431572
 @test mod2pi(355.0f0) ≈ 3.1416228f0
+@test 0 <= mod2pi(-1f-10) < 2big(π)
+for (x, r) in ((-1f-10, RoundDown), (1f-10, RoundUp), (9.424778f0, RoundNearest), (6.091156f12, RoundToZero))
+    limit = r === RoundNearest ? big(π) : 2big(π)
+    @test abs(rem2pi(x, r)) === Float32(limit, RoundDown)
+end
 @test mod2pi(Int64(2)^60) == mod2pi(2.0^60)
 @test_throws ArgumentError mod2pi(Int64(2)^60-1)
 
