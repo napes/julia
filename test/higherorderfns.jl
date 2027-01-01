@@ -1241,6 +1241,14 @@ end
     @test extrema(f, x) == extrema(f, y)
     @test extrema(spzeros(n, n)) == (0.0, 0.0)
     @test extrema(spzeros(n)) == (0.0, 0.0)
+    S = sprandn(n, n, 0.4)
+    for M in (UpperTriangular(S), LowerTriangular(S), UnitUpperTriangular(S), UnitLowerTriangular(S),
+              Symmetric(S), Hermitian(S, :L), UpperHessenberg(S), Symmetric(view(S, :, 1:n)))
+        for dims in (1, 2, (1, 2), 3)
+            @test extrema(M; dims) == extrema(Matrix(M); dims)
+            @test extrema(abs, M; dims) == extrema(abs, Matrix(M); dims)
+        end
+    end
     @test_throws "reducing over an empty" extrema(spzeros(0, 0))
     @test_throws "reducing over an empty" extrema(spzeros(0))
     @test extrema(sparse(ones(n, n))) == (1.0, 1.0)

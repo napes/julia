@@ -1289,7 +1289,17 @@ end
     @test_throws ArgumentError dropdims(A,dims=(1, 1))
 end
 
+@testset "transpose! and adjoint! of blocks" begin
+    A = sparse([1, 2, 1], [1, 1, 3], [[1 2im; 3 4], [5 6; 7im 8], [9 10; 11 12]])
+    X = sparse([1, 1, 3], [1, 2, 1], [zeros(Complex{Int}, 2, 2) for _ in 1:3])
+    @test transpose!(copy(X), A) == transpose(A) == copy(transpose(A))
+    @test adjoint!(copy(X), A) == A' == copy(A')
+end
+
 @testset "droptol" begin
+    # a NaN isn't less than or equal to the tolerance
+    N = sparse([1, 2, 3], [1, 1, 1], [NaN, -1.0, 2.0])
+    @test isequal(nonzeros(droptol!(N, 1.0)), [NaN, 2.0])
     # the entries are (i + 3j)/2000, so one of them equals the tolerance and is dropped
     A = triu(fixture(Float64, 10, 10)) / 2000
     kept = map(x -> abs(x) > 0.01 ? x : 0.0, Matrix(A))

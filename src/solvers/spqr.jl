@@ -377,8 +377,10 @@ LinearAlgebra.qr(A::Union{SparseMatrixCSC{T},SparseMatrixCSC{Complex{T}}};
     "Try qr(convert(SparseMatrixCSC{Float64/ComplexF64, Int}, A)) for ",
     "sparse floating point QR using SPQR or qr(Array(A)) for generic ",
     "dense QR.")))
-LinearAlgebra.qr(A::SparseMatrixCSC; kwargs...) =
-    qr(convert(SparseMatrixCSC{eltype(A) <: Complex ? ComplexF64 : Float64}, A); kwargs...)
+function LinearAlgebra.qr(A::SparseMatrixCSC; kwargs...)
+    T = eltype(A) <: Complex ? ComplexF64 : Float64
+    return qr(convert(SparseMatrixCSC{T}, A); kwargs...)
+end
 # SPQR needs the matrix in CSC storage, and that of A' is the sparse transpose of A
 LinearAlgebra.qr(A::AdjOrTrans{<:Any,<:SparseMatrixCSC}; kwargs...) = qr(copy(A); kwargs...)
 LinearAlgebra.qr(::SparseMatrixCSC, ::LinearAlgebra.PivotingStrategy) = error("Pivoting Strategies are not supported by `SparseMatrixCSC`s")
@@ -674,7 +676,10 @@ LinearAlgebra.rank(F::AdjointQRSparse) = rank(parent(F))
 # reinterpretation as a real one.
 _rhs_eltype(::Type{T}, ::Type{<:Complex}) where {T<:LinearAlgebra.BlasReal} = Complex{T}
 _rhs_eltype(::Type{T}, ::Type) where {T} = T
-_rhs_array(F, B::AbstractVecOrMat) = convert(Array{_rhs_eltype(eltype(F), eltype(B))}, B)
+function _rhs_array(F, B::AbstractVecOrMat)
+    T = _rhs_eltype(eltype(F), eltype(B))
+    return convert(Array{T}, B)
+end
 # Rather than round the right-hand side to the precision of the factorization, a solve whose
 # solution dense `\` gives a wider eltype converts the factorization to that precision, as
 # dense `\` does. A real factorization stays real for a complex right-hand side.

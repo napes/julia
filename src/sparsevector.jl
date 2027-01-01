@@ -1987,7 +1987,7 @@ fkeep!(f::F, x::AbstractCompressedVector) where {F} = (_checkpatternwritable(x, 
 Remove from `x`, in place, the stored values whose absolute value is less than or equal
 to `tol`, and return `x`.
 """
-droptol!(x::AbstractCompressedVector, tol) = (_checkpatternwritable(x, :droptol!); fkeep!((i, x) -> abs(x) > tol, x))
+droptol!(x::AbstractCompressedVector, tol) = (_checkpatternwritable(x, :droptol!); fkeep!((i, x) -> !(abs(x) <= tol), x))
 
 """
     dropzeros!(x::AbstractCompressedVector)

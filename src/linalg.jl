@@ -1550,7 +1550,10 @@ _sparse_solversolve(op, F, A, B) = _convert_solution(_ldiv_eltype(A, B), _sparse
 _convert_solution(T, X) = convert(AbstractArray{T}, X)
 _convert_solution(::Nothing, X) = X
 _qr_matrix(A, B) = _qr_matrix(A, _ldiv_eltype(A, B))
-_qr_matrix(A, T::Type) = convert(AbstractMatrix{promote_type(float(eltype(A)), real(T))}, A)
+function _qr_matrix(A, T::Type)
+    S = promote_type(float(eltype(A)), real(T))
+    return convert(AbstractMatrix{S}, A)
+end
 _qr_matrix(A, ::Nothing) = A
 
 function \(A::AbstractSparseMatrixCSC, B::AbstractVecOrMat)

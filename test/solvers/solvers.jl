@@ -20,6 +20,66 @@ include("../testhelpers.jl")
     end
 end
 
+@testset "solving with rationals converts them as in arithmetic" begin
+    A = [34170061005758229//13058887418382881 5575837148834831//24033453843962703 4159935124301081//44770757846338570;
+         14900233798341557//12716837684584061 18373945606894737//43473432777559291 10311897589042227//5777991406678078;
+         -8014398509481979//27021597764222977 40923441//64000220 -70000009//30000011]
+    d(x) = Float64(x)
+    D, c, C = d.(A), A[:, 1], [1.5 2.25 -1; 0.75 -3 2; 1 0.625 4]
+    S, F = sparse(A), sparse(C + C' + 20I)
+    @test nonzeros(qr(S).R) == nonzeros(qr(sparse(D)).R)
+    @test qr(S) \ C == qr(sparse(D)) \ C
+    @test S \ C == sparse(D) \ C
+    for G in (qr(F), lu(F), cholesky(F), ldlt(F))
+        @test G \ A == G \ D
+        @test G \ c == G \ d.(c)
+    end
+    @test qr(F).Q * c == qr(F).Q * d.(c)
+    for W in (UpperTriangular, LowerTriangular, UnitUpperTriangular)
+        @test W(C) \ sparse(c) == W(C) \ sparse(d.(c))
+        @test W(A) \ sparse(C[:, 1]) == W(D) \ sparse(C[:, 1])
+        @test W(F) \ c == W(F) \ d.(c)
+        @test ldiv!(zeros(3), W(F), c) == ldiv!(zeros(3), W(F), d.(c))
+    end
+    p, q, r = A[1, 1], A[1, 2], A[2, 3]
+    e = (2^60 + 1)//(2^54 + 3)
+    H = sparse([e p q; p e r; q r e])
+    @test cholesky(H) \ C == cholesky(sparse(d.(Matrix(H)))) \ C
+    # a stored zero stays in the pattern
+    @test nnz(convert(SparseMatrixCSC{Float64}, sparse([1, 2], [1, 1], [1//2, 0//1]))) == 2
+end
+
+@testset "right sides with rationals don't read the entries that a wrapper hides" begin
+    S = sparse([4.0 1 0; 1 4 1; 0 1 4; 1 0 1])
+    F, Q, Q1 = qr(S[1:3, :]), qr(S).Q, qr(S[1:3, :]).Q
+    for (E, hidden) in ((Real, nothing), (Rational{Int}, 1//0), (Complex{Rational{Int}}, 1//1 + 1im),
+                        (Union{Missing,Rational{Int}}, missing))
+        A, A3 = map((4, 3)) do n
+            A = Matrix{E}(undef, n, n)
+            for j in 1:n, i in 1:n
+                i <= j ? (A[i, j] = (i + 2j)//3) : hidden === nothing || (A[i, j] = hidden)
+            end
+            A
+        end
+        for W in (Symmetric, Hermitian, UpperTriangular, UnitUpperTriangular)
+            E === Union{Missing,Rational{Int}} && W in (Symmetric, Hermitian) && continue
+            D, D3 = float.(real.(Matrix(W(A)))), float.(real.(Matrix(W(A3))))
+            @test F \ W(A3) == F \ D3
+            @test qr(S) \ W(A) == qr(S) \ D
+            E === Real || @test Q * W(A) == Q * D # else there is no zero(Any)
+            E === Real || @test Q * W(A3) == Q * D3
+            @test W(A3) * Q' ≈ D3 * Q'
+        end
+    end
+    # conjugation comes before the conversion, so a zero imaginary part keeps its sign
+    q = [-1//1+0im 2//1 0; 0 -4//1+0im 1//3; 1//7+0im 0 5//1+0im]
+    D = ComplexF64.(Matrix(q'))
+    I3 = sparse(ComplexF64[1 0 0; 0 1 0; 0 0 1])
+    @test isequal(Matrix(SparseArrays.CHOLMOD.Dense{ComplexF64}(q')), D)
+    @test isequal(qr(I3).Q * q', qr(I3).Q * D)
+    @test isequal(qr(I3) \ q', qr(I3) \ D)
+end
+
 @testset "complex left-division" begin
     a = I + 0.1*fixture(Float64, 5, 5)
     b = complex.(reshape(1.0:15, 5, 3), reshape(15:-1.0:1, 5, 3))

@@ -1446,6 +1446,7 @@ end
 @testset "fkeep!" begin
     x = sparsevec(1:7, [3., 2., -1., 1., -2., -3., 3.], 7)
     # droptol
+    @test isequal(nonzeros(droptol!(sparsevec([NaN, -1.0, 2.0]), 1.0)), [NaN, 2.0])
     xdrop = SparseArrays.droptol!(copy(x), 1.5)
     @test exact_equal(xdrop, SparseVector(7, [1, 2, 5, 6, 7], [3., 2., -2., -3., 3.]))
     SparseArrays.droptol!(xdrop, 2.5)

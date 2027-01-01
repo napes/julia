@@ -12,6 +12,12 @@ function Base.reducedim_initarray(A::Union{SparseMatrixCSCOrColumnSubset,AdjOrTr
     fill!(Array{R}(undef, Base.to_shape(Base.reduced_indices(A, region))), v0)
 end
 
+# `extrema` reduces to tuples, which have no zero and so can't be stored in a sparse array.
+Base.reducedim_initarray(A::Union{HermOrSym{<:Any,<:SparseMatrixCSCOrColumnSubset},UpperOrLowerTriangular{<:Any,<:SparseMatrixCSCOrColumnSubset},
+                                  UpperHessenberg{<:Any,<:SparseMatrixCSCOrColumnSubset}},
+                         region, v0, ::Type{R}) where {R<:Tuple} =
+    fill!(Array{R}(undef, Base.to_shape(Base.reduced_indices(A, region))), v0)
+
 # Base seeds `maximum`, `minimum` and `extrema` along a dimension from the first slice and,
 # when `A` is empty, takes `map(f, slice)` as the result, which for a sparse `A` is sparse.
 # Only that case needs a dense copy of the (empty) slice; otherwise Base reduces the slice

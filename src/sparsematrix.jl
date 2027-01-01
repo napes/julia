@@ -1120,7 +1120,7 @@ growing the row indices and values of `X` when they are too short.
 
 See also [`ftranspose!`](@ref).
 """
-transpose!(X::AbstractSparseMatrixCSC{Tv,Ti}, A::AbstractSparseMatrixCSC{Tv,Ti}) where {Tv,Ti} = ftranspose!(X, A, identity)
+transpose!(X::AbstractSparseMatrixCSC{Tv,Ti}, A::AbstractSparseMatrixCSC{Tv,Ti}) where {Tv,Ti} = ftranspose!(X, A, transpose)
 
 """
     adjoint!(X::AbstractSparseMatrixCSC{Tv,Ti}, A::AbstractSparseMatrixCSC{Tv,Ti}) where {Tv,Ti}
@@ -1131,7 +1131,7 @@ growing the row indices and values of `X` when they are too short.
 
 See also [`ftranspose!`](@ref).
 """
-adjoint!(X::AbstractSparseMatrixCSC{Tv,Ti}, A::AbstractSparseMatrixCSC{Tv,Ti}) where {Tv,Ti} = ftranspose!(X, A, conj)
+adjoint!(X::AbstractSparseMatrixCSC{Tv,Ti}, A::AbstractSparseMatrixCSC{Tv,Ti}) where {Tv,Ti} = ftranspose!(X, A, adjoint)
 
 # manually specifying eltype allows to avoid calling return_type of f on TvA
 function ftranspose(A::AbstractSparseMatrixCSC{TvA,Ti}, f::F, eltype::Type{Tv} = TvA) where {Tv,TvA,Ti,F<:Function}
@@ -1518,7 +1518,7 @@ function Base.sort!(A::AbstractSparseMatrixCSC; dims::Integer, kws...)
         # cheap to transpose back once its columns are sorted
         At = ftranspose(A, identity)
         _sortcolumns!(At; kws...)
-        transpose!(A, At)
+        ftranspose!(A, At, identity)
     else
         throw(ArgumentError(lazy"dimension out of range, got dims = $dims, expected 1 or 2"))
     end
@@ -1699,7 +1699,7 @@ julia> droptol!(A, 1e-6)
 ```
 """
 droptol!(A::AbstractSparseMatrixCSC, tol) =
-    (_checkpatternwritable(A, :droptol!); _fkeep_guarded!((i, j, x) -> abs(x) > tol, A))
+    (_checkpatternwritable(A, :droptol!); _fkeep_guarded!((i, j, x) -> !(abs(x) <= tol), A))
 
 """
     dropzeros!(A::AbstractSparseMatrixCSC)
